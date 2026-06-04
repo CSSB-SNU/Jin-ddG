@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Correlate the model's per-residue alanine-scanning score with the actual DMS
+continuous value.
+
+Model score (per residue) = -1*out[0] + 1*out[2]   (out[0]=stabilizing,
+out[2]=destabilizing), computed from the raw LOGITS and, separately, from the
+softmax PROBABILITIES (expected ordinal direction). The experimental value is the
+alanine mutation's ddG = -RT*ln(relative_affinity); non_binding has no finite ddG
+and is excluded from Pearson (counted separately). Reports Pearson & Spearman,
+pooled across all residues and averaged per-antibody.
+
+  srun ... python eval_correlation.py --ckpt runs/v3_.../best.pt
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from collections import defaultdict
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn.functional as F
+from scipy.stats import pearsonr, spearmanr
+
+import config as C
+from dataset import collate, to_device
+from egnn import EGNN
+
+
+def dms_mutation_value(df):
+    """(antibody, position, mt_aa) -> (mean_relative_affinity | None, non_binding)."""
+    df = df[df["mt_aa"] != df["wt_aa"]]
+    agg = defaultdict(lambda: {"rels": [], "nb": False})
+    for _, r in df.iterrows():
+        if not str(r["position"]).isdigit():
+            continue
+        key = (r["antibody_dir"], int(r["position"]), r["mt_aa"])
+        if r["binding_status"] == "non_binding":
+            agg[key]["nb"] = True
+        elif r["binding_status"] == "measured" and r["relative_affinity"]:
+            try:
+                agg[key]["rels"].append(float(r["relative_affinity"]))
+            except ValueError:
+                pass
+    out = {}
+    for k, v in agg.items():
+        rel = (sum(v["rels"]) / len(v["rels"])) if v["rels"] else None
+        out[k] = (rel, v["nb"])
+    return out
+
+
+def report(tag, x, y):
+    if len(x) < 3:
+        print(f"  [{tag}] n={len(x)} (too few)"); return
+    pr, pp = pearsonr(x, y)
+    sr, sp = spearmanr(x, y)
+    print(f"  [{tag}] n={len(x)}  Pearson r={pr:+.3f} (p={pp:.1e})  "
+          f"Spearman rho={sr:+.3f} (p={sp:.1e})")
+
+
+@torch.no_grad()
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--set", dest="overrides", action="append", default=[])
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--plot", default=None,
+                    help="save the per-antibody subplot grid PNG to this path")
+    ap.add_argument("--plot-total", default=None,
+                    help="save a single pooled scatter (all residues) PNG to this path")
+    a = ap.parse_args()
+    cfg = C.apply_overrides(C.load_config(a.config), a.overrides)
+    mode = cfg.data.mutation_mode
+
+    ckpt = torch.load(a.ckpt, map_location=a.device, weights_only=False)
+    model = EGNN(**ckpt["model_kwargs"]).to(a.device).eval()
+    model.load_state_dict(ckpt["model_state"])
+
+    labels = json.loads(C.DMS_LABELS_JSON.read_text())["labels"]
+    if mode == "ala":
+        labels = [x for x in labels if x.get("mt_aa", "A") == "A"]
+    df = pd.read_csv(C.DMS_CSV, dtype=str).fillna("")
+    avals = dms_mutation_value(df)
+    print(f"[corr] mutation_mode={mode}  labels={len(labels)}")
+
+    by_cid = defaultdict(list)
+    for x in labels:
+        by_cid[x["cid"]].append(x)
+
+    rows = []   # dict per labeled residue
+    n_nb = n_norel = 0
+    for cid, labs in by_cid.items():
+        g = torch.load(C.dms_graph_path(cid), map_location="cpu", weights_only=False)
+        b = to_device(collate([g]), a.device)
+        logits = model(b).cpu()
+        probs = F.softmax(logits, dim=-1)
+        for e in labs:
+            ni = e["node_idx"]
+            aa = e.get("aa_idx", 0)
+            lg = logits[ni, aa] if logits.dim() == 3 else logits[ni]
+            pr = probs[ni, aa] if probs.dim() == 3 else probs[ni]
+            s_logit = float(-lg[0] + lg[2])
+            s_prob = float(-pr[0] + pr[2])
+            rel, nb = avals.get((e["antibody"], e["position"], e.get("mt_aa", "A")),
+                                (None, False))
+            if rel is not None and rel > 0:
+                ddg = -C.RT * math.log(rel)
+            elif nb:
+                n_nb += 1; ddg = None
+            else:
+                n_norel += 1; ddg = None
+            rows.append({"ab": e["antibody"], "s_logit": s_logit,
+                         "s_prob": s_prob, "ddg": ddg, "nb": nb})
+
+    meas = [r for r in rows if r["ddg"] is not None]
+    print(f"checkpoint: {a.ckpt}")
+    print(f"labeled residues: {len(rows)}  | with finite ddG (measured): {len(meas)}"
+          f"  | non_binding (excluded): {n_nb}  | no-rel: {n_norel}")
+
+    print("\n=== POOLED correlation (model alanine-score vs DMS ddG) ===")
+    report("logit-score", [r["s_logit"] for r in meas], [r["ddg"] for r in meas])
+    report("prob-score ", [r["s_prob"] for r in meas], [r["ddg"] for r in meas])
+
+    # per-antibody Spearman (controls for antibody-level offset), then mean
+    per = defaultdict(list)
+    for r in meas:
+        per[r["ab"]].append(r)
+    rhos_l, rhos_p = [], []
+    print("\n=== per-antibody Spearman (logit-score) ===")
+    for ab in sorted(per):
+        v = per[ab]
+        if len(v) < 4:
+            print(f"  {ab:24s} n={len(v)} (skip)"); continue
+        rl = spearmanr([r["s_logit"] for r in v], [r["ddg"] for r in v]).correlation
+        rp = spearmanr([r["s_prob"] for r in v], [r["ddg"] for r in v]).correlation
+        rhos_l.append(rl); rhos_p.append(rp)
+        print(f"  {ab:24s} n={len(v):3d}  rho={rl:+.3f}")
+    if rhos_l:
+        print(f"\nmean per-antibody Spearman: logit={np.mean(rhos_l):+.3f}  "
+              f"prob={np.mean(rhos_p):+.3f}  (over {len(rhos_l)} antibodies)")
+
+    if a.plot:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from pathlib import Path
+        per_ab = defaultdict(list)
+        for r in meas:
+            per_ab[r["ab"]].append(r)
+        # one subplot per antibody (= one DMS scan target), ordered by antigen target
+        abs_sorted = sorted(per_ab, key=lambda ab: (C.DMS_TARGET.get(ab, "?"), ab))
+        ncol = 5
+        nrow = math.ceil(len(abs_sorted) / ncol)
+        fig, axes = plt.subplots(nrow, ncol, figsize=(3.3 * ncol, 3.1 * nrow))
+        axes = np.atleast_1d(axes).flatten()
+        for i, ab in enumerate(abs_sorted):
+            v = per_ab[ab]
+            x = np.array([r["s_prob"] for r in v])
+            y = np.array([r["ddg"] for r in v])
+            ax = axes[i]
+            ax.scatter(x, y, s=14, alpha=0.55, color="#2b6cb0", edgecolor="none")
+            tgt = C.DMS_TARGET.get(ab, "?")
+            name = ab.split("_", 1)[-1][:16]
+            if len(v) >= 4:
+                sr = spearmanr(x, y).correlation
+                pr = pearsonr(x, y)[0]
+                m, b = np.polyfit(x, y, 1)
+                xs = np.linspace(x.min(), x.max(), 50)
+                ax.plot(xs, m * xs + b, "r-", lw=1.3)
+                ax.set_title(f"{name} [{tgt}]\nρ={sr:+.2f} r={pr:+.2f} n={len(v)}",
+                             fontsize=8)
+            else:
+                ax.set_title(f"{name} [{tgt}] n={len(v)}", fontsize=8)
+            ax.axhline(0, color="gray", lw=0.5, ls="--")
+            ax.tick_params(labelsize=6)
+        for j in range(len(abs_sorted), len(axes)):
+            axes[j].axis("off")
+        px = np.array([r["s_prob"] for r in meas]); py = np.array([r["ddg"] for r in meas])
+        fig.suptitle("Per-antibody: model alanine-scan score (-P[stab]+P[destab]) vs "
+                     f"DMS ΔΔG   |   pooled Pearson r={pearsonr(px, py)[0]:+.3f}, "
+                     f"Spearman ρ={spearmanr(px, py).correlation:+.3f}", fontsize=11)
+        fig.supxlabel("model alanine-scan score")
+        fig.supylabel("DMS ΔΔG = -RT ln(rel. affinity)  [kcal/mol]")
+        fig.tight_layout(rect=[0.01, 0.01, 1, 0.97])
+        Path(a.plot).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(a.plot, dpi=140)
+        print(f"\n[plot] saved per-antibody grid ({len(abs_sorted)} subplots) -> {a.plot}")
+
+    if a.plot_total:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from pathlib import Path
+        x = np.array([r["s_prob"] for r in meas])
+        y = np.array([r["ddg"] for r in meas])
+        targets = sorted({C.DMS_TARGET.get(r["ab"], "?") for r in meas})
+        cmap = plt.cm.get_cmap("tab20", len(targets))
+        tcol = {t: cmap(i) for i, t in enumerate(targets)}
+        pr, pp = pearsonr(x, y); sr, sp = spearmanr(x, y)
+        fig, ax = plt.subplots(figsize=(7.5, 6.5))
+        for t in targets:
+            idx = [i for i, r in enumerate(meas) if C.DMS_TARGET.get(r["ab"], "?") == t]
+            ax.scatter(x[idx], y[idx], s=20, alpha=0.6, color=tcol[t],
+                       edgecolor="none", label=f"{t} (n={len(idx)})")
+        m, b = np.polyfit(x, y, 1)
+        xs = np.linspace(x.min(), x.max(), 100)
+        ax.plot(xs, m * xs + b, "k-", lw=2,
+                label=f"fit: Pearson r={pr:+.3f} (p={pp:.1e})\nSpearman ρ={sr:+.3f}")
+        ax.axhline(0, color="gray", lw=0.6, ls="--")
+        ax.axvline(0, color="gray", lw=0.6, ls="--")
+        ax.set_xlabel("model alanine-scan score  (-P[stab] + P[destab])")
+        ax.set_ylabel("DMS experimental ΔΔG = -RT ln(rel. affinity)  [kcal/mol]")
+        ax.set_title(f"All DMS residues (n={len(meas)}): model alanine-scan score vs DMS ΔΔG")
+        ax.legend(loc="center left", bbox_to_anchor=(1.0, 0.5), fontsize=7, frameon=False)
+        fig.tight_layout()
+        Path(a.plot_total).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(a.plot_total, dpi=150, bbox_inches="tight")
+        print(f"[plot] saved pooled scatter -> {a.plot_total}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

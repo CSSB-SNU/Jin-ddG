@@ -1,0 +1,35 @@
+[workspace]
+name = "metalearning"
+version = "0.1.0"
+description = "EGNN residue-wise ddG-class model (FoldX train -> DMS eval)"
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+# Force CUDA-enabled builds even though `pixi install` runs on the (GPU-less)
+# login node -- compute nodes (h100) have the GPUs. Without this the solver on a
+# CPU-only node would pick CPU pytorch.
+[system-requirements]
+cuda = "12.0"
+
+[dependencies]
+python = "3.11.*"
+pytorch-gpu = "*"        # conda-forge metapackage -> cuda-enabled pytorch
+numpy = "*"
+scipy = "*"
+pandas = "*"
+gemmi = "*"              # read complex PDBs (CA coords) -- same as FoldX pipeline
+biopython = "*"          # Bio.Align.PairwiseAligner for DMS seq -> structure mapping
+scikit-learn = "*"       # f1 / confusion matrix / roc_auc metrics
+tqdm = "*"
+pyyaml = "*"             # YAML run configs
+matplotlib = "*"         # correlation / result plots
+
+[tasks]
+# All of these must be launched THROUGH SLURM, e.g.:
+#   srun -p h100 --qos=cssb_h100 -c 8 --mem=32G pixi run prepare --procs 8
+#   srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 8 --mem=32G pixi run train
+prepare = "python -m data_prep.prepare_graphs"
+splits  = "python -m data_prep.splits"
+dmsmap  = "python -m data_prep.dms_mapping"
+train   = "python train.py"
+evaldms = "python eval_dms.py"
