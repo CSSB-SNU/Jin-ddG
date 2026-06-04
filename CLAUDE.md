@@ -1,0 +1,154 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+EGNN that predicts, **per antibody residue and per target amino acid**, the 3-class
+effect of a point mutation on antibody–antigen binding. Trained on FoldX
+saturation ΔΔG over SAbDab complexes (`/home/psh/FoldX`); validated/evaluated on
+real **DMS** point mutations. Classes are ordinal: `ΔΔG < −0.85` stabilizing(0),
+`[−0.85, 0.85)` neutral(1), `≥ 0.85` destabilizing(2). DMS ΔΔG = `−RT·ln(relative_affinity)`, `RT=0.593`.
+
+## Cluster topology (READ FIRST — non-obvious)
+
+There are **two separate machines with separate `/home`** (not NFS-shared):
+
+- **`cssb-master2`** — the login node Claude Code runs on (`hostname` confirms).
+  Has the git repo + source, partition `h100`. Does **not** have the FoldX data,
+  the built caches, or the training runs.
+- **`cssb-master`** — reached via `ssh -i ~/.ssh/id_rsa cssb-master`. Has
+  `/home/psh/FoldX` (all data), the built `cache/`, all `runs/`+checkpoints, and
+  the **A6000** GPUs (partition `gpu`). **This is where training/eval must run.**
+
+So checkpoints, `cache/`, and `runs/` referenced in conversation live on
+**cssb-master**, not on the local node. Copy results back with `scp` (one file per
+invocation — multi-file remote specs trip an OpenSSH protocol error).
+
+## Running commands (the guard + how to wrap)
+
+A PreToolUse hook (`~/.claude/hooks/login-node-guard.py`) **denies** any Bash
+command containing a heavy-work token (`python`, `pixi run`, `pytest`, `make`/`gcc`/`nvcc`,
+`pip install`) **unless** the command also contains a scheduler word
+(`srun`/`sbatch`/`salloc`/`qlogin`/`qsub`) preceded by a boundary char
+`(^|[\s;&|`(])`.
+
+**Gotcha:** a single quote `'` is NOT a boundary char. So
+`ssh cssb-master 'srun … python …'` is **blocked** (`srun` sits right after `'`).
+Fix: put a **leading space inside the quote** so `srun` is space-preceded:
+
+```bash
+# canonical pattern — note the SPACE right after the opening quote
+ssh -i ~/.ssh/id_rsa cssb-master ' srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=32G -t 300 \
+  pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+  python -u /home/psh/MetaLearning/train.py --config configs/all.yaml --run-name v6_all \
+  > /home/psh/MetaLearning/runs/v6_all.log 2>&1'
+```
+
+- Always pass `--manifest-path /home/psh/MetaLearning/pixi.toml` and **absolute
+  paths** — the ssh/srun shell does not `cd` and does not persist `cd`.
+- Diagnosing the model (any forward pass) should run on a **GPU** node
+  (`--gres=gpu:A6000:1`), per standing user preference — not on CPU.
+- `| tail` buffers until the job ends; use `python -u … > log 2>&1` and grep the log
+  for live monitoring.
+
+## Environment (pixi)
+
+Install once on a login node (no GPU there, so force CUDA wheels), then everything
+runs through SLURM:
+
+```bash
+export PATH=/home/psh/.pixi/bin:$PATH
+CONDA_OVERRIDE_CUDA=12.0 pixi install --manifest-path /home/psh/MetaLearning/pixi.toml
+```
+
+Deps are pinned in `pixi.toml` + `pixi.lock` (committed); `.pixi/` (9.9G) is gitignored.
+
+## Config system
+
+YAML + dataclasses (`config.py`) + CLI overrides. **Nothing is hardcoded in
+`train.py`** — model size, loss, alpha, epochs, etc. all come from config.
+
+- `--config configs/default.yaml` → `mutation_mode: ala` (alanine-only; reproduces the v3 baseline).
+- `--config configs/all.yaml` → `mutation_mode: all` (full saturation; the current model).
+- `--set section.key=value` overrides, type-coerced, e.g.
+  `--set train.epochs=200 --set data.mutation_mode=all --set train.alpha_power=0.5`.
+- Enums are validated (`config._ENUMS`); unknown YAML keys raise.
+
+## Data pipeline (order matters)
+
+Inputs come from `/home/psh/FoldX` by absolute path (see `config.py` roots).
+Outputs land in `cache/` (all gitignored, regenerable). Run in this order; rerun
+the whole chain after FoldX data changes:
+
+```bash
+python -m data_prep.prepare_graphs --procs 16 [--force] [--sat|--no-sat]
+python -m data_prep.build_dms_eval_graphs
+python -m data_prep.dms_mapping --verbose
+python -m data_prep.splits
+python train.py --config configs/all.yaml --run-name <name>
+```
+
+- `prepare_graphs`: FoldX ΔΔG → `cache/graphs/<cid>.pt` with `y[N,20]`, `mask[N,20]`.
+  Uses `ddg_saturation.tsv` (all 20 AA) when present (`--sat` auto-detected), else
+  falls back to alanine-only `ddg_results.tsv` filling column 0.
+- `build_dms_eval_graphs`: expanded eval graphs = interface nodes **∪ every
+  DMS-scanned CDR residue** (so eval isn't limited to interface) → `cache/dms_graphs/`.
+- `dms_mapping`: aligns DMS VH/VL → structure → graph node; writes per-mutation
+  labels → `cache/dms_labels.json`.
+- `splits`: **no holdout (user decision)** — ALL FoldX-labelled graphs → `train`;
+  ALL DMS complexes → `val == test`. The 19 SAbDab DMS structures appear in BOTH
+  train (supervised by FoldX) and eval (scored on DMS); only the 3 label-less
+  locally-built override complexes are kept out of train.
+
+`label_version: 2` on every cached graph makes a stale (old `[N,3]`) cache fail
+loud rather than silently mis-train.
+
+## Architecture & invariants (don't regress these)
+
+- **Mutation axis is fixed `AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"`** (A = column 0).
+  The head always emits `[N, 20, 3]` (`egnn/model.py`). The WT self-column is always
+  masked (no WT→WT mutation). `mutation_mode` is a **consumption-time switch**, not a
+  model change: `dataset.mode_mask(mask, mode)` keeps only column 0 for `ala`, all
+  measured non-WT columns for `all`. So `ala` and `all` share one checkpoint shape.
+- **EGNN coordinate update uses `(dist2 + 1).sqrt()`, NOT `sqrt(dist2)`**
+  (`egnn/model.py`). `sqrt(dist2)` has an infinite gradient at `dist2==0` (coincident
+  nodes) → NaN grads. This was a real, hard-won fix — do not "simplify" it back.
+- **Pure-PyTorch EGNN** (no torch_geometric): aggregation is `Tensor.index_add_`, so
+  a flat concatenated batch with offset edge indices works directly (`dataset.collate`).
+- **Losses** (`egnn/losses.py`): `masked_emd_loss` (ordinal squared-EMD, the default —
+  penalises by class-order distance, so destab→stab costs ~2 vs destab→neutral ~1)
+  and `masked_focal_loss` (order-blind baseline). Both `_flatten` `[N,20,3]→[N*20,3]`
+  and only score `mask==1` entries. Class imbalance via `inverse_freq_alpha(counts,
+  …, power=alpha_power)` — `power=1` full inverse-freq, `0.5` (sqrt) milder.
+- **Fail fast on non-finite loss** — `train.py` raises (never silently skips), per
+  user instruction.
+- Best checkpoint chosen by **DMS-val** `select_metric` (default `macro_f1`); each run
+  writes `runs/<name>_<ts>/{config.json,train.log,best.pt,history.json}`; wandb optional.
+
+## DMS mapping subtleties
+
+- `config.DMS_PDB` maps antibody→PDB; `resolve_cid` globs the FoldX cache.
+  `config.DMS_CID_OVERRIDE` handles 3 antibodies whose structures are built locally
+  (`build_complex.py`): `6oge_DE_A`=Trastuzumab, `6oge_BC_A`=Pertuzumab (6oge holds
+  both Fabs; chain A = HER2), `5tru_HL_C`=Ipilimumab. These have DMS labels but **no
+  FoldX labels** (eval-only).
+- `data_prep/dms_mapping.cdr_offsets()` does **per-CDR Kabat/IMGT numbering-offset
+  detection** to correct DMS position→structure mapping; verified by identity
+  (graph node aatype == DMS wild-type). Keep it — removing it remaps residues wrong.
+- `config.EXCLUDE_CIDS` = 4 scFv complexes with a FoldX builder bug (duplicate chain →
+  coincident nodes / `dist2==0`); excluded from training.
+
+## Evaluation / analysis scripts
+
+All take `--ckpt … --config … [--set …]` and respect `mutation_mode`:
+
+- `eval_dms.py` — residue-wise 3-class metrics (acc, ordinal-MAE, macro-F1, per-class,
+  confusion, AUROC destab/stab) + per-target-AA breakdown; used inline for early stopping.
+- `eval_correlation.py` — model score `P[destab]−P[stab]` (at the mutation's AA column)
+  vs DMS ΔΔG; pooled + per-antibody Spearman/Pearson; `--plot` / `--plot-total` write
+  scatter figures.
+- `analyze_results.py` — per-antibody table (Spearman/Pearson, AUROC/AUPRC stab,
+  EF@25/50, recall@K, acc/ordMAE/macroF1).
+- `foldx_vs_dms.py` — FoldX ΔΔG vs DMS ΔΔG per antibody (validates the training signal
+  itself; no model).
