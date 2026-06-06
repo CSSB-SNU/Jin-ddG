@@ -56,9 +56,12 @@ class EGNNLayer(nn.Module):
             [h[row], h[col], dist2 * self.dist_scale, edge_attr], dim=-1)
         m = self.edge_mlp(edge_in)                        # [E,dim] messages
 
-        # aggregate messages onto destination nodes (sum)
-        agg = h.new_zeros(h.shape)
-        agg.index_add_(0, col, m)
+        # aggregate messages onto destination nodes (sum).
+        # NOTE: out-of-place index_add (no trailing underscore) -- numerically
+        # IDENTICAL to the in-place scatter-add, but keeps the double-backward graph
+        # clean for the meta-learning reweighter (Ren et al. 2018, create_graph=True).
+        # Do NOT revert to index_add_ (in-place can break second-order autograd).
+        agg = torch.zeros_like(h).index_add(0, col, m)
         h = h + self.node_mlp(torch.cat([h, agg], dim=-1))
 
         if self.update_coords:
@@ -68,11 +71,11 @@ class EGNNLayer(nn.Module):
             # gradient at dist2=0 (coincident nodes) and produces NaN grads. Adding
             # the 1 INSIDE the sqrt keeps the argument >=1 so the backward is bounded.
             trans = (rel / (dist2 + 1.0).sqrt()) * w      # [E,3]
-            x_agg = x.new_zeros(x.shape)
-            x_agg.index_add_(0, col, trans)
+            # out-of-place scatter-add (see note above) for clean double-backward
+            x_agg = torch.zeros_like(x).index_add(0, col, trans)
             # mean over in-degree for stability
-            deg = h.new_zeros(h.shape[0]).index_add_(
-                0, col, torch.ones_like(col, dtype=h.dtype)).clamp_(min=1.0)
+            deg = h.new_zeros(h.shape[0]).index_add(
+                0, col, torch.ones_like(col, dtype=h.dtype)).clamp(min=1.0)
             x = x + x_agg / deg.unsqueeze(-1)
         return h, x
 

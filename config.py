@@ -245,10 +245,19 @@ class TrainCfg:
     alpha: bool = True                  # inverse-freq class weights
     alpha_power: float = 1.0
     select_metric: str = "macro_f1"     # {macro_f1, acc, auroc_destab, mean_auroc}
+    select_on: str = "val"              # checkpoint-selection set: {"val"(meta), "test"(held-out)}
     patience: int = 15
     num_workers: int = 4
     seed: int = 0
     max_graphs: int = 0
+    # --- meta-learning example reweighting (Ren et al. 2018) ---
+    use_metalearn: bool = False         # True -> reweight FoldX train samples by DMS-val loss
+    meta_lr: float = 1e-3               # virtual SGD step size alpha (~ train.lr)
+    meta_val_batch: int = 0             # 0 = full DMS set every step; >0 = sample K complexes
+    meta_weight_unit: str = "complex"   # reweight granularity: {"complex","entry"}
+    meta_holdout_n: int = 0             # >0: hold out K random DMS complexes as a leak-free test
+    meta_n_folds: int = 0               # >0: K-fold CV over DMS complexes (overrides meta_holdout_n)
+    meta_fold: int = 0                  # which fold index is the TEST set (0..meta_n_folds-1)
 
 
 @dataclass
@@ -276,6 +285,8 @@ _ENUMS = {
     "data.mutation_mode": {"ala", "all"},
     "train.loss": {"emd", "focal"},
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "mean_auroc"},
+    "train.meta_weight_unit": {"complex", "entry"},
+    "train.select_on": {"val", "test"},
     "eval.split": {"val", "test", "both"},
     "wandb.mode": {"online", "offline", "disabled"},
 }

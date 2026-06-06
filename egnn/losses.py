@@ -32,12 +32,17 @@ def _flatten(logits, target, mask):
 
 def masked_focal_loss(logits: torch.Tensor, target: torch.Tensor,
                       mask: torch.Tensor, gamma: float = 2.0,
-                      alpha: torch.Tensor | None = None) -> torch.Tensor:
+                      alpha: torch.Tensor | None = None,
+                      reduction: str = "mean") -> torch.Tensor:
     """logits [N,C] or [N,T,C]; target/mask matching. alpha [C] optional per-class
-    weight. Returns scalar mean focal loss over masked entries."""
+    weight. reduction='mean' returns the scalar mean over masked entries (default,
+    used by training/eval); reduction='none' returns the per-masked-entry vector [M]
+    (alpha/gamma already applied) -- consumed by the meta-learning reweighter."""
     logits, target, mask = _flatten(logits, target, mask)
     valid = mask.bool()
     if valid.sum() == 0:
+        if reduction == "none":
+            return logits.new_zeros(0)
         return logits.sum() * 0.0          # keeps graph connected, contributes 0
     logits_v = logits[valid]
     target_v = target[valid].long()
@@ -48,12 +53,13 @@ def masked_focal_loss(logits: torch.Tensor, target: torch.Tensor,
     loss = -((1.0 - pt) ** gamma) * logpt               # [M]
     if alpha is not None:
         loss = alpha.to(logits.device)[target_v] * loss
-    return loss.mean()
+    return loss if reduction == "none" else loss.mean()
 
 
 def masked_emd_loss(logits: torch.Tensor, target: torch.Tensor,
                     mask: torch.Tensor, gamma: float = 0.0,
-                    alpha: torch.Tensor | None = None) -> torch.Tensor:
+                    alpha: torch.Tensor | None = None,
+                    reduction: str = "mean") -> torch.Tensor:
     """Ordinal squared-EMD loss over masked nodes.
 
     EMD_i = sum_k ( CDF[softmax(logits_i)]_k - CDF[onehot(target_i)]_k )^2.
@@ -62,11 +68,15 @@ def masked_emd_loss(logits: torch.Tensor, target: torch.Tensor,
     stabilizing(0) costs ~2 while predicting neutral(1) costs ~1.
 
     gamma>0 applies a focal modulator (1-p_true)^gamma; alpha[C] is a per-class
-    weight (use for imbalance). Accepts [N,C] or [N,T,C]. Returns mean over masked.
+    weight (use for imbalance). Accepts [N,C] or [N,T,C]. reduction='mean' (default)
+    returns the scalar mean over masked entries; reduction='none' returns the
+    per-masked-entry vector [M] (alpha/gamma applied) for the meta-learning reweighter.
     """
     logits, target, mask = _flatten(logits, target, mask)
     valid = mask.bool()
     if valid.sum() == 0:
+        if reduction == "none":
+            return logits.new_zeros(0)
         return logits.sum() * 0.0
     lv = logits[valid]
     tv = target[valid].long()
@@ -81,7 +91,7 @@ def masked_emd_loss(logits: torch.Tensor, target: torch.Tensor,
         loss = ((1.0 - pt) ** gamma) * loss
     if alpha is not None:
         loss = alpha.to(logits.device)[tv] * loss
-    return loss.mean()
+    return loss if reduction == "none" else loss.mean()
 
 
 def inverse_freq_alpha(counts, n_classes: int, device=None,

@@ -28,6 +28,10 @@ train:
   num_workers: 4
   seed: 0
   max_graphs: 0
+  use_metalearn: false         # Ren et al. 2018 reweighting (DMS-val guided); see configs/metalearn.yaml
+  meta_lr: 1.0e-3              # virtual SGD step size alpha
+  meta_val_batch: 0           # 0 = full DMS set every step; >0 = sample K complexes
+  meta_weight_unit: complex   # {complex, entry}
 
 eval:
   split: both

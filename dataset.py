@@ -81,6 +81,61 @@ def mode_mask(mask: torch.Tensor, mode: str = "all") -> torch.Tensor:
     return mask
 
 
+def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
+                        mode: str = "all", n_targets: int = C.N_TARGETS,
+                        verbose: bool = True) -> list[dict]:
+    """Build DMS-validation graph items whose y/mask carry the DMS-derived 3-class
+    labels (so the meta-learner can compute a DMS *loss*, not just metrics).
+
+    DMS labels live in `dms_labels.json` (load_dms_labels -> by_cid), NOT in the
+    graph tensors. For each complex we load the same graph eval_dms uses
+    (`C.dms_graph_path`), zero out y/mask, then scatter dms_class at (node_idx, aa_idx)
+    for every label. mode='ala' keeps only alanine (mt_aa=='A') labels, matching
+    eval_dms. Labels whose node_idx/aa_idx fall outside the loaded graph are skipped
+    and counted -- a non-zero out-of-range count signals a graph<->label mismatch
+    (e.g. `cache/dms_graphs/` missing so dms_graph_path fell back to the interface
+    graph)."""
+    items: list[dict] = []
+    n_used_labels = n_oob = n_complex = 0
+    for cid in val_cids:
+        labs = by_cid.get(cid)
+        if not labs:
+            continue
+        d = torch.load(C.dms_graph_path(cid), map_location="cpu", weights_only=False)
+        n = int(d["num_nodes"])
+        y_dms = torch.zeros((n, n_targets), dtype=torch.long)
+        mask_dms = torch.zeros((n, n_targets), dtype=torch.float32)
+        used = 0
+        for e in labs:
+            mt = e.get("mt_aa", "A")
+            if mode == "ala" and mt != "A":
+                continue
+            node = int(e["node_idx"])
+            aa = int(e.get("aa_idx", C.AA_TO_IDX.get(mt, 0)))
+            if not (0 <= node < n and 0 <= aa < n_targets):
+                n_oob += 1
+                continue
+            y_dms[node, aa] = int(e["dms_class"])
+            mask_dms[node, aa] = 1.0
+            used += 1
+        if used == 0:
+            continue
+        item = dict(d)                 # shallow copy; replace supervision only
+        item["y"] = y_dms
+        item["mask"] = mask_dms
+        items.append(item)
+        n_used_labels += used
+        n_complex += 1
+    if verbose:
+        print(f"[metalearn] DMS val: {n_complex} complexes, {n_used_labels} labels"
+              f" (mode={mode}); out-of-range labels skipped: {n_oob}", flush=True)
+        if n_oob:
+            print("[metalearn] WARNING: out-of-range DMS labels -> likely a "
+                  "graph<->label mismatch (cache/dms_graphs/ missing?). Verify "
+                  "before trusting DMS-val.", flush=True)
+    return items
+
+
 def class_counts(cids: list[str], n_classes: int = C.N_CLASSES,
                  cache_dir: Path = C.GRAPH_CACHE, mode: str = "all") -> list[int]:
     """Count labels per class over the active-mode masked grid (for focal-loss alpha)."""
