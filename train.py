@@ -31,7 +31,7 @@ from dataset import (GraphDataset, build_dms_val_items, class_counts, collate,
 from egnn import EGNN, masked_emd_loss, masked_focal_loss
 from egnn.losses import inverse_freq_alpha
 from eval_dms import evaluate, load_dms_labels, print_metrics
-from metalearn import MetaWeightNet, mwnet_step, reweight_step
+from metalearn import reweight_step
 
 
 def set_seed(s: int) -> None:
@@ -189,16 +189,6 @@ def main() -> int:
                   f"{cfg.train.meta_val_batch} DMS complexes/step, "
                   f"meta_lr={cfg.train.meta_lr}", flush=True)
 
-    # Meta-Weight-Net (Shu et al. 2019): persistent loss->weight MLP + its own optimizer.
-    wnet = opt_w = None
-    if use_metalearn and cfg.train.meta_method == "mwnet":
-        wnet = MetaWeightNet(cfg.train.meta_wnet_hidden).to(device)
-        opt_w = torch.optim.Adam(wnet.parameters(), lr=cfg.train.meta_wnet_lr)
-        print(f"[train] meta_method=MW-Net (Shu 2019): hidden={cfg.train.meta_wnet_hidden}, "
-              f"wnet_lr={cfg.train.meta_wnet_lr}, alpha(meta_lr)={cfg.train.meta_lr}", flush=True)
-    elif use_metalearn:
-        print(f"[train] meta_method=L2RW (Ren 2018)", flush=True)
-
     # Weights & Biases (per-step + per-epoch loss/metrics tracking)
     wb = None
     if cfg.wandb.enabled:
@@ -240,12 +230,8 @@ def main() -> int:
                            np.random.choice(len(meta_val_items), k, replace=False)]
                     vb = to_device(collate(sel), device)
                     vmask = mode_mask(vb["mask"], mode)
-                if cfg.train.meta_method == "mwnet":
-                    out = mwnet_step(model, wnet, b, eff_mask, vb, vmask, loss_fn,
-                                     opt, opt_w, cfg, alpha)
-                else:
-                    out = reweight_step(model, b, eff_mask, vb, vmask, loss_fn,
-                                        opt, cfg, alpha)   # None if batch has no labels
+                out = reweight_step(model, b, eff_mask, vb, vmask, loss_fn,
+                                    opt, cfg, alpha)     # None if batch has no labels
             if out is not None:
                 lv, wmean, wzero = out
                 wstats = (wmean, wzero)

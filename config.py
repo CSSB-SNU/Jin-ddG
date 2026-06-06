@@ -246,9 +246,6 @@ class TrainCfg:
     alpha_power: float = 1.0
     select_metric: str = "macro_f1"     # {macro_f1, acc, auroc_destab, mean_auroc}
     select_on: str = "val"              # checkpoint-selection set: {"val"(meta), "test"(held-out)}
-    meta_method: str = "l2rw"           # {"l2rw"(Ren 2018), "mwnet"(Shu 2019 Meta-Weight-Net)}
-    meta_wnet_hidden: int = 100         # MW-Net hidden units (1-layer MLP)
-    meta_wnet_lr: float = 1e-3          # MW-Net (Theta) optimizer lr (beta)
     patience: int = 15
     num_workers: int = 4
     seed: int = 0
@@ -290,7 +287,6 @@ _ENUMS = {
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "mean_auroc"},
     "train.meta_weight_unit": {"complex", "entry"},
     "train.select_on": {"val", "test"},
-    "train.meta_method": {"l2rw", "mwnet"},
     "eval.split": {"val", "test", "both"},
     "wandb.mode": {"online", "offline", "disabled"},
 }

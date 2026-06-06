@@ -23,81 +23,8 @@ real parameter update still uses the caller's AdamW optimiser.
 from __future__ import annotations
 
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
 from torch.func import functional_call
 from torch.nn.utils import clip_grad_norm_
-
-
-class MetaWeightNet(nn.Module):
-    """Shu et al. 2019 Meta-Weight-Net: an explicit weighting function V(loss; Theta),
-    a 1-hidden-layer MLP (ReLU) mapping a per-sample loss scalar -> weight in (0,1)
-    (sigmoid). Persistent params Theta are meta-learned on the clean validation set.
-    Unlike L2RW (which re-solves per-batch weights with no function and L1-normalizes),
-    MW-Net learns a reusable loss->weight curve and does NOT normalize."""
-
-    def __init__(self, hidden: int = 100):
-        super().__init__()
-        self.l1 = nn.Linear(1, hidden)
-        self.l2 = nn.Linear(hidden, 1)
-
-    def forward(self, loss: torch.Tensor) -> torch.Tensor:
-        # loss [M] -> weight [M] in (0,1). Loss is an input FEATURE (detached): the
-        # weight acts as a coefficient on grad_w, so V depends on Theta, not on w.
-        h = F.relu(self.l1(loss.detach().view(-1, 1)))
-        return torch.sigmoid(self.l2(h)).view(-1)
-
-
-def mwnet_step(model, wnet, b, eff_mask, val_batch, val_mask, loss_fn, opt, opt_w,
-               cfg, alpha, clip: float = 5.0):
-    """One Meta-Weight-Net training step (Shu et al. 2019, Algorithm 1) at per-entry
-    granularity. Updates BOTH the model (opt) and the weight-net Theta (opt_w) in place.
-    Returns (loss_value, w_mean, w_frac_low) or None if the batch has no labels."""
-    params = dict(model.named_parameters())
-    gamma = cfg.train.gamma
-    a_lr = cfg.train.meta_lr                          # virtual classifier step size alpha
-
-    # per-entry train loss
-    logits_f = model(b)
-    c_f = loss_fn(logits_f, b["y"], eff_mask, gamma=gamma, alpha=alpha, reduction="none")
-    if c_f.numel() == 0:
-        return None
-
-    # 1) virtual weighted classifier step: theta_hat(Theta) = w - a_lr*grad_w[mean(V(C)*C)]
-    v = wnet(c_f)                                      # [M], differentiable in Theta
-    l_weighted = (v * c_f).mean()
-    grads = torch.autograd.grad(l_weighted, params.values(), create_graph=True,
-                                allow_unused=True)
-    theta_hat = {n: (p if g is None else p - a_lr * g)
-                 for (n, p), g in zip(params.items(), grads)}
-
-    # 2) clean DMS-validation loss at theta_hat -> meta-gradient on Theta (dropout off)
-    was = model.training
-    model.eval()
-    try:
-        l_meta = loss_fn(functional_call(model, theta_hat, (val_batch,)),
-                         val_batch["y"], val_mask, gamma=gamma, alpha=alpha)
-    finally:
-        if was:
-            model.train()
-    gw = torch.autograd.grad(l_meta, tuple(wnet.parameters()), retain_graph=True)
-    opt_w.zero_grad()
-    for p, g in zip(wnet.parameters(), gw):
-        p.grad = g
-    opt_w.step()
-
-    # 3) real classifier step with the UPDATED Theta (weights detached, reuse c_f graph)
-    with torch.no_grad():
-        w = wnet(c_f.detach())
-    l_real = (w * c_f).mean()
-    if not torch.isfinite(l_real):
-        raise RuntimeError(f"non-finite MW-Net loss ({float(l_real)}); "
-                           f"cids {b['cids'][:8]}")
-    opt.zero_grad()
-    l_real.backward()
-    clip_grad_norm_(model.parameters(), clip)
-    opt.step()
-    return float(l_real.detach()), float(w.mean()), float((w < 0.05).float().mean())
 
 
 def entry_graph_ids(eff_mask: torch.Tensor, batch_vec: torch.Tensor) -> torch.Tensor:
