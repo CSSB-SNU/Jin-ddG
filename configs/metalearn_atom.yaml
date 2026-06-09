@@ -1,0 +1,62 @@
+# Hierarchical atom->residue HierEGNN (GatorAffinity-style) + L2RW reweighting.
+# = configs/metalearn.yaml, but with the atom tower ON and baked-in "cvh" eval
+# setting (5-fold CV, held-out-test selection, per-entry weights) so only the fold
+# index varies per run. Compared fold-for-fold against the residue-only L2RW runs
+# (cvh_f0..f4) -- the fold partition is rng(0)-fixed so held-out sets match exactly.
+#
+#   for f in 0 1 2 3 4; do
+#     srun -p h100 --qos=cssb_h100 --gres=gpu:h100:1 -c 8 --mem=32G -t 600 \
+#       pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#       python -u /home/psh/MetaLearning/train.py --config configs/metalearn_atom.yaml \
+#       --set train.meta_fold=$f --run-name atom_cvh_f$f \
+#       > /home/psh/MetaLearning/runs/atom_cvh_f$f.log 2>&1 &
+#   done; wait
+data:
+  mutation_mode: all
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false        # coords off (user decision); drops coord_mlp
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3
+  target_aware_head: false
+  use_atom_graph: true         # <-- HierEGNN: atom GNN -> cross-attn pool -> fuse -> residue GNN
+  d_atom: 64
+  atom_layers: 2
+  atom_edge_dim: 2
+  att_dim: 32
+  atom_pool: attn              # GatorAffinity-style cross-attention pooling
+  n_elements: 6                # C/N/O/S/P/X
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd
+  gamma: 2.0
+  alpha: true
+  alpha_power: 0.5
+  select_metric: macro_f1
+  select_on: test              # select best ckpt on the leak-free held-out fold
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  use_metalearn: true
+  meta_lr: 1.0e-3
+  meta_val_batch: 0            # full DMS set every step (drop to 8 if OOM)
+  meta_weight_unit: entry      # per-(residue,target-AA) weights (no all-zero collapse)
+  meta_n_folds: 5              # 5-fold CV over DMS complexes
+  meta_fold: 0                 # overridden per run via --set train.meta_fold=$f
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

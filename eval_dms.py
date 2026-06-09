@@ -23,8 +23,8 @@ from sklearn.metrics import (confusion_matrix, precision_recall_fscore_support,
                              roc_auc_score)
 
 import config as C
-from dataset import collate, to_device
-from egnn import EGNN
+from dataset import attach_atoms, attach_esm, collate, to_device
+from egnn import build_model
 
 
 def load_dms_labels(path=C.DMS_LABELS_JSON) -> dict[str, list[dict]]:
@@ -70,6 +70,8 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     """Per-(node, target-AA) DMS evaluation. Model output is [N,20,3]; each DMS
     label carries node_idx + aa_idx (target AA). mode='ala' uses only alanine labels."""
     model.eval()
+    want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
+    want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
     y_true, y_pred, probs = [], [], []
     per_ab = defaultdict(lambda: {"t": [], "p": []})
     per_tgt = defaultdict(lambda: {"t": [], "p": []})
@@ -81,6 +83,10 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         used_cids.append(cid)
         d = torch.load(C.dms_graph_path(cid), map_location="cpu",
                        weights_only=False)
+        if want_atoms:
+            attach_atoms(d, cid, dms=True, required=True)
+        if want_esm:
+            attach_esm(d, cid, dms=True, required=True)
         batch = to_device(collate([d]), device)
         prob = F.softmax(model(batch), dim=-1).cpu()        # [N,20,3]
         for e in labs:
@@ -142,7 +148,7 @@ def main() -> int:
     split = json.loads(C.SPLIT_JSON.read_text())
     by_cid = load_dms_labels()
     ckpt = torch.load(a.ckpt, map_location=a.device, weights_only=False)
-    model = EGNN(**ckpt["model_kwargs"]).to(a.device)
+    model = build_model(ckpt["model_kwargs"]).to(a.device)
     model.load_state_dict(ckpt["model_state"])
     print(f"[eval] mutation_mode={mode}")
 

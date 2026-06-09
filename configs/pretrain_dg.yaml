@@ -1,0 +1,80 @@
+# Joint pretraining: residue ddG head + graph-level dG head, with antigen-cluster 5-fold CV.
+#
+#   - ddG head: per-residue [N,20,3], FoldX saturation ddG (unchanged).
+#   - dG  head: graph-level SCALAR binding-strength score trained by MARGIN RANKING.
+#     Pairs are formed between (ab,ag) groups (one rep/group/epoch, re-drawn over rounds)
+#     that differ by >= dg_pair_min_fold (10x) in affinity. Train value = FoldX WT dG
+#     (wt_bind.json); val value = log10(SAbDab Kd) (affinity_cluster_map.csv). Score is
+#     learned to increase with weaker binding (higher Kd).
+#   - Checkpoint selected by dG-affinity VAL Spearman(score, log Kd).
+#   - cv_folds=5: ddG (DMS) and dG (affinity) eval sets are each grouped into 5
+#     antigen-40%-cluster folds; fold cv_fold = held-out leak-free TEST (kept in FoldX
+#     training, excluded from selection). One run per fold -> 5 runs = full CV.
+#
+# Build labels first (login node), then launch all 5 folds at once:
+#   pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -m data_prep.build_dg_labels
+#   for f in 0 1 2 3 4; do
+#     srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=40G -t 600 \
+#       pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#       python -u /home/psh/MetaLearning/train.py --config configs/pretrain_dg.yaml \
+#       --set train.cv_fold=$f --run-name pdg_f$f \
+#       > /home/psh/MetaLearning/runs/pdg_f$f.log 2>&1 &
+#   done; wait
+data:
+  mutation_mode: all
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: true
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: false
+  use_dg_head: true            # add the graph-level dG head (scalar ranking score)
+  dg_pool: attn                # node->graph pooling: {attn, sum, mean}
+  dg_att_dim: 64
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd
+  gamma: 2.0
+  alpha: true                  # ddG class weights (dG head uses no alpha regardless)
+  alpha_power: 0.5
+  select_metric: macro_f1      # ignored when use_dg_head (selection = dG-affinity Spearman)
+  select_on: test              # dG head: select/early-stop on held-out TEST fold Spearman (else VAL)
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  # --- meta-learning (L2RW): ALWAYS ON during pretraining. Reweights FoldX ddG train
+  #     samples by the DMS-val ddG gradient (Ren et al. 2018). The antigen-cluster held-out
+  #     fold (cv_fold) is excluded from the meta-loop & selection automatically. ---
+  use_metalearn: true
+  meta_lr: 1.0e-3              # virtual SGD step size
+  meta_val_batch: 0           # 0 = full DMS val set every step
+  meta_weight_unit: entry     # per-entry weights (avoids all-zero collapse)
+  meta_weight_mode: l2rw      # clamp(>=0)+L1 (Ren 2018)
+  dg_loss_weight: 1.0          # scales the dG ranking pass (its own optimizer step)
+  dg_margin: 1.0               # MarginRankingLoss margin
+  dg_pair_min_fold: 10.0       # only pair samples >= 10x apart in affinity (Kd)
+  dg_intra_per_cluster: 10     # add intra-antigen pairs, <=10 per antigen cluster (~1:1 intra:inter)
+  dg_batch_pairs: 32           # pairs per dG-ranking batch
+  dg_match_rounds: 4           # re-draw rounds to match leftover (ab,ag) groups
+  cv_folds: 5                  # antigen-cluster grouped 5-fold CV (ddG + dG, independent)
+  cv_fold: 0                   # held-out TEST fold for THIS run (override per fold)
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

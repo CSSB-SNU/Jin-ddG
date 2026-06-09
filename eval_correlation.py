@@ -25,8 +25,8 @@ import torch.nn.functional as F
 from scipy.stats import pearsonr, spearmanr
 
 import config as C
-from dataset import collate, to_device
-from egnn import EGNN
+from dataset import attach_atoms, attach_esm, collate, to_device
+from egnn import build_model
 
 
 def dms_mutation_value(df):
@@ -60,6 +60,87 @@ def report(tag, x, y):
           f"Spearman rho={sr:+.3f} (p={sp:.1e})")
 
 
+def plot_per_antibody(meas, path, score_key="s_prob"):
+    """Per-antibody (per-sample) scatter grid: model score vs DMS ddG. `meas` = list of
+    {ab, <score_key>, ddg}. One subplot per antibody, ordered by antigen target."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from pathlib import Path
+    per_ab = defaultdict(list)
+    for r in meas:
+        per_ab[r["ab"]].append(r)
+    abs_sorted = sorted(per_ab, key=lambda ab: (C.DMS_TARGET.get(ab, "?"), ab))
+    ncol = 5
+    nrow = math.ceil(len(abs_sorted) / ncol)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(3.3 * ncol, 3.1 * nrow))
+    axes = np.atleast_1d(axes).flatten()
+    for i, ab in enumerate(abs_sorted):
+        v = per_ab[ab]
+        x = np.array([r[score_key] for r in v])
+        y = np.array([r["ddg"] for r in v])
+        ax = axes[i]
+        ax.scatter(x, y, s=14, alpha=0.55, color="#2b6cb0", edgecolor="none")
+        tgt = C.DMS_TARGET.get(ab, "?")
+        name = ab.split("_", 1)[-1][:16]
+        if len(v) >= 4 and x.std() > 0:
+            sr = spearmanr(x, y).correlation
+            pr = pearsonr(x, y)[0]
+            m, b = np.polyfit(x, y, 1)
+            xs = np.linspace(x.min(), x.max(), 50)
+            ax.plot(xs, m * xs + b, "r-", lw=1.3)
+            ax.set_title(f"{name} [{tgt}]\nrho={sr:+.2f} r={pr:+.2f} n={len(v)}", fontsize=8)
+        else:
+            ax.set_title(f"{name} [{tgt}] n={len(v)}", fontsize=8)
+        ax.axhline(0, color="gray", lw=0.5, ls="--")
+        ax.tick_params(labelsize=6)
+    for j in range(len(abs_sorted), len(axes)):
+        axes[j].axis("off")
+    px = np.array([r[score_key] for r in meas]); py = np.array([r["ddg"] for r in meas])
+    fig.suptitle("Per-antibody: model score (-P[stab]+P[destab]) vs DMS dDG   |   pooled "
+                 f"Pearson r={pearsonr(px, py)[0]:+.3f}, Spearman rho="
+                 f"{spearmanr(px, py).correlation:+.3f}", fontsize=11)
+    fig.supxlabel("model score")
+    fig.supylabel("DMS dDG = -RT ln(rel. affinity)  [kcal/mol]")
+    fig.tight_layout(rect=[0.01, 0.01, 1, 0.97])
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=140)
+    print(f"[plot] saved per-antibody grid ({len(abs_sorted)} subplots) -> {path}")
+
+
+def plot_pooled(meas, path, score_key="s_prob"):
+    """Single pooled scatter (all residues), coloured by antigen target."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from pathlib import Path
+    x = np.array([r[score_key] for r in meas])
+    y = np.array([r["ddg"] for r in meas])
+    targets = sorted({C.DMS_TARGET.get(r["ab"], "?") for r in meas})
+    cmap = plt.cm.get_cmap("tab20", len(targets))
+    tcol = {t: cmap(i) for i, t in enumerate(targets)}
+    pr, pp = pearsonr(x, y); sr, sp = spearmanr(x, y)
+    fig, ax = plt.subplots(figsize=(7.5, 6.5))
+    for t in targets:
+        idx = [i for i, r in enumerate(meas) if C.DMS_TARGET.get(r["ab"], "?") == t]
+        ax.scatter(x[idx], y[idx], s=20, alpha=0.6, color=tcol[t],
+                   edgecolor="none", label=f"{t} (n={len(idx)})")
+    m, b = np.polyfit(x, y, 1)
+    xs = np.linspace(x.min(), x.max(), 100)
+    ax.plot(xs, m * xs + b, "k-", lw=2,
+            label=f"fit: Pearson r={pr:+.3f} (p={pp:.1e})\nSpearman rho={sr:+.3f}")
+    ax.axhline(0, color="gray", lw=0.6, ls="--")
+    ax.axvline(0, color="gray", lw=0.6, ls="--")
+    ax.set_xlabel("model score  (-P[stab] + P[destab])")
+    ax.set_ylabel("DMS experimental dDG = -RT ln(rel. affinity)  [kcal/mol]")
+    ax.set_title(f"All DMS residues (n={len(meas)}): model score vs DMS dDG")
+    ax.legend(loc="center left", bbox_to_anchor=(1.0, 0.5), fontsize=7, frameon=False)
+    fig.tight_layout()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    print(f"[plot] saved pooled scatter -> {path}")
+
+
 @torch.no_grad()
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -76,8 +157,10 @@ def main() -> int:
     mode = cfg.data.mutation_mode
 
     ckpt = torch.load(a.ckpt, map_location=a.device, weights_only=False)
-    model = EGNN(**ckpt["model_kwargs"]).to(a.device).eval()
+    model = build_model(ckpt["model_kwargs"]).to(a.device).eval()
     model.load_state_dict(ckpt["model_state"])
+    want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
+    want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
 
     labels = json.loads(C.DMS_LABELS_JSON.read_text())["labels"]
     if mode == "ala":
@@ -94,6 +177,10 @@ def main() -> int:
     n_nb = n_norel = 0
     for cid, labs in by_cid.items():
         g = torch.load(C.dms_graph_path(cid), map_location="cpu", weights_only=False)
+        if want_atoms:
+            attach_atoms(g, cid, dms=True, required=True)
+        if want_esm:
+            attach_esm(g, cid, dms=True, required=True)
         b = to_device(collate([g]), a.device)
         logits = model(b).cpu()
         probs = F.softmax(logits, dim=-1)
@@ -143,82 +230,9 @@ def main() -> int:
               f"prob={np.mean(rhos_p):+.3f}  (over {len(rhos_l)} antibodies)")
 
     if a.plot:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        from pathlib import Path
-        per_ab = defaultdict(list)
-        for r in meas:
-            per_ab[r["ab"]].append(r)
-        # one subplot per antibody (= one DMS scan target), ordered by antigen target
-        abs_sorted = sorted(per_ab, key=lambda ab: (C.DMS_TARGET.get(ab, "?"), ab))
-        ncol = 5
-        nrow = math.ceil(len(abs_sorted) / ncol)
-        fig, axes = plt.subplots(nrow, ncol, figsize=(3.3 * ncol, 3.1 * nrow))
-        axes = np.atleast_1d(axes).flatten()
-        for i, ab in enumerate(abs_sorted):
-            v = per_ab[ab]
-            x = np.array([r["s_prob"] for r in v])
-            y = np.array([r["ddg"] for r in v])
-            ax = axes[i]
-            ax.scatter(x, y, s=14, alpha=0.55, color="#2b6cb0", edgecolor="none")
-            tgt = C.DMS_TARGET.get(ab, "?")
-            name = ab.split("_", 1)[-1][:16]
-            if len(v) >= 4:
-                sr = spearmanr(x, y).correlation
-                pr = pearsonr(x, y)[0]
-                m, b = np.polyfit(x, y, 1)
-                xs = np.linspace(x.min(), x.max(), 50)
-                ax.plot(xs, m * xs + b, "r-", lw=1.3)
-                ax.set_title(f"{name} [{tgt}]\nρ={sr:+.2f} r={pr:+.2f} n={len(v)}",
-                             fontsize=8)
-            else:
-                ax.set_title(f"{name} [{tgt}] n={len(v)}", fontsize=8)
-            ax.axhline(0, color="gray", lw=0.5, ls="--")
-            ax.tick_params(labelsize=6)
-        for j in range(len(abs_sorted), len(axes)):
-            axes[j].axis("off")
-        px = np.array([r["s_prob"] for r in meas]); py = np.array([r["ddg"] for r in meas])
-        fig.suptitle("Per-antibody: model alanine-scan score (-P[stab]+P[destab]) vs "
-                     f"DMS ΔΔG   |   pooled Pearson r={pearsonr(px, py)[0]:+.3f}, "
-                     f"Spearman ρ={spearmanr(px, py).correlation:+.3f}", fontsize=11)
-        fig.supxlabel("model alanine-scan score")
-        fig.supylabel("DMS ΔΔG = -RT ln(rel. affinity)  [kcal/mol]")
-        fig.tight_layout(rect=[0.01, 0.01, 1, 0.97])
-        Path(a.plot).parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(a.plot, dpi=140)
-        print(f"\n[plot] saved per-antibody grid ({len(abs_sorted)} subplots) -> {a.plot}")
-
+        plot_per_antibody(meas, a.plot)
     if a.plot_total:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-        from pathlib import Path
-        x = np.array([r["s_prob"] for r in meas])
-        y = np.array([r["ddg"] for r in meas])
-        targets = sorted({C.DMS_TARGET.get(r["ab"], "?") for r in meas})
-        cmap = plt.cm.get_cmap("tab20", len(targets))
-        tcol = {t: cmap(i) for i, t in enumerate(targets)}
-        pr, pp = pearsonr(x, y); sr, sp = spearmanr(x, y)
-        fig, ax = plt.subplots(figsize=(7.5, 6.5))
-        for t in targets:
-            idx = [i for i, r in enumerate(meas) if C.DMS_TARGET.get(r["ab"], "?") == t]
-            ax.scatter(x[idx], y[idx], s=20, alpha=0.6, color=tcol[t],
-                       edgecolor="none", label=f"{t} (n={len(idx)})")
-        m, b = np.polyfit(x, y, 1)
-        xs = np.linspace(x.min(), x.max(), 100)
-        ax.plot(xs, m * xs + b, "k-", lw=2,
-                label=f"fit: Pearson r={pr:+.3f} (p={pp:.1e})\nSpearman ρ={sr:+.3f}")
-        ax.axhline(0, color="gray", lw=0.6, ls="--")
-        ax.axvline(0, color="gray", lw=0.6, ls="--")
-        ax.set_xlabel("model alanine-scan score  (-P[stab] + P[destab])")
-        ax.set_ylabel("DMS experimental ΔΔG = -RT ln(rel. affinity)  [kcal/mol]")
-        ax.set_title(f"All DMS residues (n={len(meas)}): model alanine-scan score vs DMS ΔΔG")
-        ax.legend(loc="center left", bbox_to_anchor=(1.0, 0.5), fontsize=7, frameon=False)
-        fig.tight_layout()
-        Path(a.plot_total).parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(a.plot_total, dpi=150, bbox_inches="tight")
-        print(f"[plot] saved pooled scatter -> {a.plot_total}")
+        plot_pooled(meas, a.plot_total)
     return 0
 
 

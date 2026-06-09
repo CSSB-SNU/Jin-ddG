@@ -26,3 +26,6 @@ figures/
 .vscode/
 .idea/
 .DS_Store
+
+# Proteinbase dataset dump (regenerable; large CSV + extracted tables)
+data_proteinbase/

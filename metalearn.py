@@ -99,12 +99,22 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, al
         if was_training:
             model.train()
 
-    # 5) meta-gradient w.r.t. eps -> non-negative, batch-normalised weights (Eq. 7-9).
+    # 5) meta-gradient w.r.t. eps -> per-sample weights.
     #    retain_graph=True so the base -> params subgraph survives the real backward.
     grad_eps = torch.autograd.grad(l_val, eps, retain_graph=True)[0]   # [M] or [B]
-    w_tilde = (-grad_eps).clamp(min=0.0)
-    denom = w_tilde.sum()
-    w = (w_tilde / denom) if float(denom) > 0.0 else w_tilde          # delta(.) degenerate case
+    if getattr(cfg.train, "meta_weight_mode", "l2rw") == "softmax":
+        # Softer alternative to the hard clamp: every sample keeps a (small) positive
+        # weight; samples whose -grad_eps is larger (more aligned with reducing the DMS
+        # val loss) get more weight, smoothly. Standardise -grad_eps so the temperature
+        # is scale-invariant across steps; softmax sums to 1 like the L1-normalised clamp.
+        g = -grad_eps
+        g = (g - g.mean()) / (g.std() + 1e-8)
+        w = torch.softmax(g / max(float(cfg.train.meta_temp), 1e-6), dim=0)
+    else:
+        # Ren et al. 2018 (Eq. 7-9): w = max(-grad_eps, 0) / sum (hard clamp -> ~half 0).
+        w_tilde = (-grad_eps).clamp(min=0.0)
+        denom = w_tilde.sum()
+        w = (w_tilde / denom) if float(denom) > 0.0 else w_tilde      # delta(.) degenerate case
 
     # 6) real reweighted update with AdamW (reuse the train forward's loss graph)
     l_hat = (w.detach() * base).sum()

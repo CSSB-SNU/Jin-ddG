@@ -92,6 +92,85 @@ def chain_seq(model, chain_id: str) -> str:
     return "".join(r["aa"] for r in collect_chain(model, chain_id))
 
 
+def build_from_cif(model, ab_chains: list, ag_chains: list, cid: str) -> dict:
+    """Build an interface graph dict from an ALREADY-LOADED gemmi model + explicit
+    ab/ag chain ids. Same node/edge logic as build_one (cross-type CA<=10A OR non-H<=6A
+    nodes; non-H<=4.5A edges; edge_attr=[min_nonH_dist, is_inter]) but no download/save.
+    y/mask are placeholders (dG has no per-residue labels). Used by build_abrank_graphs."""
+    ab_res, ag_res = [], []
+    for c in ab_chains:
+        ab_res += collect_chain(model, c)
+    for c in ag_chains:
+        ag_res += collect_chain(model, c)
+    if not ab_res or not ag_res:
+        raise RuntimeError(f"{cid}: empty ab/ag ({len(ab_res)}/{len(ag_res)})")
+
+    ab_hit, ag_hit = set(), set()
+    ab_ca = np.array([r["ca"] for r in ab_res]); ag_ca = np.array([r["ca"] for r in ag_res])
+    for ai, nbrs in enumerate(cKDTree(ag_ca).query_ball_point(ab_ca, r=10.0)):
+        if nbrs:
+            ab_hit.add(ai); ag_hit.update(nbrs)
+    ab_at = np.vstack([r["atoms"] for r in ab_res])
+    ag_at = np.vstack([r["atoms"] for r in ag_res])
+    ab_own = np.concatenate([[i] * len(r["atoms"]) for i, r in enumerate(ab_res)])
+    ag_own = np.concatenate([[i] * len(r["atoms"]) for i, r in enumerate(ag_res)])
+    for k, nbrs in enumerate(cKDTree(ag_at).query_ball_point(ab_at, r=6.0)):
+        if nbrs:
+            ab_hit.add(int(ab_own[k])); ag_hit.update(int(ag_own[j]) for j in nbrs)
+    if not ab_hit or not ag_hit:
+        raise RuntimeError(f"{cid}: no interface nodes")
+
+    ab_sel = sorted(ab_hit, key=lambda i: (ab_res[i]["chain"], ab_res[i]["label_seq"]))
+    ag_sel = sorted(ag_hit, key=lambda i: (ag_res[i]["chain"], ag_res[i]["label_seq"]))
+    nodes = [{**ab_res[i], "side": "ab"} for i in ab_sel] + \
+            [{**ag_res[i], "side": "ag"} for i in ag_sel]
+    n = len(nodes)
+
+    atom_xyz, owner = [], []
+    for ni, nd in enumerate(nodes):
+        for xyz in nd["atoms"]:
+            atom_xyz.append(xyz); owner.append(ni)
+    atom_xyz = np.asarray(atom_xyz); owner = np.asarray(owner)
+    pairs = cKDTree(atom_xyz).query_pairs(r=4.5, output_type="ndarray")
+    best = {}
+    if pairs.size:
+        oa, ob = owner[pairs[:, 0]], owner[pairs[:, 1]]
+        m = oa != ob
+        d = np.linalg.norm(atom_xyz[pairs[m, 0]] - atom_xyz[pairs[m, 1]], axis=1)
+        for u, v, dist in zip(oa[m], ob[m], d):
+            lo, hi = (int(u), int(v)) if u < v else (int(v), int(u))
+            if (lo, hi) not in best or dist < best[(lo, hi)]:
+                best[(lo, hi)] = float(dist)
+    e_idx, e_dist, e_inter = [], [], []
+    for (lo, hi), dist in best.items():
+        e_idx.append((lo, hi)); e_dist.append(dist)
+        e_inter.append(1.0 if nodes[lo]["side"] != nodes[hi]["side"] else 0.0)
+    if e_idx:
+        ei = torch.tensor(e_idx, dtype=torch.long).t().contiguous()
+        ea = torch.tensor([[e_dist[k], e_inter[k]] for k in range(len(e_idx))],
+                          dtype=torch.float32)
+        edge_index = torch.cat([ei, ei.flip(0)], dim=1)
+        edge_attr = torch.cat([ea, ea], dim=0)
+    else:
+        edge_index = torch.zeros((2, 0), dtype=torch.long)
+        edge_attr = torch.zeros((0, 2), dtype=torch.float32)
+
+    pos = torch.tensor(np.array([nd["ca"] for nd in nodes]), dtype=torch.float32)
+    return {
+        "cid": cid, "num_nodes": n,
+        "aa_idx": torch.tensor([C.aa_to_idx(nd["aa"]) for nd in nodes], dtype=torch.long),
+        "side": torch.tensor([0 if nd["side"] == "ab" else 1 for nd in nodes], dtype=torch.long),
+        "pos": pos, "edge_index": edge_index, "edge_attr": edge_attr,
+        "y": torch.full((n,), C.IGNORE_INDEX, dtype=torch.long),
+        "mask": torch.zeros(n, dtype=torch.float32),
+        "node_chain": [nd["chain"] for nd in nodes],
+        "node_label_seq": [nd["label_seq"] for nd in nodes],
+        "node_side": [nd["side"] for nd in nodes],
+        "node_aa": [nd["aa"] for nd in nodes],
+        "n_ab": len(ab_sel), "n_ag": len(ag_sel), "n_inter": int(sum(e_inter)),
+    }
+
+
 def build_one(spec: dict) -> dict:
     cif = download_cif(spec["pdb"])
     model = gemmi.read_structure(str(cif))[0]

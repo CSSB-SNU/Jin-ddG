@@ -29,8 +29,8 @@ from scipy.stats import pearsonr, spearmanr
 from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
 
 import config as C
-from dataset import collate, to_device
-from egnn import EGNN
+from dataset import attach_atoms, attach_esm, collate, to_device
+from egnn import build_model
 
 
 def dms_mutation_rel(df):
@@ -112,8 +112,10 @@ def main() -> int:
     cfg = C.apply_overrides(C.load_config(a.config), a.overrides)
     mode = cfg.data.mutation_mode
     ckpt = torch.load(a.ckpt, map_location=a.device, weights_only=False)
-    model = EGNN(**ckpt["model_kwargs"]).to(a.device).eval()
+    model = build_model(ckpt["model_kwargs"]).to(a.device).eval()
     model.load_state_dict(ckpt["model_state"])
+    want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
+    want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
 
     labels = json.loads(C.DMS_LABELS_JSON.read_text())["labels"]
     if mode == "ala":
@@ -126,6 +128,10 @@ def main() -> int:
     rows = []
     for cid, labs in by_cid.items():
         g = torch.load(C.dms_graph_path(cid), map_location="cpu", weights_only=False)
+        if want_atoms:
+            attach_atoms(g, cid, dms=True, required=True)
+        if want_esm:
+            attach_esm(g, cid, dms=True, required=True)
         b = to_device(collate([g]), a.device)
         logits = model(b).cpu()
         probs = F.softmax(logits, dim=-1)
