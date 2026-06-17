@@ -67,6 +67,10 @@ def load_foldx_sat(cids: set) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--plot", default="figures/foldx_vs_dms_per_antibody.png")
+    ap.add_argument("--plot-total", default=None,
+                    help="also save a single POOLED scatter (all mutations) PNG here")
+    ap.add_argument("--xlim", default=None, help="pooled scatter x-range 'lo,hi'")
+    ap.add_argument("--ylim", default=None, help="pooled scatter y-range 'lo,hi'")
     a = ap.parse_args()
 
     labels = json.loads(C.DMS_LABELS_JSON.read_text())["labels"]
@@ -175,6 +179,40 @@ def main() -> int:
     Path(a.plot).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(a.plot, dpi=140)
     print(f"[fx] saved per-antibody grid ({len(abs_sorted)} subplots) -> {a.plot}")
+
+    # --- pooled single scatter (all mutations), coloured by antigen target ----------
+    if a.plot_total and len(px) >= 3:
+        flat = [(ab, fx, dms) for ab in pairs for (fx, dms) in pairs[ab]]
+        tgts = sorted({C.DMS_TARGET.get(ab, "?") for ab, _, _ in flat})
+        cmap = plt.cm.get_cmap("tab20", len(tgts))
+        tcol = {t: cmap(i) for i, t in enumerate(tgts)}
+        pr, pp = pearsonr(px, py); sr, sp = spearmanr(px, py)
+        fig2, ax = plt.subplots(figsize=(7.5, 6.5))
+        for t in tgts:
+            xs = [fx for ab, fx, _ in flat if C.DMS_TARGET.get(ab, "?") == t]
+            ys = [dms for ab, _, dms in flat if C.DMS_TARGET.get(ab, "?") == t]
+            ax.scatter(xs, ys, s=16, alpha=0.5, color=tcol[t], edgecolor="none",
+                       label=f"{t} (n={len(xs)})")
+        m, b = np.polyfit(px, py, 1)
+        gx = np.linspace(px.min(), px.max(), 100)
+        ax.plot(gx, m * gx + b, "k-", lw=2,
+                label=f"fit: Pearson r={pr:+.3f} (p={pp:.1e})\nSpearman rho={sr:+.3f}")
+        ax.axhline(0, color="gray", lw=0.6, ls="--"); ax.axvline(0, color="gray", lw=0.6, ls="--")
+        ax.set_xlabel("FoldX predicted ddG  [kcal/mol]")
+        ax.set_ylabel("DMS experimental ddG = -RT ln(rel. affinity)  [kcal/mol]")
+        title = f"All DMS mutations (n={len(px)}): FoldX ddG vs DMS ddG"
+        if a.xlim:
+            ax.set_xlim(*[float(x) for x in a.xlim.split(",")])
+        if a.ylim:
+            ax.set_ylim(*[float(x) for x in a.ylim.split(",")])
+        if a.xlim or a.ylim:
+            title += "  (zoom; fit/stats from full data)"
+        ax.set_title(title)
+        ax.legend(loc="center left", bbox_to_anchor=(1.0, 0.5), fontsize=7, frameon=False)
+        fig2.tight_layout()
+        Path(a.plot_total).parent.mkdir(parents=True, exist_ok=True)
+        fig2.savefig(a.plot_total, dpi=150, bbox_inches="tight")
+        print(f"[fx] saved pooled scatter -> {a.plot_total}")
     return 0
 
 

@@ -1,0 +1,51 @@
+# v5 (plain EGNN, no ESM, NO meta-learning) + per-node TORSION-ANGLE features.
+# = configs/all.yaml EXACTLY (v5 recipe: update_coords=true, all-saturation, emd,
+# alpha_power=0.5, no holdout/CV, use_metalearn=false) + model.use_torsion=true.
+# So the ONLY delta vs v5 is the added backbone+sidechain torsion node features
+# (tors_proj(tors_feat[N,14])), giving a clean v5 vs v5+torsion comparison on DMS.
+#
+# Prereq (run once): python -m data_prep.build_torsion_node_feats --which both --procs 8
+#                    -> cache/torsion_graphs/ + cache/torsion_dms_graphs/
+#
+#   srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=40G -t 600 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u /home/psh/MetaLearning/train.py --config configs/v5_torsion.yaml \
+#     --run-name v5_torsion > runs/v5_torsion.log 2>&1
+data:
+  mutation_mode: all
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: true
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3
+  target_aware_head: false
+  use_torsion: true            # <-- per-node backbone+sidechain torsion features (the only delta vs v5)
+  torsion_dim: 14
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd
+  gamma: 2.0
+  alpha: true
+  alpha_power: 0.5
+  select_metric: macro_f1
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  use_metalearn: false         # meta-learning OFF (plain v5 training)
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

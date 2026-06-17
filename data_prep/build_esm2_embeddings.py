@@ -54,17 +54,20 @@ def collect_cids() -> List[str]:
     return sorted(cids)
 
 
-def build_manifest(cids: List[str]) -> Tuple[dict, Dict[str, str]]:
+def build_manifest(cids: List[str], json_fn=None) -> Tuple[dict, Dict[str, str]]:
     """-> (manifest {cid: {chain: {hash,length,label_seq}}}, unique {hash: seq}).
 
     Reads every chain in the complex residue_map (antibody + antigen). Rows are
     [label_seq, auth_num, auth_icode, resname]; non-standard residues -> 'X'.
+    json_fn(cid)->Path locates each complex's residue_map JSON (default: the FoldX/DMS
+    complex JSON; SKEMPI passes its own SKEMPI_EXTRA_DIR resolver).
     """
+    json_fn = json_fn or C.complex_json_path
     manifest: dict = {}
     unique: Dict[str, str] = {}
     n_missing = 0
     for cid in tqdm(cids, desc="manifest", mininterval=2.0):
-        jp = C.complex_json_path(cid)
+        jp = json_fn(cid)
         if not jp.exists():
             n_missing += 1
             continue
@@ -150,7 +153,10 @@ def worker(rank: int, world_size: int, items: List[Tuple[str, str]], out_root: s
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-root", default=str(C.CACHE_DIR / "esm2"),
-                    help="Output dir; <out-root>/<sha16>.pt + manifest.json")
+                    help="Output dir for shared chain embeddings; <out-root>/<sha16>.pt")
+    ap.add_argument("--source", choices=["split", "skempi"], default="split",
+                    help="split = FoldX/DMS cids from split.json (manifest -> <out-root>/"
+                         "manifest.json); skempi = SKEMPI cids (manifest -> SKEMPI_ESM_MANIFEST)")
     ap.add_argument("--world-size", type=int, default=torch.cuda.device_count() or 1)
     ap.add_argument("--overwrite", action="store_true")
     args = ap.parse_args()
@@ -158,14 +164,25 @@ def main() -> None:
     out = Path(args.out_root)
     out.mkdir(parents=True, exist_ok=True)
 
-    cids = collect_cids()
-    print(f"[load] {len(cids)} cids from {C.SPLIT_JSON}", flush=True)
-    manifest, unique = build_manifest(cids)
+    # SKEMPI shares the hashed embedding store (out-root) but uses its own cid list,
+    # residue_map JSONs, and a separate manifest path (so it doesn't clobber split's).
+    if args.source == "skempi":
+        cids = [ln.strip() for ln in C.SKEMPI_MANIFEST.read_text().splitlines() if ln.strip()]
+        json_fn = lambda c: C.SKEMPI_EXTRA_DIR / f"{c}.json"   # noqa: E731
+        manifest_path = C.SKEMPI_ESM_MANIFEST
+        print(f"[load] {len(cids)} SKEMPI cids from {C.SKEMPI_MANIFEST}", flush=True)
+    else:
+        cids = collect_cids()
+        json_fn = None
+        manifest_path = out / "manifest.json"
+        print(f"[load] {len(cids)} cids from {C.SPLIT_JSON}", flush=True)
+
+    manifest, unique = build_manifest(cids, json_fn=json_fn)
     if not unique:
         raise SystemExit("no chain sequences extracted")
 
     # Write manifest up front (also valid for resumed runs); finalize summary after.
-    manifest_path = out / "manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
     summary = {"n_cids": len(manifest), "n_unique": len(unique),
                "model": "esm2_t33_650M_UR50D", "dim": ESM_DIM}
     manifest_path.write_text(json.dumps({"summary": summary, "manifest": manifest}))

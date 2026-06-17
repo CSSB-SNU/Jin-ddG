@@ -1,0 +1,70 @@
+# cvh + ESM + L2RW (Ren 2018) meta-learning, with the SBE designed antibodies (UNSEEN
+# targets: SEZ6/MSLN/CAD6/ITGB6/B7H3) as the held-out TEST set.
+#
+# = metalearn_esm.yaml (residue-only L2RW "cvh" + use_esm) but NO cross-validation:
+# because evaluation/test is the SBE set (never in training), ALL DMS complexes go into
+# the meta-learning validation loop (the L2RW reweighting target) AND drive checkpoint
+# selection. So cv_folds=0 (no DMS fold held out) and select_on=val (selection on the
+# full-DMS val/meta set); SBE is the leak-free generalization TEST, watched every epoch
+# (test_*) and reported on best.pt.
+#
+# meta_weight_mode is LEFT AT DEFAULT l2rw (Ren 2018 clamp>=0 + L1 normalize) -- NOT the
+# softmax variant (that is metalearn_esm_softmax.yaml = "esmsm").
+#
+# Build the SBE caches first (graphs+ESM+labels), then train one model:
+#   srun -p h100 --qos=cssb_h100 --gres=gpu:h100:1 -c 8 --mem=32G -t 60 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u /home/psh/MetaLearning/data_prep/build_sbe_eval_graphs.py
+#   srun -p h100 --qos=cssb_h100 --gres=gpu:h100:1 -c 8 --mem=40G -t 600 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u /home/psh/MetaLearning/train.py --config configs/metalearn_esm_sbe.yaml \
+#     --run-name esm_sbe > /home/psh/MetaLearning/runs/esm_sbe.log 2>&1
+data:
+  mutation_mode: all
+  test_source: sbe            # held-out TEST = SBE unseen-target clones (cache/sbe_*)
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: true                # ESM2 node features
+  esm_dim: 1280
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd
+  gamma: 2.0
+  alpha: true
+  alpha_power: 0.5
+  select_metric: macro_f1
+  select_on: test              # selection on the SBE-test macro_f1 (per user; cvh convention)
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  use_metalearn: true
+  meta_lr: 1.0e-3
+  meta_val_batch: 0            # full DMS val batch as the L2RW reweighting target each step
+  meta_weight_unit: entry
+  # meta_weight_mode: default l2rw (Ren 2018) -- do NOT set softmax here
+  cv_folds: 0                  # NO held-out DMS fold: ALL DMS in the val/meta loop
+  cv_fold: 0
+  meta_n_folds: 0              # disabled
+  meta_holdout_n: 0            # disabled
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

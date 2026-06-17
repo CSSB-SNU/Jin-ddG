@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -46,7 +47,11 @@ def compute_metrics(y_true, y_pred, probs) -> dict:
     if not y_true:
         return {"n": 0}
     yt = np.asarray(y_true); yp = np.asarray(y_pred); pr = np.asarray(probs)
-    labels = list(range(C.N_CLASSES))
+    # n_classes from the probability vector width (3 = ordinal band, 2 = binary at 0).
+    n_cls = pr.shape[1] if pr.ndim == 2 and pr.shape[1] in (2, 3) else C.N_CLASSES
+    labels = list(range(n_cls))
+    names = C.class_names(n_cls)
+    destab = n_cls - 1                       # most-destabilizing class index (2 or 1)
     p, r, f, sup = precision_recall_fscore_support(
         yt, yp, labels=labels, zero_division=0)
     cm = confusion_matrix(yt, yp, labels=labels)
@@ -55,24 +60,31 @@ def compute_metrics(y_true, y_pred, probs) -> dict:
         "accuracy": float((yt == yp).mean()),
         "ordinal_mae": float(np.abs(yt - yp).mean()),   # off-by-2 worse than off-by-1
         "macro_f1": float(f.mean()),
-        "per_class": {C.CLASS_NAMES[c]: {
+        "per_class": {names[c]: {
             "precision": float(p[c]), "recall": float(r[c]),
             "f1": float(f[c]), "support": int(sup[c])} for c in labels},
-        "confusion_matrix": cm.tolist(),       # rows=true, cols=pred (0,1,2)
-        "auroc_destab_vs_rest": _auroc((yt == 2).astype(int), pr[:, 2]),
+        "confusion_matrix": cm.tolist(),       # rows=true, cols=pred
+        "auroc_destab_vs_rest": _auroc((yt == destab).astype(int), pr[:, destab]),
         "auroc_stab_vs_rest": _auroc((yt == 0).astype(int), pr[:, 0]),
     }
 
 
 @torch.no_grad()
 def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
-             mode: str = "all") -> dict:
-    """Per-(node, target-AA) DMS evaluation. Model output is [N,20,3]; each DMS
-    label carries node_idx + aa_idx (target AA). mode='ala' uses only alanine labels."""
+             mode: str = "all", source: str = "dms", reg: bool = False) -> dict:
+    """Per-(node, target-AA) evaluation. Classification: model output [N,20,C]; each label
+    carries node_idx + aa_idx + dms_class. reg=True: regression head [N,20,1] -> predicted
+    ΔΔG; each label needs a continuous 'ddg'. mode='ala' uses only alanine labels. source
+    selects the graph/ESM cache: 'skempi' (meta-val), 'sbe' (held-out TEST), else DMS."""
     model.eval()
+    skempi = (source == "skempi")
+    sbe = (source == "sbe")
     want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
     want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
-    y_true, y_pred, probs = [], [], []
+    want_ab_plm = hasattr(model, "ab_proj")          # EGNN(use_ab_plm) -> needs ab_feat/ab_mask
+    want_torsion = hasattr(model, "tors_proj")       # EGNN(use_torsion) -> needs tors_feat
+    y_true, y_pred, probs = [], [], []               # classification (+ binned, for reg)
+    reg_pred, reg_true = [], []                       # continuous (reg only)
     per_ab = defaultdict(lambda: {"t": [], "p": []})
     per_tgt = defaultdict(lambda: {"t": [], "p": []})
     used_cids = []
@@ -81,29 +93,53 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         if not labs:
             continue
         used_cids.append(cid)
-        d = torch.load(C.dms_graph_path(cid), map_location="cpu",
-                       weights_only=False)
+        gp = (C.sbe_graph_path(cid) if sbe
+              else C.skempi_graph_path(cid) if skempi else C.dms_graph_path(cid))
+        d = torch.load(gp, map_location="cpu", weights_only=False)
         if want_atoms:
             attach_atoms(d, cid, dms=True, required=True)
         if want_esm:
-            attach_esm(d, cid, dms=True, required=True)
+            attach_esm(d, cid, dms=not skempi, required=True,
+                       source="sbe" if sbe else "skempi" if skempi else "foldx")
+        if want_ab_plm:
+            from dataset import attach_ab_plm
+            attach_ab_plm(d, cid, model.ab_plm_model, dms=True, required=True)
+        if want_torsion:
+            from dataset import attach_torsion
+            attach_torsion(d, cid, dms=not skempi, required=True)
         batch = to_device(collate([d]), device)
-        prob = F.softmax(model(batch), dim=-1).cpu()        # [N,20,3]
+        out = model(batch)
+        grid = out.reshape(out.shape[0], out.shape[1]).cpu() if reg else None   # [N,20] ddG
+        prob = None if reg else F.softmax(out, dim=-1).cpu()                     # [N,20,C]
         for e in labs:
             mt = e.get("mt_aa", "A")
             if mode == "ala" and mt != "A":
                 continue
             aa = e.get("aa_idx", C.AA_TO_IDX.get(mt, 0))
-            pv = prob[e["node_idx"], aa] if prob.dim() == 3 else prob[e["node_idx"]]
-            pred = int(pv.argmax())
-            y_true.append(int(e["dms_class"]))
-            y_pred.append(pred)
-            probs.append(pv.tolist())
-            per_ab[e["antibody"]]["t"].append(int(e["dms_class"]))
-            per_ab[e["antibody"]]["p"].append(pred)
-            per_tgt[mt]["t"].append(int(e["dms_class"]))
-            per_tgt[mt]["p"].append(pred)
-    m = compute_metrics(y_true, y_pred, probs)
+            if reg:
+                if e.get("ddg") is None:
+                    continue
+                pv = float(grid[e["node_idx"], aa])      # predicted ΔΔG
+                tv = float(e["ddg"])                     # measured ΔΔG
+                # bin BOTH at the DMS-scale cutoffs for the 3-class report
+                tcls = C.ddg_to_class(tv, lo=C.DDG_LO_DMS, hi=C.DDG_HI_DMS)
+                pcls = C.ddg_to_class(pv, lo=C.DDG_LO_DMS, hi=C.DDG_HI_DMS)
+                reg_pred.append(pv); reg_true.append(tv)
+                y_true.append(tcls); y_pred.append(pcls)
+                per_ab[e["antibody"]]["t"].append(tcls); per_ab[e["antibody"]]["p"].append(pcls)
+                per_tgt[mt]["t"].append(tcls); per_tgt[mt]["p"].append(pcls)
+            else:
+                pv = prob[e["node_idx"], aa] if prob.dim() == 3 else prob[e["node_idx"]]
+                pred = int(pv.argmax())
+                y_true.append(int(e["dms_class"])); y_pred.append(pred)
+                probs.append(pv.tolist())
+                per_ab[e["antibody"]]["t"].append(int(e["dms_class"]))
+                per_ab[e["antibody"]]["p"].append(pred)
+                per_tgt[mt]["t"].append(int(e["dms_class"])); per_tgt[mt]["p"].append(pred)
+    if reg:
+        m = _reg_metrics(reg_true, reg_pred, y_true, y_pred)
+    else:
+        m = compute_metrics(y_true, y_pred, probs)
     m["cids"] = used_cids
     m["per_antibody"] = {
         ab: {"n": len(v["t"]),
@@ -118,6 +154,36 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     return m
 
 
+def _reg_metrics(true_ddg, pred_ddg, y_true_cls, y_pred_cls) -> dict:
+    """Regression metrics (Spearman/Pearson/MAE of predicted vs measured ΔΔG) PLUS the
+    3-class report from binning both at the DMS cutoffs. AUROC scores use the continuous
+    prediction: stab one-vs-rest uses -ΔΔG (low = stabilizing), destab uses +ΔΔG."""
+    from scipy.stats import spearmanr, pearsonr
+    if not pred_ddg:
+        return {"n": 0, "spearman": float("nan"), "macro_f1": 0.0, "accuracy": 0.0}
+    P = np.asarray(pred_ddg); T = np.asarray(true_ddg)
+    yt = np.asarray(y_true_cls); yp = np.asarray(y_pred_cls)
+    labels = [0, 1, 2]
+    p, r, f, sup = precision_recall_fscore_support(yt, yp, labels=labels, zero_division=0)
+    cm = confusion_matrix(yt, yp, labels=labels)
+    spear = spearmanr(P, T).correlation if len(P) > 2 and P.std() > 0 else float("nan")
+    pears = pearsonr(P, T)[0] if len(P) > 2 and P.std() > 0 else float("nan")
+    names = C.class_names(3)
+    return {
+        "n": int(len(P)),
+        "accuracy": float((yt == yp).mean()),
+        "ordinal_mae": float(np.abs(P - T).mean()),     # continuous MAE (kcal/mol)
+        "macro_f1": float(f.mean()),
+        "spearman": float(spear) if spear == spear else float("nan"),
+        "pearson": float(pears) if pears == pears else float("nan"),
+        "per_class": {names[c]: {"precision": float(p[c]), "recall": float(r[c]),
+                                 "f1": float(f[c]), "support": int(sup[c])} for c in labels},
+        "confusion_matrix": cm.tolist(),
+        "auroc_destab_vs_rest": _auroc((yt == 2).astype(int), P),
+        "auroc_stab_vs_rest": _auroc((yt == 0).astype(int), -P),
+    }
+
+
 def print_metrics(tag: str, m: dict) -> None:
     if m.get("n", 0) == 0:
         print(f"[{tag}] no labels"); return
@@ -125,11 +191,12 @@ def print_metrics(tag: str, m: dict) -> None:
           f"ordMAE={m['ordinal_mae']:.3f}  macroF1={m['macro_f1']:.3f}  "
           f"AUROC(destab)={m['auroc_destab_vs_rest']}  "
           f"AUROC(stab)={m['auroc_stab_vs_rest']}")
-    for c in C.CLASS_NAMES:
+    names = list(m["per_class"].keys())      # 2 or 3 classes (bin0 vs ord3)
+    for c in names:
         pc = m["per_class"][c]
         print(f"    {c:13s} P={pc['precision']:.3f} R={pc['recall']:.3f} "
               f"F1={pc['f1']:.3f} (n={pc['support']})")
-    print(f"    confusion (rows=true {C.CLASS_NAMES}, cols=pred): "
+    print(f"    confusion (rows=true {names}, cols=pred): "
           f"{m['confusion_matrix']}")
 
 
@@ -139,6 +206,9 @@ def main() -> int:
     ap.add_argument("--config", default=None)
     ap.add_argument("--set", dest="overrides", action="append", default=[])
     ap.add_argument("--split", choices=["val", "test", "both"], default=None)
+    ap.add_argument("--exclude-json", default=None,
+                    help="JSON with {'exclude_cids':[...]} (e.g. cache/skempi/dms_exclude.json) "
+                         "-- drop those cids so base/finetuned are scored on the SAME DMS set")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     cfg = C.apply_overrides(C.load_config(a.config), a.overrides)
@@ -146,6 +216,13 @@ def main() -> int:
     split_sel = a.split or cfg.eval.split
 
     split = json.loads(C.SPLIT_JSON.read_text())
+    if a.exclude_json:
+        excl = set(json.loads(Path(a.exclude_json).read_text())["exclude_cids"])
+        for k in ("val", "test"):
+            if k in split:
+                split[k] = [c for c in split[k] if c not in excl]
+        print(f"[eval] excluded {len(excl)} cids from {a.exclude_json}; "
+              f"val={len(split.get('val', []))} test={len(split.get('test', []))}")
     by_cid = load_dms_labels()
     ckpt = torch.load(a.ckpt, map_location=a.device, weights_only=False)
     model = build_model(ckpt["model_kwargs"]).to(a.device)

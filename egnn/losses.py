@@ -94,6 +94,24 @@ def masked_emd_loss(logits: torch.Tensor, target: torch.Tensor,
     return loss if reduction == "none" else loss.mean()
 
 
+def masked_huber_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tensor,
+                      delta: float = 1.0, gamma: float = 0.0,
+                      alpha: torch.Tensor | None = None,
+                      reduction: str = "mean") -> torch.Tensor:
+    """Masked Huber (smooth-L1) regression loss on the CONTINUOUS ΔΔG. pred is the
+    regression head output [N,T,1] (or [N,T]); target/mask are [N,T] with target the raw
+    ΔΔG. gamma/alpha are accepted for a drop-in signature with the classification losses
+    but IGNORED (regression has no class weighting). reduction='none' returns the
+    per-masked-entry vector [M] (for the L2RW meta reweighter); 'mean' returns the scalar."""
+    p = pred.reshape(-1)
+    t = target.reshape(-1).to(p.dtype)
+    m = mask.reshape(-1).bool()
+    if int(m.sum()) == 0:
+        return p.new_zeros(0) if reduction == "none" else p.sum() * 0.0
+    per = F.huber_loss(p[m], t[m], delta=delta, reduction="none")     # [M]
+    return per if reduction == "none" else per.mean()
+
+
 def inverse_freq_alpha(counts, n_classes: int, device=None,
                        normalize: bool = True, power: float = 1.0) -> torch.Tensor:
     """Per-class alpha = (1/freq)**power (optionally renormalised to mean 1).

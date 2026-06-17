@@ -1,0 +1,67 @@
+# Pre-train (from scratch) on FoldX with L2RW meta-learning. The L2RW REWEIGHTING target
+# (meta-val) = DMS-leak-free SKEMPI v2 complexes; every step a class-balanced, per-complex
+# round-robin subset (cap K=meta_val_cap) is RE-SAMPLED so the reweighting cells differ
+# each step. VALIDATION (checkpoint selection) and EVALUATION both stay on DMS in this one
+# run (a leak-free DMS subset is also reported). SKEMPI is used only to guide reweighting.
+#
+# Prereqs (run once):
+#   python -m data_prep.build_skempi_graphs --procs 16            # SKEMPI graphs (DONE)
+#   build_esm2_embeddings.py --source skempi ; build_esm_node_feats.py --which skempi  (DONE)
+#   python -m data_prep.build_skempi_dms_exclude                   # DMS-leak list (DONE)
+#   python -m data_prep.build_skempi_metaval --build              # leak-free meta-val pool
+# Then:
+#   srun -p h100 --qos=cssb_h100 --gres=gpu:h100:1 -c 8 --mem=48G -t 600 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u train.py --config configs/metalearn_skempi.yaml --run-name metalearn_skempi \
+#     > runs/metalearn_skempi.log 2>&1
+data:
+  mutation_mode: all
+  train_source: foldx           # TRAIN on FoldX (meta-val is SKEMPI)
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: true                 # ESM2 node features
+  esm_dim: 1280
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd
+  gamma: 2.0
+  alpha: true
+  alpha_power: 0.5
+  select_metric: macro_f1
+  select_on: val                # no held-out CV here; select on the SKEMPI meta-val
+  patience: 40
+  num_workers: 4
+  seed: 0
+  use_metalearn: true
+  meta_method: l2rw
+  meta_lr: 1.0e-3
+  meta_weight_unit: entry       # reweight FoldX TRAIN examples per-entry (as in esm_cvh)
+  meta_val_source: skempi       # <-- meta-val = SKEMPI v2 (leak-free)
+  meta_val_cap: 10              # per-complex per-step round-robin cap K (balanced cells)
+  meta_val_alpha: false         # meta-val already class-balanced -> do NOT also apply FoldX
+                                # inverse-freq alpha (avoids double stab over-emphasis)
+  meta_val_batch: 0             # (unused under skempi sampler)
+  cv_folds: 0
+  meta_n_folds: 0
+  meta_holdout_n: 0
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

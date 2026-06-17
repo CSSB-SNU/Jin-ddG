@@ -28,12 +28,13 @@ import torch
 import config as C
 
 _MAN = None
+_MAN_PATH = C.ESM_CACHE / "manifest.json"   # set per --which in main()
 
 
 def _manifest() -> dict:
     global _MAN
     if _MAN is None:
-        _MAN = json.loads((C.ESM_CACHE / "manifest.json").read_text())["manifest"]
+        _MAN = json.loads(Path(_MAN_PATH).read_text())["manifest"]
     return _MAN
 
 
@@ -77,10 +78,20 @@ def build_one(cid: str, base_path: Path, out_path: Path) -> dict:
     return {"cid": cid, "num_nodes": n}
 
 
+_BASE_DIR = {"train": C.GRAPH_CACHE, "dms": C.DMS_GRAPH_CACHE,
+             "skempi": C.SKEMPI_GRAPH_CACHE}
+_OUT_DIR = {"train": C.ESM_NODE_CACHE, "dms": C.ESM_NODE_DMS_CACHE,
+            "skempi": C.SKEMPI_ESM_NODE_CACHE}
+# train/dms share cache/esm2/manifest.json; skempi uses its own SKEMPI manifest.
+_MANIFEST_FOR = {"train": C.ESM_CACHE / "manifest.json",
+                 "dms": C.ESM_CACHE / "manifest.json",
+                 "skempi": C.SKEMPI_ESM_MANIFEST}
+
+
 def _worker(args):
     cid, which, force = args
-    base = (C.GRAPH_CACHE if which == "train" else C.DMS_GRAPH_CACHE) / f"{cid}.pt"
-    out = (C.ESM_NODE_CACHE if which == "train" else C.ESM_NODE_DMS_CACHE) / f"{cid}.pt"
+    base = _BASE_DIR[which] / f"{cid}.pt"
+    out = _OUT_DIR[which] / f"{cid}.pt"
     if out.exists() and not force:
         return {"cid": cid, "skipped": True}
     try:
@@ -91,22 +102,26 @@ def _worker(args):
 
 
 def _cids_for(which: str) -> list[str]:
-    src = C.GRAPH_CACHE if which == "train" else C.DMS_GRAPH_CACHE
-    cids = sorted(p.stem for p in src.glob("*.pt"))
+    cids = sorted(p.stem for p in _BASE_DIR[which].glob("*.pt"))
     if which == "train":
         cids = [c for c in cids if c not in C.EXCLUDE_CIDS]
     return cids
 
 
 def main() -> int:
+    global _MAN_PATH, _MAN
     ap = argparse.ArgumentParser()
-    ap.add_argument("--which", choices=["train", "dms", "both"], default="both")
+    ap.add_argument("--which", choices=["train", "dms", "both", "skempi"], default="both")
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
 
     whiches = ["train", "dms"] if a.which == "both" else [a.which]
+    # all selected whiches must share one manifest (worker reads the module global)
+    man_paths = {str(_MANIFEST_FOR[w]) for w in whiches}
+    assert len(man_paths) == 1, f"mixed manifests {man_paths}; run skempi separately"
+    _MAN_PATH = man_paths.pop(); _MAN = None
     jobs = []
     for w in whiches:
         cids = _cids_for(w)

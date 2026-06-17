@@ -154,21 +154,46 @@ def cdr_offsets(rows, vh: str, vl: str, search: int = 12) -> dict:
     return out
 
 
+_BIN = False              # bin0 mode (set from --binary): stab/destab at ΔΔG=0, no neutral
+_DMS_THRESH = False       # ord3dms mode (set from --dms-thresh): 3-class at DMS cutoffs (0/1.0)
+_REG = False              # reg mode (set from --reg): store continuous ΔΔG, drop non_binding
+
+
+def _ddg_class(ddg: float) -> int:
+    """ΔΔG -> class using the active mode's thresholds (bin0, ord3dms, or default ord3)."""
+    if _DMS_THRESH:
+        return C.ddg_to_class(ddg, lo=C.DDG_LO_DMS, hi=C.DDG_HI_DMS)
+    return C.ddg_to_class(ddg, binary=_BIN)
+
+
 def to_class(status: str, rel: float | None):
-    """DMS row -> class {0,1,2} or None (drop)."""
+    """DMS row -> class or None (drop). non_binding -> most-destabilizing class."""
     if status == "non_binding":
-        return 2
+        return 1 if _BIN else 2
     if status == "measured" and rel is not None and rel > 0:
-        ddg = -C.RT * math.log(rel)
-        return C.ddg_to_class(ddg)
+        return _ddg_class(-C.RT * math.log(rel))
     return None
 
 
 def main() -> int:
+    global _BIN, _DMS_THRESH, _REG
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="restrict to one antibody_dir")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--binary", action="store_true",
+                    help="bin0 labels (stab if ΔΔG<0 else destab) -> BIN_DMS_LABELS_JSON")
+    ap.add_argument("--dms-thresh", action="store_true",
+                    help="ord3dms labels: 3-class at DMS cutoffs (stab<0, neutral[0,1), "
+                         "destab>=1) -> ORD3DMS_DMS_LABELS_JSON")
+    ap.add_argument("--reg", action="store_true",
+                    help="regression labels: store continuous ΔΔG (measured only, "
+                         "non_binding dropped) -> REG_DMS_LABELS_JSON")
     a = ap.parse_args()
+    if sum([a.binary, a.dms_thresh, a.reg]) > 1:
+        raise SystemExit("[dms] choose at most one of --binary / --dms-thresh / --reg")
+    _BIN = a.binary
+    _DMS_THRESH = a.dms_thresh
+    _REG = a.reg
     C.ensure_dirs()
 
     import pandas as pd
@@ -248,18 +273,31 @@ def main() -> int:
 
         cdist = {0: 0, 1: 0, 2: 0}
         for (node, mt), e in agg.items():
+            ddg = None
             if e["rels"]:
                 rel = sum(e["rels"]) / len(e["rels"])
-                cls = C.ddg_to_class(-C.RT * math.log(rel)) if rel > 0 else 2
-            elif e["nb"]:
-                cls = 2
+                if rel > 0:
+                    ddg = -C.RT * math.log(rel)
+            if _REG:
+                # regression: keep ONLY measured variants with a continuous ΔΔG
+                # (non_binding / no-rel are dropped -- they have no ddg target).
+                if ddg is None:
+                    continue
+                cls = _ddg_class(ddg)
             else:
-                continue
-            labels.append({"cid": cid, "antibody": ab, "node_idx": node,
-                           "mt_aa": mt, "aa_idx": C.aa_to_idx(mt),
-                           "dms_class": cls, "chain": e["chain"],
-                           "label_seq": e["ls"], "position": e["pos"],
-                           "wt_aa": e["wt"]})
+                if ddg is not None:
+                    cls = _ddg_class(ddg)
+                elif e["nb"]:
+                    cls = 1 if _BIN else 2
+                else:
+                    continue
+            entry = {"cid": cid, "antibody": ab, "node_idx": node,
+                     "mt_aa": mt, "aa_idx": C.aa_to_idx(mt),
+                     "dms_class": cls, "chain": e["chain"],
+                     "label_seq": e["ls"], "position": e["pos"], "wt_aa": e["wt"]}
+            if ddg is not None:               # continuous target (additive; used by reg mode)
+                entry["ddg"] = ddg
+            labels.append(entry)
             cdist[cls] += 1
             stats["mapped"] += 1
 
@@ -273,17 +311,24 @@ def main() -> int:
                   f"struct_mismatch={stats['struct_mismatch']})  dist={cdist}")
 
     out = {"labels": labels, "summary": summary}
-    C.DMS_LABELS_JSON.write_text(json.dumps(out, indent=2))
+    outp = (C.BIN_DMS_LABELS_JSON if _BIN
+            else C.ORD3DMS_DMS_LABELS_JSON if _DMS_THRESH
+            else C.REG_DMS_LABELS_JSON if _REG
+            else C.DMS_LABELS_JSON)
+    outp.write_text(json.dumps(out, indent=2))
     tot = {0: 0, 1: 0, 2: 0}
     for x in labels:
         tot[x["dms_class"]] += 1
     n = len(labels)
     print(f"\n[dms] antibodies mapped: {len(summary)}  total node-labels: {n}")
-    if n:
+    if n and _BIN:
+        print(f"[dms] class dist (bin0)  stab {tot[0]} ({100*tot[0]/n:.1f}%)  "
+              f"destab {tot[1]} ({100*tot[1]/n:.1f}%)")
+    elif n:
         print(f"[dms] class dist  stab {tot[0]} ({100*tot[0]/n:.1f}%)  "
               f"neutral {tot[1]} ({100*tot[1]/n:.1f}%)  "
               f"destab {tot[2]} ({100*tot[2]/n:.1f}%)")
-    print(f"[dms] wrote {C.DMS_LABELS_JSON}")
+    print(f"[dms] wrote {outp}")
     return 0
 
 

@@ -1,14 +1,20 @@
 # Residue-only EGNN + ESM2 node features + SOFTMAX-weighted L2RW, leak-free "cvh" setting.
 # = metalearn_esm.yaml (use_esm) + metalearn_softmax.yaml (meta_weight_mode=softmax).
 # Combines the best classification ingredient (ESM, macroF1 0.512) with the best ranking
-# ingredient (softmax weighting, Spearman 0.474). Compared fold-for-fold to cvh_f0..f4.
+# ingredient (softmax weighting, Spearman 0.474).
+#
+# HELD-OUT FOLDS ARE ANTIGEN-CLUSTER GROUPED (cv_folds/cv_fold), not random: the DMS eval
+# complexes are partitioned by antigen 40% cluster (group_kfold_by_cluster), so an antigen
+# never spans the held-out TEST fold and the meta/selection set. Replaces the old random
+# meta_n_folds/meta_fold partition (runs esmsm_f*). Compared fold-for-fold to the antigen-
+# grouped baseline (cvh_ag_f0..f4: same configs with cv_folds=5).
 #
 #   for f in 0 1 2 3 4; do
 #     srun -p h100 --qos=cssb_h100 --gres=gpu:h100:1 -c 8 --mem=40G -t 600 \
 #       pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
 #       python -u /home/psh/MetaLearning/train.py --config configs/metalearn_esm_softmax.yaml \
-#       --set train.meta_fold=$f --run-name esmsm_f$f \
-#       > /home/psh/MetaLearning/runs/esmsm_f$f.log 2>&1 &
+#       --set train.cv_fold=$f --run-name esmsm_ag_f$f \
+#       > /home/psh/MetaLearning/runs/esmsm_ag_f$f.log 2>&1 &
 #   done; wait
 data:
   mutation_mode: all
@@ -47,8 +53,9 @@ train:
   meta_weight_unit: entry
   meta_weight_mode: softmax    # soft weights (no hard zeros)
   meta_temp: 1.0
-  meta_n_folds: 5
-  meta_fold: 0
+  cv_folds: 5                  # antigen-cluster grouped K-fold over the DMS eval complexes
+  cv_fold: 0                   # held-out TEST fold index (overridden per run: --set train.cv_fold=$f)
+  meta_n_folds: 0              # disabled (cv_folds takes precedence; was the random partition)
 
 eval:
   split: both

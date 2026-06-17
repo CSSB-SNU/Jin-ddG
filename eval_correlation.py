@@ -17,6 +17,7 @@ import argparse
 import json
 import math
 from collections import defaultdict
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -25,7 +26,7 @@ import torch.nn.functional as F
 from scipy.stats import pearsonr, spearmanr
 
 import config as C
-from dataset import attach_atoms, attach_esm, collate, to_device
+from dataset import attach_ab_plm, attach_atoms, attach_esm, collate, to_device
 from egnn import build_model
 
 
@@ -152,6 +153,9 @@ def main() -> int:
                     help="save the per-antibody subplot grid PNG to this path")
     ap.add_argument("--plot-total", default=None,
                     help="save a single pooled scatter (all residues) PNG to this path")
+    ap.add_argument("--exclude-json", default=None,
+                    help="JSON with {'exclude_cids':[...]} (e.g. cache/skempi/dms_exclude.json) "
+                         "-- drop those DMS complexes (leakage-free SKEMPI eval)")
     a = ap.parse_args()
     cfg = C.apply_overrides(C.load_config(a.config), a.overrides)
     mode = cfg.data.mutation_mode
@@ -161,6 +165,8 @@ def main() -> int:
     model.load_state_dict(ckpt["model_state"])
     want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
     want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
+    want_ab_plm = hasattr(model, "ab_proj")          # EGNN(use_ab_plm) -> needs ab_feat/ab_mask
+    want_torsion = hasattr(model, "tors_proj")       # EGNN(use_torsion) -> needs tors_feat
 
     labels = json.loads(C.DMS_LABELS_JSON.read_text())["labels"]
     if mode == "ala":
@@ -173,6 +179,14 @@ def main() -> int:
     for x in labels:
         by_cid[x["cid"]].append(x)
 
+    if a.exclude_json:
+        excl = set(json.loads(Path(a.exclude_json).read_text())["exclude_cids"])
+        dropped = [c for c in by_cid if c in excl]
+        for c in dropped:
+            del by_cid[c]
+        print(f"[corr] excluded {len(dropped)} DMS complexes {sorted(dropped)} "
+              f"({a.exclude_json}); {len(by_cid)} complexes remain", flush=True)
+
     rows = []   # dict per labeled residue
     n_nb = n_norel = 0
     for cid, labs in by_cid.items():
@@ -181,6 +195,11 @@ def main() -> int:
             attach_atoms(g, cid, dms=True, required=True)
         if want_esm:
             attach_esm(g, cid, dms=True, required=True)
+        if want_ab_plm:
+            attach_ab_plm(g, cid, model.ab_plm_model, dms=True, required=True)
+        if want_torsion:
+            from dataset import attach_torsion
+            attach_torsion(g, cid, dms=True, required=True)
         b = to_device(collate([g]), a.device)
         logits = model(b).cpu()
         probs = F.softmax(logits, dim=-1)

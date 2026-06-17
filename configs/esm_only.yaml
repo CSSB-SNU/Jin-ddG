@@ -1,0 +1,54 @@
+# STRUCTURE-FREE BASELINE: a plain MLP on the WT ESM2-650M per-residue embedding, with NO
+# graph / coordinates / EGNN message passing (model.esm_only=true -> ESMOnly). The training
+# objective (masked ordinal EMD on FoldX pseudo-labels), DMS validation, and evaluation are
+# kept IDENTICAL to all.yaml; the ONLY change is that structure is removed. Isolates "how
+# much of the ddG signal is in the ESM2 embedding alone, without any 3D context?".
+#
+# NO meta-learning and NO CV: the whole DMS set is the validation set in one shot
+# (cv_folds=0, meta_n_folds=0 -> holdout_cids=[], meta_cids = all val_cids; best checkpoint
+# selected on full-DMS-val macroF1, the project default "no holdout, val == test").
+#
+#   srun -p h100 --qos=cssb_h100 --gres=gpu:h100:1 -c 8 --mem=40G -t 600 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u /home/psh/MetaLearning/train.py --config configs/esm_only.yaml \
+#     --run-name esm_only > /home/psh/MetaLearning/runs/esm_only.log 2>&1 &
+data:
+  mutation_mode: all
+
+model:
+  n_targets: 20
+  n_classes: 3
+  dropout: 0.1
+  esm_only: true               # <-- structure-free MLP on the WT ESM2 embedding (no EGNN)
+  esm_dim: 1280
+  esm_hidden: 512              # MLP width
+  esm_layers: 2                # MLP depth (>=1; 1 = linear probe on the embedding)
+  use_esm: false               # not the EGNN node-feature path; esm_only owns the embedding
+  use_atom_graph: false
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd
+  gamma: 2.0
+  alpha: true
+  alpha_power: 0.5
+  select_metric: macro_f1
+  select_on: val               # full DMS val set drives selection (no held-out)
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  use_metalearn: false         # plain FoldX mean-loss training (no L2RW)
+  cv_folds: 0                  # no antigen-cluster CV (use the whole DMS set at once)
+  meta_n_folds: 0              # no random CV / held-out
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

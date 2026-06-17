@@ -29,3 +29,6 @@ figures/
 
 # Proteinbase dataset dump (regenerable; large CSV + extracted tables)
 data_proteinbase/
+
+# Scratch / one-off analysis scripts and their outputs (kept on disk, not tracked)
+tmp/

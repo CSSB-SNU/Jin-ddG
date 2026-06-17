@@ -1,0 +1,60 @@
+# Fine-tune the v5+ESM2 (no-metalearn) residue ddG-class model on SKEMPI v2.
+# Train labels come from SKEMPI single-point ddG (data.train_source=skempi); validation
+# / evaluation stay on DMS (unchanged head, loss, eval). DMS complexes whose antigen is
+# >=40% seq-id to a SKEMPI antigen are dropped from val (cache/skempi/dms_exclude.json).
+# Same architecture as configs/esm_noml_ag.yaml so init_ckpt loads cleanly.
+#
+# Prereqs (run once, see plan):
+#   1) full-data base:  train.py --config configs/esm_noml_ag.yaml --set train.cv_folds=0 \
+#                         --run-name esm_noml_full
+#   2) SKEMPI graphs:   python -m data_prep.build_skempi_graphs --procs 16
+#   3) SKEMPI ESM2:     build_esm2_embeddings.py --source skempi   (protenix env, GPU)
+#                       build_esm_node_feats.py --which skempi
+#   4) DMS exclusion:   python -m data_prep.build_skempi_dms_exclude
+# Then fine-tune (set init_ckpt to the base best.pt):
+#   srun ... pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u train.py --config configs/skempi_ft.yaml \
+#       --set train.init_ckpt=runs/esm_noml_full_<ts>/best.pt --run-name skempi_ft \
+#       > runs/skempi_ft.log 2>&1
+data:
+  mutation_mode: all
+  train_source: skempi           # <-- train on SKEMPI v2 graphs/labels
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: true                  # ESM2 node features (matches base)
+  esm_dim: 1280
+
+train:
+  init_ckpt: ""                  # <-- set to the full-data esm_noml base best.pt (--set)
+  epochs: 60
+  lr: 5.0e-5                     # low LR for fine-tuning
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd
+  gamma: 2.0
+  alpha: true
+  alpha_power: 0.5               # class weights RECOMPUTED on the SKEMPI label distribution
+  select_metric: macro_f1
+  select_on: val                 # no CV holdout here -> select on the (filtered) DMS val set
+  patience: 15
+  num_workers: 4
+  seed: 0
+  use_metalearn: false           # plain fine-tune (no L2RW)
+  cv_folds: 0                    # DMS is val==test (filtered), no antigen-cluster holdout
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

@@ -1,0 +1,55 @@
+# DPO (Rafailov et al. 2023) on the v5 residue ddG head -- NOT the graph-level dG head.
+# The policy and a FROZEN reference are both v5 (runs/v5_all_best.pt). Preference pairs are
+# WITHIN a residue: at one graph node, target AA with the lower DMS class (more stabilizing)
+# is preferred over a higher-class AA. Same-prompt completions -> the per-residue softmax
+# partition cancels, so DPO reduces to a per-AA score difference vs the reference.
+# Held-out = antigen-cluster grouped fold (same protocol as metalearn_esm_ag.yaml).
+#
+#   for f in 0 1 2 3 4; do
+#     srun -p h100 --qos=cssb_h100 --gres=gpu:h100:1 -c 8 --mem=40G -t 600 \
+#       pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#       python -u /home/psh/MetaLearning/dpo_train.py --config configs/dpo_v5.yaml \
+#       --set dpo.cv_fold=$f --run-name dpo_v5_f$f \
+#       > /home/psh/MetaLearning/runs/dpo_v5_f$f.log 2>&1 &
+#   done; wait
+
+data:
+  mutation_mode: all          # eval/metrics use all measured non-WT AA columns
+
+model:                        # MUST match the v5 checkpoint architecture (configs/all.yaml)
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: true
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3
+  target_aware_head: false
+
+dpo:
+  init_ckpt: runs/v5_all_best.pt
+  beta: 0.1
+  lr: 1.0e-5
+  weight_decay: 0.0
+  epochs: 50
+  patience: 12
+  freeze_backbone: false        # true = head-only DPO (encoder frozen)
+  pair_mode: within_antibody    # within-antibody cross-mutation pairs (optimizes within-ab ranking)
+  ddg_gap: 1.0                  # min |ddG| gap (kcal/mol) for a within-antibody pair
+  class_gap: 1                  # (within_residue mode only) min dms_class gap
+  batch_cids: 4
+  max_pairs_per_cid: 2000       # candidate pairs sampled per complex per epoch
+  score: stab_minus_destab
+  sel_metric: mean_ab_spearman  # select best epoch on mean per-antibody (within-antibody) Spearman
+  select_on: test               # validation + evaluation both on the held-out fold
+  cv_folds: 5
+  cv_fold: 0
+  seed: 0
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

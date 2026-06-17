@@ -1,0 +1,55 @@
+# v5 structural EGNN (no ESM, no meta-learning) under the SBE framing:
+# ALL DMS -> val (checkpoint selection), SBE designed antibodies (unseen targets) -> TEST.
+#
+# This is the imbalance-weight ABLATION baseline. Two paired runs share this file:
+#   baseline (weights ON):   --run-name v5_sbe
+#   no-weight (remove all imbalance handling):
+#       --set train.alpha=false --set train.gamma=0.0 --run-name v5_nw_sbe
+#   -> alpha=false removes the per-class inverse-frequency weight (inverse_freq_alpha);
+#      gamma=0.0 removes the focal modulator (1-pt)^gamma. Result = plain (unweighted)
+#      ordinal squared-EMD: every measured FoldX entry contributes equally.
+#
+#   srun -p h100 --qos=cssb_h100 --gres=gpu:h100:1 -c 8 --mem=40G -t 600 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u /home/psh/MetaLearning/train.py --config configs/v5_sbe.yaml \
+#     --run-name v5_sbe > /home/psh/MetaLearning/runs/v5_sbe.log 2>&1
+data:
+  mutation_mode: all
+  test_source: sbe            # held-out TEST = SBE unseen-target clones (cache/sbe_*)
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: true
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3
+  target_aware_head: false
+  use_esm: false               # pure structural v5 (no ESM node features)
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd
+  gamma: 2.0                   # focal modulator (1-pt)^gamma; --set train.gamma=0.0 to remove
+  alpha: true                  # inverse-freq class weight; --set train.alpha=false to remove
+  alpha_power: 0.5
+  select_metric: macro_f1
+  select_on: val               # selection on the full-DMS val set (SBE is pure TEST)
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  use_metalearn: false         # pure v5 (no Ren 2018 reweighting)
+  cv_folds: 0                  # NO held-out DMS fold: ALL DMS used for val/selection
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

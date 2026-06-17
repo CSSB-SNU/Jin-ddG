@@ -91,19 +91,33 @@ class EGNN(nn.Module):
                  n_targets: int = C.N_TARGETS, n_classes: int = C.N_CLASSES,
                  target_aware_head: bool = False,
                  use_esm: bool = False, esm_dim: int = C.ESM_DIM,
+                 use_ab_plm: bool = False, ab_plm_dim: int = 0, ab_plm_model: str = "",
+                 use_torsion: bool = False, torsion_dim: int = C.TORSION_DIM,
                  use_dg_head: bool = False, dg_pool: str = "attn",
-                 dg_att_dim: int = 64):
+                 dg_att_dim: int = 64,
+                 pool_readout: bool = False, pool_readout_pool: str = "mean"):
         super().__init__()
         self.n_targets = n_targets
         self.n_classes = n_classes
         self.target_aware_head = target_aware_head    # reserved; plain head for now
         self.use_esm = use_esm
+        self.use_torsion = use_torsion
+        self.use_ab_plm = use_ab_plm
+        self.ab_plm_model = ab_plm_model              # which ab-PLM cache to load (eval-time metadata)
         self.use_dg_head = use_dg_head
         self.dg_pool = dg_pool
+        self.pool_readout = pool_readout
+        self.pool_readout_pool = pool_readout_pool
         self.aa_embed = nn.Embedding(C.N_AA, dim)
         self.side_embed = nn.Embedding(2, dim)
         if use_esm:                                   # ESM2 per-residue features -> node init
             self.esm_proj = nn.Linear(esm_dim, dim)
+        if use_ab_plm:                                # antibody-LM features on ab V-domain nodes
+            if not use_esm:
+                raise ValueError("use_ab_plm requires use_esm (antigen nodes use ESM2)")
+            self.ab_proj = nn.Linear(ab_plm_dim, dim)
+        if use_torsion:                               # per-node backbone+sidechain torsion feats
+            self.tors_proj = nn.Linear(torsion_dim, dim)
         self.in_norm = nn.LayerNorm(dim)
         self.layers = nn.ModuleList(
             EGNNLayer(dim, edge_dim, update_coords=update_coords)
@@ -126,43 +140,87 @@ class EGNN(nn.Module):
                 nn.Linear(dim, dim), nn.SiLU(), nn.Dropout(dropout),
                 nn.Linear(dim, 1),                     # [B] scalar dG score
             )
+        # pooled readout: each mutation predicted from the graph-pooled vector g (broadcast
+        # to its node) concatenated with the pre-EGNN per-residue identity h0 -> [N,20,3].
+        # Same head shape as `head` but 2*dim input. Separate attn params (ro_*) so the
+        # readout pool never collides with the dG head's pool.
+        if pool_readout:
+            if pool_readout_pool == "attn":
+                self.ro_att_gate = nn.Sequential(nn.Linear(dim, dg_att_dim), nn.Tanh(),
+                                                 nn.Linear(dg_att_dim, 1))
+                self.ro_att_val = nn.Linear(dim, dim)
+            self.pool_head = nn.Sequential(
+                nn.LayerNorm(2 * dim),
+                nn.Linear(2 * dim, dim), nn.SiLU(), nn.Dropout(dropout),
+                nn.Linear(dim, n_targets * n_classes),
+            )
 
-    def encode(self, batch: dict) -> torch.Tensor:
-        """Per-node embeddings [N, dim] (everything up to, but not including, the head).
-        Used by DGNet to pool node embeddings into a graph-level dG."""
+    def _node_init(self, batch: dict) -> torch.Tensor:
+        """Pre-EGNN per-node encoding [N, dim]: aa/side embedding + optional ESM/ab-PLM/torsion
+        features, layer-normed. This is the per-residue identity (no message passing yet)."""
         h = self.aa_embed(batch["aa_idx"]) + self.side_embed(batch["side"])
-        if self.use_esm:
+        if self.use_ab_plm:
+            # ab V-domain nodes -> antibody-LM projection; all other nodes -> ESM2.
+            esm_c = self.esm_proj(batch["esm_feat"])
+            ab_c = self.ab_proj(batch["ab_feat"])
+            h = h + torch.where(batch["ab_mask"].unsqueeze(-1), ab_c, esm_c)
+        elif self.use_esm:
             h = h + self.esm_proj(batch["esm_feat"])
-        h = self.in_norm(h)
+        if self.use_torsion:                          # additive torsion-angle node features
+            h = h + self.tors_proj(batch["tors_feat"])
+        return self.in_norm(h)
+
+    def encode(self, batch: dict, return_init: bool = False):
+        """Per-node embeddings [N, dim] (everything up to, but not including, the head).
+        Used by DGNet to pool node embeddings into a graph-level dG. With return_init=True
+        also returns the pre-EGNN node encoding h0 (for the pooled readout)."""
+        h0 = self._node_init(batch)
+        h = h0
         x = batch["pos"]
         ei = batch["edge_index"]
         ea = batch["edge_attr"]
         for layer in self.layers:
             h, x = layer(h, x, ei, ea)
-        return h
+        return (h, h0) if return_init else h
 
-    def pool_graph(self, h: torch.Tensor, batch: dict) -> torch.Tensor:
+    def _pool_nodes(self, h: torch.Tensor, batch: dict, pool: str,
+                    gate: nn.Module | None = None, val: nn.Module | None = None) -> torch.Tensor:
         """Pool per-node embeddings h[N,dim] -> per-graph vector g[B,dim]. Out-of-place
-        segment ops (double-backward-safe), same as DGNet. b = batch["batch"] is the
-        per-node graph id; B = len(batch["cids"])."""
+        segment ops (double-backward-safe). b = batch["batch"] is the per-node graph id;
+        B = len(batch["cids"]). pool="attn" uses the given gate/val modules."""
         b = batch["batch"]
         B = len(batch["cids"])
-        if self.dg_pool == "attn":
-            z = self.dg_att_gate(h).squeeze(-1)        # [N] attention logit
+        if pool == "attn":
+            z = gate(h).squeeze(-1)                    # [N] attention logit
             zmax = z.new_full((B,), float("-inf")).scatter_reduce(
                 0, b, z, reduce="amax", include_self=False)        # [B] per-graph max
             ez = (z - zmax[b]).exp()                   # [N] stable softmax numerator
             den = ez.new_zeros(B).index_add(0, b, ez)              # [B] per-graph sum
             a = ez / den[b].clamp_min(1e-9)            # [N] attention weights (sum 1/graph)
-            v = self.dg_att_val(h)                     # [N, dim]
+            v = val(h)                                 # [N, dim]
             return v.new_zeros(B, v.shape[1]).index_add(0, b, a.unsqueeze(-1) * v)  # [B,dim]
         g = h.new_zeros(B, h.shape[1]).index_add(0, b, h)          # sum
-        if self.dg_pool == "mean":
+        if pool == "mean":
             deg = h.new_zeros(B).index_add(0, b, torch.ones(h.shape[0], device=h.device))
             g = g / deg.clamp_min(1.0).unsqueeze(-1)
         return g
 
+    def pool_graph(self, h: torch.Tensor, batch: dict) -> torch.Tensor:
+        """Pool node embeddings -> per-graph dG vector g[B,dim], using the dG head's pool."""
+        return self._pool_nodes(h, batch, self.dg_pool,
+                                getattr(self, "dg_att_gate", None),
+                                getattr(self, "dg_att_val", None))
+
     def forward(self, batch: dict, return_dg: bool = False):
+        if self.pool_readout:
+            h, h0 = self.encode(batch, return_init=True)
+            g = self._pool_nodes(h, batch, self.pool_readout_pool,
+                                 getattr(self, "ro_att_gate", None),
+                                 getattr(self, "ro_att_val", None))
+            g_node = g[batch["batch"]]                  # [N, dim] broadcast g back to its nodes
+            ddg = self.pool_head(torch.cat([g_node, h0], dim=-1)) \
+                      .view(-1, self.n_targets, self.n_classes)    # [N,20,3] -- same as v5
+            return ddg
         h = self.encode(batch)
         ddg = self.head(h).view(-1, self.n_targets, self.n_classes)  # [N,T,C]
         if return_dg and self.use_dg_head:
@@ -259,20 +317,63 @@ class HierEGNN(nn.Module):
         return self.head(h).view(-1, self.n_targets, self.n_classes)  # [N, T, C]
 
 
+class ESMOnly(nn.Module):
+    """Sequence-only baseline: a plain MLP on the WT ESM2 per-residue embedding, with NO
+    structure (no coords, edges, or EGNN message passing). Maps esm_feat[N, esm_dim] ->
+    [N, n_targets, n_classes], trained with the SAME masked ordinal objective as EGNN, so
+    it isolates "how much of the ddG signal is in the ESM2 embedding alone?".
+
+    Carries `esm_proj` (the input layer) so eval scripts that auto-attach esm_feat via
+    `hasattr(model, 'esm_proj')` work unchanged. `hidden` is the MLP width and `n_layers`
+    its depth (>=1; n_layers=1 = a bare linear probe on the embedding)."""
+
+    def __init__(self, esm_dim: int = C.ESM_DIM, hidden: int = 512, n_layers: int = 2,
+                 dropout: float = 0.1, n_targets: int = C.N_TARGETS,
+                 n_classes: int = C.N_CLASSES):
+        super().__init__()
+        self.n_targets = n_targets
+        self.n_classes = n_classes
+        self.esm_proj = nn.Linear(esm_dim, hidden)          # input layer (name -> eval detect)
+        body: list[nn.Module] = []
+        for _ in range(max(n_layers - 1, 0)):
+            body += [nn.SiLU(), nn.Dropout(dropout), nn.LayerNorm(hidden),
+                     nn.Linear(hidden, hidden)]
+        self.body = nn.Sequential(*body)
+        self.head = nn.Sequential(
+            nn.SiLU(), nn.Dropout(dropout), nn.LayerNorm(hidden),
+            nn.Linear(hidden, n_targets * n_classes),
+        )
+
+    def forward(self, batch: dict, return_dg: bool = False) -> torch.Tensor:
+        h = self.body(self.esm_proj(batch["esm_feat"]))     # [N, hidden]
+        return self.head(h).view(-1, self.n_targets, self.n_classes)  # [N, T, C]
+
+
 _ATOM_ONLY_KWARGS = ("d_atom", "atom_layers", "atom_edge_dim", "att_dim",
                      "atom_pool", "n_elements")
-_ESM_ONLY_KWARGS = ("use_esm", "esm_dim")
+_ESM_ONLY_KWARGS = ("use_esm", "esm_dim", "use_ab_plm", "ab_plm_dim", "ab_plm_model")
+_TORSION_KWARGS = ("use_torsion", "torsion_dim")    # EGNN-only (plain-EGNN node feature)
 _DG_ONLY_KWARGS = ("use_dg_head", "dg_pool", "dg_att_dim")   # EGNN-only (graph-level dG head)
+_POOL_RO_KWARGS = ("pool_readout", "pool_readout_pool")     # EGNN-only (pooled readout)
+_ESMONLY_KWARGS = ("esm_dim", "esm_hidden", "esm_layers", "dropout",
+                   "n_targets", "n_classes")
 
 
 def build_model(model_kwargs: dict) -> nn.Module:
-    """Dispatch EGNN vs HierEGNN from a (checkpoint) model_kwargs dict. Residue-only
-    checkpoints lack `use_atom_graph` -> EGNN (optionally with use_esm / dG head); atom
-    checkpoints carry it -> HierEGNN. Keeps eval scripts architecture-agnostic via saved
-    model_kwargs."""
+    """Dispatch the architecture from a (checkpoint) model_kwargs dict. `esm_only` ->
+    structure-free MLP on the WT ESM2 embedding; `use_atom_graph` -> HierEGNN; otherwise
+    plain EGNN (optionally with use_esm / dG head). Keeps eval scripts architecture-
+    agnostic via the saved model_kwargs."""
     kw = dict(model_kwargs)
+    if kw.pop("esm_only", False):                # sequence-only MLP: ignore all structural kwargs
+        return ESMOnly(esm_dim=kw.get("esm_dim", C.ESM_DIM),
+                       hidden=kw.get("esm_hidden", 512),
+                       n_layers=kw.get("esm_layers", 2),
+                       dropout=kw.get("dropout", 0.1),
+                       n_targets=kw.get("n_targets", C.N_TARGETS),
+                       n_classes=kw.get("n_classes", C.N_CLASSES))
     if kw.pop("use_atom_graph", False):
-        for k in _ESM_ONLY_KWARGS + _DG_ONLY_KWARGS:   # HierEGNN takes neither
+        for k in _ESM_ONLY_KWARGS + _DG_ONLY_KWARGS + _TORSION_KWARGS + _POOL_RO_KWARGS:  # HierEGNN takes none
             kw.pop(k, None)
         return HierEGNN(**kw)
     for k in _ATOM_ONLY_KWARGS:                  # tolerate atom keys on a plain-EGNN ckpt

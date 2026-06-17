@@ -10,6 +10,17 @@ saturation ΔΔG over SAbDab complexes (`/home/psh/FoldX`); validated/evaluated 
 real **DMS** point mutations. Classes are ordinal: `ΔΔG < −0.85` stabilizing(0),
 `[−0.85, 0.85)` neutral(1), `≥ 0.85` destabilizing(2). DMS ΔΔG = `−RT·ln(relative_affinity)`, `RT=0.593`.
 
+**BEST / DEFAULT model = `esm_reg`** (`configs/default.yaml`): the head predicts **continuous ΔΔG**
+(regression, Huber loss, `n_classes=1`) instead of the 3 ordinal classes, with **ESM2 node
+features** (`use_esm`) and **L2RW meta-learning** (`use_metalearn`, Ren et al. 2018, DMS-guided
+reweighting). It is evaluated leak-free on a **DMS antigen-cluster held-out 5-fold CV**
+(`cv_folds=5`, `group_kfold_by_cluster` — an antigen never spans train-meta and held-out; OOF
+scoring = each antibody by the fold that held its antigen cluster out). This beats every
+classification variant and the no-meta-learning baselines on DMS held-out (and beats BA-DDG:
+pooled Spearman +0.57 vs +0.34). The 3-class/ordinal lineage above is the older baseline
+(`configs/v3_ala.yaml` = the original alanine-only v3). `label_mode` ∈ {`ord3`,`bin0`,`ord3dms`,`reg`}
+selects the target encoding; `reg` is the default.
+
 ## Cluster topology (READ FIRST — non-obvious)
 
 There are **two separate machines with separate `/home`** (not NFS-shared):
@@ -69,10 +80,12 @@ Deps are pinned in `pixi.toml` + `pixi.lock` (committed); `.pixi/` (9.9G) is git
 YAML + dataclasses (`config.py`) + CLI overrides. **Nothing is hardcoded in
 `train.py`** — model size, loss, alpha, epochs, etc. all come from config.
 
-- `--config configs/default.yaml` → `mutation_mode: ala` (alanine-only; reproduces the v3 baseline).
-- `--config configs/all.yaml` → `mutation_mode: all` (full saturation; the current model).
+- `--config configs/default.yaml` → the **best model `esm_reg`**: `label_mode: reg` (continuous
+  ΔΔG, Huber), `use_esm: true`, `use_metalearn: true`, `cv_folds: 5` antigen-cluster held-out CV.
+- `--config configs/v3_ala.yaml` → `mutation_mode: ala`, 3-class (the old alanine-only v3 baseline).
+- `--config configs/all.yaml` → `mutation_mode: all`, 3-class (full-saturation classification baseline).
 - `--set section.key=value` overrides, type-coerced, e.g.
-  `--set train.epochs=200 --set data.mutation_mode=all --set train.alpha_power=0.5`.
+  `--set train.cv_fold=2 --set train.epochs=200 --set data.label_mode=reg`.
 - Enums are validated (`config._ENUMS`); unknown YAML keys raise.
 
 ## Data pipeline (order matters)
@@ -86,7 +99,12 @@ python -m data_prep.prepare_graphs --procs 16 [--force] [--sat|--no-sat]
 python -m data_prep.build_dms_eval_graphs
 python -m data_prep.dms_mapping --verbose
 python -m data_prep.splits
-python train.py --config configs/all.yaml --run-name <name>
+# best model (esm_reg) extra caches: ESM2 node feats + continuous-ΔΔG targets
+python data_prep/build_esm2_embeddings.py        # cache/esm2 (protenix env, GPU)
+python data_prep/build_esm_node_feats.py         # cache/esm_dms_graphs, cache/esm_graphs
+python data_prep/build_binary_labels.py --reg    # cache/graphs_reg
+python -m data_prep.dms_mapping --reg            # cache/dms_labels_reg.json
+python train.py --config configs/default.yaml --set train.cv_fold=0 --run-name esm_reg_cv_f0
 ```
 
 - `prepare_graphs`: FoldX ΔΔG → `cache/graphs/<cid>.pt` with `y[N,20]`, `mask[N,20]`.
