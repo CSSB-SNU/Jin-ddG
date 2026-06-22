@@ -21,6 +21,8 @@ figures/
 *.log
 *.tmp
 *.npz
+*.csv 
+*.pdb
 
 # editor / OS
 .vscode/
@@ -32,3 +34,23 @@ data_proteinbase/
 
 # Scratch / one-off analysis scripts and their outputs (kept on disk, not tracked)
 tmp/
+
+# bench/ — track the drivers (*.py, README) only; ignore heavy/regenerable trees.
+# (.gitignore has no inline comments, so patterns must be bare on their own line.)
+# repos/   = external model clones (BA-DDG, RDE-PPI, ProteinMPNN, ...), 700M, each own .git
+# weights/ = downloaded model checkpoints, 189M
+# skempi/  = SKEMPI graph/ESM caches + skempi-benchmark outputs
+# inputs/  = built complex PDBs + rde shards (regen by lib/build_extra_pdb)
+# per_model/, summary/, predictions.csv = regen by predict_*.py / summarize.py / assemble.py
+/bench/repos/
+/bench/weights/
+/bench/skempi/
+/bench/inputs/
+/bench/per_model/
+/bench/summary/
+/bench/predictions.csv
+/bench/pred/foldx_cache/
+# leakage: keep the small documented leak_matrix.json, drop fastas/clusters/tmp
+/bench/leakage/*
+!/bench/leakage/leak_matrix.json
+

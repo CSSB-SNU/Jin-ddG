@@ -356,7 +356,9 @@ def main() -> int:
     if alpha is not None:
         print(f"[train] class weights (alpha, power={cfg.train.alpha_power}): "
               f"{[round(x, 3) for x in alpha.tolist()]}")
-    if cfg.model.use_dg_head:
+    if cfg.train.select_skempi:
+        _seldesc = "leak-free SKEMPI AB/AG pooled Spearman"
+    elif cfg.model.use_dg_head:
         _seldesc = "dG-affinity VAL macro_f1"
     elif cfg.train.select_on == "test":
         _seldesc = (f"{'SBE' if cfg.data.test_source == 'sbe' else 'held-out'}-test "
@@ -822,10 +824,17 @@ def main() -> int:
                                    with_atoms=cfg.model.use_atom_graph, with_esm=cfg.model.use_esm)
                 rec.update(test_dg_spearman=dgt["spearman"], test_dg_rank_acc=dgt["rank_acc"],
                            test_dg_rank_acc_intra=dgt["rank_acc_intra"])
+        skempi_rho = None
+        if cfg.train.select_skempi:                # eval on the leak-free SKEMPI AB/AG set (643)
+            from bench.skempi_eval import skempi_pooled_spearman
+            skempi_rho = skempi_pooled_spearman(model, device, want_esm=cfg.model.use_esm)
+            rec.update(skempi_spearman=skempi_rho)
         # checkpoint-selection score (also drives early-stop): dG-affinity Spearman when the
         # dG head is on -- held-out TEST fold if select_on=="test" (else VAL fold); else the
         # DMS ddG selection (meta-val by default, held-out if select_on=="test").
-        if use_dg_head:
+        if cfg.train.select_skempi:                # SKEMPI pooled Spearman drives selection
+            score = skempi_rho if (skempi_rho is not None and skempi_rho == skempi_rho) else -1.0
+        elif use_dg_head:
             dgsel = dgt if (cfg.train.select_on == "test" and dgt is not None) else dgv
             score = dgsel["spearman"] if dgsel["spearman"] == dgsel["spearman"] else -1.0  # NaN-safe
         elif use_dms_val:
@@ -865,6 +874,8 @@ def main() -> int:
             if dgt is not None:
                 msg += (f" || dG-TESTrho {_f(dgt['spearman'])} "
                         f"rankAcc(inter/intra) {_f(dgt['rank_acc'])}/{_f(dgt['rank_acc_intra'])}")
+        if skempi_rho is not None:
+            msg += f" || SKEMPIrho {_f(skempi_rho)}"
         print(msg, flush=True)
 
         if wb is not None:                           # per-EPOCH metrics

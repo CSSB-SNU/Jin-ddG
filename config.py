@@ -626,6 +626,11 @@ class TrainCfg:
     # --- antigen-cluster grouped K-fold CV (held-out test by antigen 40% seq-id) ---
     cv_folds: int = 0                   # >0: group DMS (ddG) and affinity (dG) eval sets into K antigen-clustered folds (0 = legacy no-holdout / random meta CV)
     cv_fold: int = 0                    # which fold index is the held-out TEST set (0..cv_folds-1)
+    select_skempi: bool = False         # >best checkpoint by pooled Spearman on the leak-free
+                                        # SKEMPI AB/AG eval set (bench/skempi/rows.csv) instead of
+                                        # the DMS metric. Use with cv_folds=0 + meta_val_source=dms
+                                        # (all DMS single-point in the meta loop) to train an
+                                        # esm_reg dedicated to the SKEMPI benchmark.
 
 
 @dataclass
