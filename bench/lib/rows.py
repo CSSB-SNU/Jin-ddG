@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 
 import pandas as pd
 
@@ -55,6 +56,9 @@ def build_rows() -> pd.DataFrame:
             "exp_ddg": exp_ddg, "exp_status": status,
         })
     df = pd.DataFrame(rows, columns=CANON_COLS)
+    only = os.environ.get("BENCH_ONLY_CID")          # timing pass: restrict to one target
+    if only:
+        df = df[df.cid == only].reset_index(drop=True)
     return df
 
 

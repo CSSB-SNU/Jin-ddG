@@ -135,6 +135,8 @@ def main() -> int:
     collate = MPNNPaddingCollate()
     print(f"[{a.mode}] model loaded ({nfolds} folds) on {a.device}", flush=True)
 
+    import time as _time
+    _score_t0 = _time.time()                         # inference-only (struct parse + forwards)
     out_rows = []
     for cid, grp in df.groupby("cid"):
         data, seq_map = parse_structure(cid, df, pred=a.pred)
@@ -174,6 +176,7 @@ def main() -> int:
             torch.cuda.empty_cache()
         print(f"[{a.mode}] {cid}: {n_scored}/{len(rows)} muts, folds={folds}, leak={is_leak}",
               flush=True)
+    print(f"[SCORE_SEC] {a.mode} {_time.time() - _score_t0:.4f}", flush=True)
     out = pd.DataFrame(out_rows)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     out.to_csv(a.out, index=False)

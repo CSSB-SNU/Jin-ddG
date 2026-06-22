@@ -94,6 +94,8 @@ def run_rdenet(df, ckpt_path, leak_json, device, batch_size=16, pred=False):
                              num_cvfolds=num_folds).to(device)
     cv_mgr.load_state_dict(ckpt["model"])
 
+    import time as _time
+    _score_t0 = _time.time()                         # inference-only (struct parse + forwards)
     out_rows = []
     for cid, grp in df.groupby("cid"):
         ab, ag = (pred_ab_ag(cid, df) if pred else ab_ag_chains(cid, df))
@@ -119,6 +121,7 @@ def run_rdenet(df, ckpt_path, leak_json, device, batch_size=16, pred=False):
                              "leak": bool(is_leak),
                              "ckpt": f"rde_network[folds={'+'.join(map(str, folds))}]"})
         print(f"[rde-net] {cid}: {len(grp)} muts, folds={folds}, leak={is_leak}", flush=True)
+    print(f"[SCORE_SEC] rde_network {_time.time() - _score_t0:.4f}", flush=True)
     return pd.DataFrame(out_rows)
 
 

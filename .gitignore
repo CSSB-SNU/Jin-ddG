@@ -23,7 +23,7 @@ figures/
 *.npz
 *.csv 
 *.pdb
-
+*.png
 # editor / OS
 .vscode/
 .idea/
@@ -50,6 +50,7 @@ tmp/
 /bench/summary/
 /bench/predictions.csv
 /bench/pred/foldx_cache/
+/bench/_timing/
 # leakage: keep the small documented leak_matrix.json, drop fastas/clusters/tmp
 /bench/leakage/*
 !/bench/leakage/leak_matrix.json

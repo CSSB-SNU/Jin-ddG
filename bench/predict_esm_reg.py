@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import os
 import json
 from collections import defaultdict
 
@@ -64,9 +65,12 @@ def main() -> int:
     sizes = [sum(1 for v in folds.values() if v == i) for i in range(k)]
     print(f"[esm_reg] {len(cids)} cids, {k}-fold antigen-cluster CV (sizes {sizes})")
 
+    only = os.environ.get("BENCH_ONLY_CID")          # timing pass: score one target only
+    import time as _time
+    _score_sec = 0.0                                 # inference-only (per-cid forward), excl. load
     rows = []
     for f in range(k):
-        fold_cids = [c for c in cids if folds[c] == f]
+        fold_cids = [c for c in cids if folds[c] == f and (not only or c == only)]
         if not fold_cids:
             continue
         ckpt_path = ckpt_for_fold(f)
@@ -79,6 +83,7 @@ def main() -> int:
         want_ab_plm = hasattr(model, "ab_proj")
         want_torsion = hasattr(model, "tors_proj")
         print(f"[esm_reg] fold {f}: {len(fold_cids)} held-out cids  ckpt={ckpt_path}")
+        _t0 = _time.time()
         for cid in fold_cids:
             g = torch.load(C.dms_graph_path(cid), map_location="cpu", weights_only=False)
             if want_atoms:
@@ -99,6 +104,8 @@ def main() -> int:
                     "ddg": float(pred[e["node_idx"], e["aa_idx"]]),
                     "leak": False, "fold": f, "ckpt": ckpt_path,
                 })
+        _score_sec += _time.time() - _t0
+    print(f"[SCORE_SEC] esm_reg {_score_sec:.4f}", flush=True)
     df = pd.DataFrame(rows)
     from pathlib import Path
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
