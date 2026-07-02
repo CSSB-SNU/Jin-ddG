@@ -7,6 +7,8 @@ labeling. Conceptually the per-graph view is (B, L, *); the flat view is (sum L,
 """
 from __future__ import annotations
 
+import random
+import zlib
 from pathlib import Path
 
 import torch
@@ -44,11 +46,15 @@ def attach_esm(d: dict, cid: str, dms: bool, required: bool = False,
     """Merge per-node ESM2 features (built by data_prep/build_esm_node_feats.py) into a
     residue-graph dict IN PLACE as `esm_feat[N, esm_dim]`, aligned to node order.
     source='skempi' reads the SKEMPI-aligned cache (cache/skempi/esm_graphs); source='sbe'
-    reads the SBE eval cache (cache/sbe_esm_graphs)."""
+    reads the SBE eval cache (cache/sbe_esm_graphs); source='general_protein' reads the
+    general-PPI cache (cache/general_protein/esm_graphs); default/'dms' -> the train/DMS-eval
+    node caches."""
     if source == "skempi":
         p = C.skempi_esm_node_path(cid)
     elif source == "sbe":
         p = C.sbe_esm_node_path(cid)
+    elif source == "general_protein":
+        p = C.gp_esm_node_path(cid)
     else:
         p = C.esm_node_dms_path(cid) if dms else C.esm_node_path(cid)
     if not p.exists():
@@ -103,6 +109,88 @@ def attach_ab_plm(d: dict, cid: str, model: str, dms: bool, required: bool = Fal
     return d
 
 
+def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
+    """Merge the FULL-complex ProteinMPNN encoder inputs (built by data_prep/build_mpnn_struct.py)
+    into a residue-graph dict IN PLACE, as PER-GRAPH (not flattened/padded) tensors:
+      mpnn_X[L,4,3] (N/CA/C/O), mpnn_residue_idx[L], mpnn_chain_enc[L], mpnn_mask[L],
+      mpnn_node_to_full[N]  -- each graph node's row in the full structure, via
+      seq_map[(node_chain, node_label_seq)].
+    `dms` is accepted for signature symmetry: the struct cache is graph-order-agnostic
+    (node_to_full is recomputed from THIS graph's node_chain/node_label_seq), so one cache
+    serves both train and DMS-eval graph node sets."""
+    p = C.mpnn_struct_path(cid)
+    if not p.exists():
+        if required:
+            raise FileNotFoundError(
+                f"mpnn struct missing for {cid}: {p}; run data_prep/build_mpnn_struct.py")
+        return d
+    a = torch.load(p, map_location="cpu", weights_only=False)
+    seq_map = a["seq_map"]                          # {(chain, label_seq): full_idx}
+    n = int(d["num_nodes"])
+    n2f = torch.empty(n, dtype=torch.long)
+    miss_idx = []
+    for i in range(n):
+        key = (d["node_chain"][i], int(d["node_label_seq"][i]))
+        j = seq_map.get(key, -1)
+        n2f[i] = j if j >= 0 else 0                 # unmapped -> row 0 (safe); its labels masked below
+        if j < 0:
+            miss_idx.append(i)
+    if miss_idx:
+        # A handful of graph residues can be absent from the parsed structure (parser drops
+        # nonstandard residues / residues lacking N/CA/C). They cannot be featurised, so MASK
+        # their labels (excluded from loss/eval). A LARGE fraction instead signals a real
+        # chain/numbering mismatch -> fail loud.
+        frac = len(miss_idx) / max(n, 1)
+        ex = [(d["node_chain"][i], int(d["node_label_seq"][i])) for i in miss_idx[:3]]
+        if frac > 0.02:
+            raise ValueError(f"{cid}: {len(miss_idx)}/{n} graph nodes not in mpnn struct seq_map "
+                             f"(dms={dms}); too many -> likely a chain/numbering mismatch; e.g. {ex}")
+        if "mask" in d and torch.is_tensor(d["mask"]) and d["mask"].dim() == 2:
+            m = d["mask"].clone()
+            m[miss_idx] = 0.0
+            d["mask"] = m
+        print(f"[attach_mpnn] {cid}: {len(miss_idx)}/{n} node(s) absent from struct "
+              f"-> labels masked (e.g. {ex})", flush=True)
+    d["mpnn_X"] = a["X"].float()
+    d["mpnn_residue_idx"] = a["residue_idx"].long()
+    d["mpnn_chain_enc"] = a["chain_enc"].long()
+    d["mpnn_mask"] = a["mask"].float()
+    d["mpnn_node_to_full"] = n2f
+    return d
+
+
+def attach_if(d: dict, cid: str, dms: bool, required: bool = False,
+              want_unbound: bool = True) -> dict:
+    """Merge ProteinMPNN inverse-folding per-residue log-probs (data_prep/build_if_logits.py)
+    into a residue-graph dict IN PLACE, gathered to GRAPH-NODE order like esm_feat:
+      if_bound[N,20]    log P(aa | full-complex structure)  (partner context included)
+      if_unbound[N,20]  log P(aa | chain-alone structure)   (optional; want_unbound)
+    Column j == log P(AA_ORDER[j]) (ProteinMPNN's first 20 letters == config.AA_ORDER). Nodes
+    absent from the structure seq_map keep a zero row (their labels are masked elsewhere, same
+    as attach_mpnn). One cache serves both train and DMS-eval graph node sets."""
+    p = C.if_logits_path(cid)
+    if not p.exists():
+        if required:
+            raise FileNotFoundError(
+                f"if_logits missing for {cid}: {p}; run data_prep/build_if_logits.py")
+        return d
+    a = torch.load(p, map_location="cpu", weights_only=False)
+    seq_map = a["seq_map"]
+    n = int(d["num_nodes"])
+    bound = torch.zeros(n, 20, dtype=torch.float32)
+    unbound = torch.zeros(n, 20, dtype=torch.float32) if want_unbound else None
+    for i in range(n):
+        j = seq_map.get((d["node_chain"][i], int(d["node_label_seq"][i])), -1)
+        if j >= 0:
+            bound[i] = a["bound"][j]
+            if want_unbound:
+                unbound[i] = a["unbound"][j]
+    d["if_bound"] = bound
+    if want_unbound:
+        d["if_unbound"] = unbound
+    return d
+
+
 _SAT_REG: dict | None = None            # lazily-loaded FoldX saturation ΔΔG map (reg targets)
 
 
@@ -121,22 +209,87 @@ class GraphDataset(Dataset):
                  with_atoms: bool = False, with_esm: bool = False,
                  with_ab_plm: bool = False, ab_plm_model: str = "",
                  with_torsion: bool = False, source: str = "foldx",
-                 reg_target: bool = False):
-        self.paths = [cache_dir / f"{c}.pt" for c in cids]
-        self.paths = [p for p in self.paths if p.exists()]
+                 reg_target: bool = False, with_mpnn: bool = False,
+                 with_if: bool = False, if_unbound: bool = False,
+                 cache_map: "dict | None" = None,
+                 esm_source_map: "dict | None" = None,
+                 mix_cache: "Path | None" = None, mix_prob: float = 0.0, mix_seed: int = 0,
+                 mix_caches: "list | None" = None, crowd_teachers: "list | None" = None):
+        # cache_map (cid -> graph dir) overrides the single cache_dir, so a UNION of graph
+        # sources (e.g. SAbDab graphs_reg + general_protein graphs_reg) can be loaded; cids are
+        # disjoint. esm_source_map (cid -> attach_esm source) routes ESM per cid for the union.
+        if cache_map is not None:
+            self.paths = [cache_map[c] / f"{c}.pt" for c in cids
+                          if (cache_map[c] / f"{c}.pt").exists()]
+        else:
+            self.paths = [cache_dir / f"{c}.pt" for c in cids]
+            self.paths = [p for p in self.paths if p.exists()]
+        # foldx+baddg: alternate label cache (structurally identical, y/mask differ). When _mixing,
+        # __getitem__ picks BA-DDG vs FoldX per (mix_seed, epoch, cid) deterministically (worker-safe).
+        self.mix_cache = mix_cache
+        self.mix_prob = float(mix_prob)
+        self.mix_seed = int(mix_seed)
+        self.epoch = 0
+        self._mixing = False              # gate: only the TRAIN pass mixes; eval pass stays FoldX
+        self.mix_avail: dict[str, bool] = {}
+        if mix_cache is not None and self.mix_prob > 0.0:
+            self.mix_avail = {p.stem: (mix_cache / f"{p.stem}.pt").exists() for p in self.paths}
+        # multi-source UNIFORM mix (label_source=foldx+baddg+promptddg): per (epoch,cid) pick
+        # uniformly among [base FoldX] + each available alt pseudo-label cache. Availability is
+        # precomputed ONCE here (not per __getitem__) to avoid per-step filesystem stat storms.
+        self.mix_caches = mix_caches
+        self.mix_avail_multi: dict[str, list] = {}
+        if mix_caches:
+            for p in self.paths:
+                cid = p.stem
+                av = [p] + [mc / f"{cid}.pt" for mc in mix_caches if (mc / f"{cid}.pt").exists()]
+                self.mix_avail_multi[cid] = av
+        # crowd layer: ordered list of teacher cache dirs [base(FoldX), baddg, promptddg, p1pred].
+        # When _mixing, __getitem__ loads ALL available teachers' y/mask (stacked [N,K,20]) instead
+        # of switching to ONE -- every teacher supervises every cell (via the per-teacher affine).
+        # Availability precomputed ONCE (file existence per teacher per cid) to avoid per-step stats.
+        self.crowd_teachers = crowd_teachers
+        self.crowd_avail: dict[str, list] = {}
+        if crowd_teachers:
+            for p in self.paths:
+                cid = p.stem
+                self.crowd_avail[cid] = [(cd / f"{cid}.pt").exists() for cd in crowd_teachers]
         self.with_atoms = with_atoms
         self.with_esm = with_esm
         self.with_ab_plm = with_ab_plm
         self.ab_plm_model = ab_plm_model
         self.with_torsion = with_torsion
+        self.with_mpnn = with_mpnn      # ProteinMPNN-encoder backbone: attach full-complex struct
+        self.with_if = with_if          # ProteinMPNN inverse-folding log-prob node feature
+        self.if_unbound = if_unbound    # also attach chain-alone (unbound) log-probs
         self.source = source            # "foldx" | "skempi" -> which ESM node cache
+        self.esm_source_map = esm_source_map   # cid -> source (union); None -> use self.source
         self.reg_target = reg_target    # regression: replace class y with continuous ΔΔG
 
     def __len__(self) -> int:
         return len(self.paths)
 
+    def set_epoch(self, e: int) -> None:
+        self.epoch = int(e)
+
+    def _coin(self, cid: str) -> float:
+        # deterministic, process/worker-independent (zlib.crc32 + random.Random(int) are NOT
+        # affected by PYTHONHASHSEED, unlike builtin hash); re-draws per (mix_seed, epoch, cid).
+        key = f"{self.mix_seed}|{self.epoch}|{cid}".encode("utf-8")
+        return random.Random(zlib.crc32(key)).random()
+
     def __getitem__(self, i: int) -> dict:
-        d = torch.load(self.paths[i], map_location="cpu", weights_only=False)
+        path = self.paths[i]
+        if self._mixing and self.mix_caches:
+            cid = path.stem                        # foldx+baddg+promptddg: per-epoch per-cid UNIFORM pick
+            av = self.mix_avail_multi.get(cid)     # [base] + available alt caches (>=1)
+            if av and len(av) > 1:
+                path = av[min(int(self._coin(cid) * len(av)), len(av) - 1)]
+        elif self._mixing and self.mix_cache is not None and self.mix_prob > 0.0:
+            cid = path.stem                        # foldx+baddg: per-epoch per-cid label-source coin
+            if self.mix_avail.get(cid, False) and self._coin(cid) < self.mix_prob:
+                path = self.mix_cache / f"{cid}.pt"   # use BA-DDG labels (same structure, y/mask differ)
+        d = torch.load(path, map_location="cpu", weights_only=False)
         if self.reg_target:             # swap class y -> continuous FoldX ΔΔG (same mask/nodes)
             n, T = int(d["num_nodes"]), C.N_TARGETS
             yc = torch.zeros((n, T), dtype=torch.float32)
@@ -151,14 +304,38 @@ class GraphDataset(Dataset):
                         else:
                             m[r, aa] = 0.0        # measured class entry but no raw ddG -> mask
             d = dict(d); d["y"] = yc; d["mask"] = m
+        if self._mixing and self.crowd_teachers:
+            # crowd layer: stack ALL available teachers' (y, mask) -> [N,K,20]; missing teacher -> mask 0.
+            # Masks are bit-identical across teachers (verified), so mask_multi[:,k] = that teacher's mask
+            # if its file exists else all-zero (no gradient). Loaded only in the train pass (_mixing).
+            n, T = int(d["num_nodes"]), C.N_TARGETS
+            av = self.crowd_avail.get(d["cid"], [])
+            K = len(self.crowd_teachers)
+            ym = torch.zeros((n, K, T), dtype=torch.float32)
+            mm = torch.zeros((n, K, T), dtype=torch.float32)
+            for k, cd in enumerate(self.crowd_teachers):
+                if k < len(av) and av[k]:
+                    g = torch.load(cd / f"{d['cid']}.pt", map_location="cpu", weights_only=False)
+                    ym[:, k, :] = g["y"].float()
+                    mm[:, k, :] = g["mask"].float()
+            d = dict(d); d["y_multi"] = ym; d["mask_multi"] = mm
         if self.with_atoms:
             attach_atoms(d, d["cid"], dms=False, required=True)
         if self.with_esm:
-            attach_esm(d, d["cid"], dms=False, required=True, source=self.source)
+            src = (self.esm_source_map.get(d["cid"], self.source)
+                   if self.esm_source_map else self.source)
+            attach_esm(d, d["cid"], dms=(src == "dms"), required=True, source=src)
         if self.with_ab_plm:
             attach_ab_plm(d, d["cid"], self.ab_plm_model, dms=False, required=True)
         if self.with_torsion:
             attach_torsion(d, d["cid"], dms=False, required=True)
+        if self.with_mpnn:
+            attach_mpnn(d, d["cid"], dms=False, required=True)
+        if self.with_if:
+            src = (self.esm_source_map.get(d["cid"], self.source)
+                   if self.esm_source_map else self.source)
+            attach_if(d, d["cid"], dms=(src == "dms"), required=True,
+                      want_unbound=self.if_unbound)
         return d
 
 
@@ -171,10 +348,20 @@ def collate(items: list[dict]) -> dict:
     has_esm = len(items) > 0 and all("esm_feat" in d for d in items)
     has_ab_plm = len(items) > 0 and all("ab_feat" in d for d in items)
     has_torsion = len(items) > 0 and all("tors_feat" in d for d in items)
+    has_mpnn = len(items) > 0 and all("mpnn_X" in d for d in items)
+    has_if = len(items) > 0 and all("if_bound" in d for d in items)
+    has_if_unbound = has_if and all("if_unbound" in d for d in items)
+    has_multi = len(items) > 0 and all("y_multi" in d for d in items)   # crowd layer per-teacher labels
+    y_multi, mask_multi = [], []
     a_pos, a_elem, a_eis, a_eas, a2r, a_batch = [], [], [], [], [], []
     esm = []
     ab_feat, ab_mask = [], []
     tors = []
+    if_b, if_u = [], []
+    # ProteinMPNN encoder inputs stay PER-GRAPH lists (kNN is intra-structure; node_to_full
+    # indexes into each graph's OWN full structure, so no flat offsetting). The model loops
+    # graphs in this same order, so gathered features align with the flat node arrays.
+    m_X, m_ridx, m_cenc, m_mask, m_n2f = [], [], [], [], []
     off = atom_off = 0
     for k, d in enumerate(items):
         n = int(d["num_nodes"])
@@ -200,6 +387,16 @@ def collate(items: list[dict]) -> dict:
             ab_feat.append(d["ab_feat"]); ab_mask.append(d["ab_mask"])
         if has_torsion:
             tors.append(d["tors_feat"])
+        if has_if:
+            if_b.append(d["if_bound"])
+            if has_if_unbound:
+                if_u.append(d["if_unbound"])
+        if has_multi:
+            y_multi.append(d["y_multi"]); mask_multi.append(d["mask_multi"])
+        if has_mpnn:
+            m_X.append(d["mpnn_X"]); m_ridx.append(d["mpnn_residue_idx"])
+            m_cenc.append(d["mpnn_chain_enc"]); m_mask.append(d["mpnn_mask"])
+            m_n2f.append(d["mpnn_node_to_full"])
         off += n                                                  # residue base for next graph
     out = {
         "aa_idx": torch.cat(aa),
@@ -215,6 +412,9 @@ def collate(items: list[dict]) -> dict:
         "cids": cids,
         "num_nodes": off,
     }
+    if has_multi:                                    # [Ntot, K, 20] per-teacher labels/masks (crowd)
+        out["y_multi"] = torch.cat(y_multi, dim=0).float()
+        out["mask_multi"] = torch.cat(mask_multi, dim=0).float()
     if has_atoms:
         out.update(
             atom_pos=torch.cat(a_pos).float() if a_pos
@@ -240,6 +440,18 @@ def collate(items: list[dict]) -> dict:
     if has_torsion:
         out["tors_feat"] = (torch.cat(tors).float() if tors
                             else torch.zeros((0, C.TORSION_DIM), dtype=torch.float32))
+    if has_if:
+        out["if_bound"] = (torch.cat(if_b).float() if if_b
+                           else torch.zeros((0, 20), dtype=torch.float32))
+        if has_if_unbound:
+            out["if_unbound"] = (torch.cat(if_u).float() if if_u
+                                 else torch.zeros((0, 20), dtype=torch.float32))
+    if has_mpnn:                                  # per-graph lists (NOT concatenated)
+        out["mpnn_X"] = m_X
+        out["mpnn_residue_idx"] = m_ridx
+        out["mpnn_chain_enc"] = m_cenc
+        out["mpnn_mask"] = m_mask
+        out["mpnn_node_to_full"] = m_n2f
     return out
 
 
@@ -247,7 +459,10 @@ _TENSOR_KEYS = ("aa_idx", "side", "pos", "y", "mask", "edge_index",
                 "edge_attr", "batch",
                 "atom_pos", "atom_elem", "atom_edge_index", "atom_edge_attr",
                 "atom_to_residue", "atom_batch", "esm_feat", "ab_feat", "ab_mask",
-                "tors_feat")
+                "tors_feat", "if_bound", "if_unbound", "y_multi", "mask_multi")
+# ProteinMPNN encoder inputs are PER-GRAPH lists of tensors (see collate) -> moved element-wise.
+_LIST_TENSOR_KEYS = ("mpnn_X", "mpnn_residue_idx", "mpnn_chain_enc", "mpnn_mask",
+                     "mpnn_node_to_full")
 
 
 def to_device(batch: dict, device) -> dict:
@@ -255,6 +470,9 @@ def to_device(batch: dict, device) -> dict:
     for k in _TENSOR_KEYS:
         if k in out and torch.is_tensor(out[k]):
             out[k] = out[k].to(device, non_blocking=True)
+    for k in _LIST_TENSOR_KEYS:
+        if k in out and isinstance(out[k], list):
+            out[k] = [t.to(device, non_blocking=True) for t in out[k]]
     return out
 
 
@@ -275,6 +493,7 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
                         verbose: bool = True, with_atoms: bool = False,
                         with_esm: bool = False, with_ab_plm: bool = False,
                         ab_plm_model: str = "", with_torsion: bool = False,
+                        with_mpnn: bool = False, with_if: bool = False, if_unbound: bool = False,
                         source: str = "dms", reg: bool = False) -> list[dict]:
     """Build DMS-validation graph items whose y/mask carry the DMS-derived labels (so the
     meta-learner can compute a DMS *loss*, not just metrics). reg=True writes y = continuous
@@ -330,6 +549,10 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
             attach_ab_plm(item, cid, ab_plm_model, dms=True, required=True)
         if with_torsion:               # torsion feats needed by EGNN(use_torsion)
             attach_torsion(item, cid, dms=not skempi, required=True)
+        if with_mpnn:                  # full-complex struct needed by MPNNDist
+            attach_mpnn(item, cid, dms=not skempi, required=True)
+        if with_if:                    # IF log-probs needed by EGNN(use_if)
+            attach_if(item, cid, dms=not skempi, required=True, want_unbound=if_unbound)
         items.append(item)
         n_used_labels += used
         n_complex += 1
@@ -412,11 +635,14 @@ def collate_pairs(items: list) -> dict:
 
 
 def class_counts(cids: list[str], n_classes: int = C.N_CLASSES,
-                 cache_dir: Path = C.GRAPH_CACHE, mode: str = "all") -> list[int]:
-    """Count labels per class over the active-mode masked grid (for focal-loss alpha)."""
+                 cache_dir: Path = C.GRAPH_CACHE, mode: str = "all",
+                 cache_map: "dict | None" = None) -> list[int]:
+    """Count labels per class over the active-mode masked grid (for focal-loss alpha).
+    cache_map (cid -> graph dir) routes per-cid for a UNION train set (label_source=foldx+gp);
+    None -> every cid loads from the single cache_dir."""
     counts = [0] * n_classes
     for c in cids:
-        p = cache_dir / f"{c}.pt"
+        p = (cache_map.get(c, cache_dir) if cache_map else cache_dir) / f"{c}.pt"
         if not p.exists():
             continue
         d = torch.load(p, map_location="cpu", weights_only=False)

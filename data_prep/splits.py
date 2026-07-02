@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build the train / val / test split with CDR-cluster leakage control.
+"""Build the train / val / test split (no holdout, per USER DECISION).
 
-- DMS complexes (the user-mapped antibody->PDB structures that are cached) are the
-  val/test set. They are split BY ANTIBODY, keeping all antibodies against the same
-  antigen target on the same side (no epitope leakage between val and test).
-- Training = every other prepared graph, MINUS any complex sharing a CDR-identity
-  cluster_rep with a DMS complex (so a near-identical antibody can't leak from
-  train into the DMS evaluation).
+- ALL DMS complexes are used for BOTH val and eval (val == test); they are NOT
+  split by antibody/target (val_cids == test_cids == dms_cids).
+- Training = every prepared FoldX-labelled graph MINUS the label-less locally-built
+  overrides (6oge/5tru) and MINUS config.EXCLUDE_CIDS. NO CDR-cluster leakage
+  exclusion is applied: the SAbDab-cached DMS structures intentionally appear in
+  both train (FoldX-supervised) and eval (scored on DMS labels).
 
 Writes config.SPLIT_JSON. Run AFTER prepare_graphs.py (train candidates are read
 from the prepared cache). Login-node safe (no torch/GPU):

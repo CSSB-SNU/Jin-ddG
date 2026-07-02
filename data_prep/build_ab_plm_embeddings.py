@@ -49,10 +49,10 @@ from tqdm import tqdm
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config as C
 
-AB_DOMAINS_JSON = C.CACHE_DIR / "ab_domains.json"
-AB_PLM_ROOT = C.CACHE_DIR / "ab_plm"
+AB_DOMAINS_JSON = C.AB_DOMAINS_JSON
+AB_PLM_ROOT = C.AB_PLM_CACHE
 
-MODEL_DIM = {"antiberty": 512, "ablang1": 768, "ablang2": 480, "igbert": 1024, "igt5": 1024}
+MODEL_DIM = C.AB_PLM_DIM
 PAIRED_MODELS = {"ablang2", "igbert", "igt5"}
 ALL_MODELS = list(MODEL_DIM)
 

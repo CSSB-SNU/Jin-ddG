@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Evaluate the model on DMS alanine mutations (residue-wise, 3-class).
+"""Evaluate the model on DMS mutations (residue-wise, per (node, target-AA)).
 
-Compares the model's per-node prediction to the DMS-derived class at every mapped
-(cid, node_idx) in config.DMS_LABELS_JSON. Used both standalone and inside
-train.py (DMS-val early stopping). Reports overall accuracy, macro-F1, per-class
-precision/recall, confusion matrix, and binary AUROCs (destabilizing-vs-rest and
-stabilizing-vs-rest).
+Compares the model's per-node prediction to the DMS-derived label at every mapped
+(cid, node_idx) in config.DMS_LABELS_JSON. Handles classification (3-class ord3 / binary),
+regression, and distribution (expected-ΔΔG) heads; mutation_mode='ala' restricts to alanine,
+else all measured target AAs are scored (evaluate() defaults to mode='all'). Used both
+standalone and inside train.py (DMS-val early stopping / per-epoch EF+Spearman tracking).
+Reports accuracy, macro-F1, per-class precision/recall, confusion matrix, binary AUROCs, and
+(reg/dist) Spearman/Pearson + stab-enrichment EF@ratio%.
 
   srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 4 --mem=16G \
     pixi run python eval_dms.py --ckpt runs/<run>/best.pt --split test
@@ -24,8 +26,8 @@ from sklearn.metrics import (confusion_matrix, precision_recall_fscore_support,
                              roc_auc_score)
 
 import config as C
-from dataset import attach_atoms, attach_esm, collate, to_device
-from egnn import build_model
+from dataset import attach_atoms, attach_esm, attach_if, attach_mpnn, collate, to_device
+from egnn import build_model, expected_ddg_from_logits
 
 
 def load_dms_labels(path=C.DMS_LABELS_JSON) -> dict[str, list[dict]]:
@@ -71,22 +73,34 @@ def compute_metrics(y_true, y_pred, probs) -> dict:
 
 @torch.no_grad()
 def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
-             mode: str = "all", source: str = "dms", reg: bool = False) -> dict:
+             mode: str = "all", source: str = "dms", reg: bool = False,
+             dist: tuple | None = None,
+             enrich_thresh: float = -0.5, enrich_ratio: float = 10.0) -> dict:
     """Per-(node, target-AA) evaluation. Classification: model output [N,20,C]; each label
     carries node_idx + aa_idx + dms_class. reg=True: regression head [N,20,1] -> predicted
-    ΔΔG; each label needs a continuous 'ddg'. mode='ala' uses only alanine labels. source
-    selects the graph/ESM cache: 'skempi' (meta-val), 'sbe' (held-out TEST), else DMS."""
+    ΔΔG; each label needs a continuous 'ddg'. dist=(lo,hi): distribution mode -- reduce the
+    [N,20,d] bin logits to expected ΔΔG = softmax·bin_centers, then score exactly like reg.
+    mode='ala' uses only alanine labels. source selects the graph/ESM cache: 'skempi'
+    (meta-val), 'sbe' (held-out TEST), else DMS."""
     model.eval()
+    reg = reg or (dist is not None)                  # distribution -> continuous (reg) scoring path
     skempi = (source == "skempi")
     sbe = (source == "sbe")
     want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
     want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
     want_ab_plm = hasattr(model, "ab_proj")          # EGNN(use_ab_plm) -> needs ab_feat/ab_mask
     want_torsion = hasattr(model, "tors_proj")       # EGNN(use_torsion) -> needs tors_feat
+    want_mpnn = hasattr(model, "mpnn")               # MPNNDist -> needs full-complex struct
+    want_if = hasattr(model, "if_proj")              # EGNN(use_if) -> needs IF log-probs
     y_true, y_pred, probs = [], [], []               # classification (+ binned, for reg)
     reg_pred, reg_true = [], []                       # continuous (reg only)
+    cls_score, cls_ddg = [], []                       # ord3: P[destab]-P[stab] vs continuous ΔΔG
     per_ab = defaultdict(lambda: {"t": [], "p": []})
     per_tgt = defaultdict(lambda: {"t": [], "p": []})
+    # dist-only: per-target (per-cid) stab-enrichment inputs -- true ΔΔG + FULL ΔΔG bin distribution
+    # (so EF@ratio% can be computed at MULTIPLE tail thresholds, e.g. -0.5 and -1.0, from one pass)
+    enrich_per_cid = defaultdict(lambda: {"ddg": [], "prob": []})
+    centers = None                                   # ΔΔG bin centers (set once; for tail-mass EF)
     used_cids = []
     for cid in cids:
         labs = by_cid.get(cid)
@@ -107,8 +121,20 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         if want_torsion:
             from dataset import attach_torsion
             attach_torsion(d, cid, dms=not skempi, required=True)
+        if want_mpnn:
+            attach_mpnn(d, cid, dms=not skempi, required=True)
+        if want_if:
+            attach_if(d, cid, dms=not skempi, required=True,
+                      want_unbound=getattr(model, "if_unbound", False))
         batch = to_device(collate([d]), device)
         out = model(batch)
+        dist_prob = None
+        if dist is not None:                         # [N,20,d] bin logits -> expected ΔΔG [N,20]
+            dist_prob = F.softmax(out, dim=-1).cpu()  # keep full bin distribution for tail-mass
+            if centers is None:
+                nb = dist_prob.shape[-1]
+                centers = dist[0] + (np.arange(nb) + 0.5) * (dist[1] - dist[0]) / nb
+            out = expected_ddg_from_logits(out, dist[0], dist[1])
         grid = out.reshape(out.shape[0], out.shape[1]).cpu() if reg else None   # [N,20] ddG
         prob = None if reg else F.softmax(out, dim=-1).cpu()                     # [N,20,C]
         for e in labs:
@@ -128,11 +154,19 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
                 y_true.append(tcls); y_pred.append(pcls)
                 per_ab[e["antibody"]]["t"].append(tcls); per_ab[e["antibody"]]["p"].append(pcls)
                 per_tgt[mt]["t"].append(tcls); per_tgt[mt]["p"].append(pcls)
+                if dist_prob is not None:            # full ΔΔG bin distribution -> multi-threshold tail-mass EF
+                    enrich_per_cid[cid]["ddg"].append(tv)
+                    enrich_per_cid[cid]["prob"].append(dist_prob[e["node_idx"], aa].numpy())
             else:
                 pv = prob[e["node_idx"], aa] if prob.dim() == 3 else prob[e["node_idx"]]
                 pred = int(pv.argmax())
                 y_true.append(int(e["dms_class"])); y_pred.append(pred)
                 probs.append(pv.tolist())
+                # ord3 stabilizer-ranking score = P[destab]-P[stab]; pooled Spearman vs continuous
+                # DMS ΔΔG (when reg.json labels carry 'ddg'). higher score <-> more destabilizing.
+                dd = e.get("ddg")
+                if dd is not None:
+                    cls_score.append(float(pv[-1] - pv[0])); cls_ddg.append(float(dd))
                 per_ab[e["antibody"]]["t"].append(int(e["dms_class"]))
                 per_ab[e["antibody"]]["p"].append(pred)
                 per_tgt[mt]["t"].append(int(e["dms_class"])); per_tgt[mt]["p"].append(pred)
@@ -140,6 +174,11 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         m = _reg_metrics(reg_true, reg_pred, y_true, y_pred)
     else:
         m = compute_metrics(y_true, y_pred, probs)
+        if cls_ddg:                                  # pooled Spearman(P[destab]-P[stab], DMS ΔΔG)
+            from scipy.stats import spearmanr
+            sp = (spearmanr(cls_score, cls_ddg).correlation
+                  if len(cls_ddg) > 2 and np.std(cls_score) > 0 else float("nan"))
+            m["spearman"] = float(sp) if sp == sp else float("nan")
     m["cids"] = used_cids
     m["per_antibody"] = {
         ab: {"n": len(v["t"]),
@@ -151,6 +190,33 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
              "accuracy": float(np.mean(np.array(v["t"]) == np.array(v["p"])))
              if v["t"] else 0.0}
         for mt, v in sorted(per_tgt.items())}
+    if dist is not None:                             # per-target MEAN stab-enrichment EF@ratio%
+        # rank each target's cells by the tail-mass P[ΔΔG<T] for THAT threshold, take the top
+        # ratio%, and report enrichment vs the target's base rate; mean over VALID targets.
+        def _ef_at(T: float):
+            lt = centers < T
+            efs = []                                  # one EF per VALID target (>=1 cell true<T)
+            for c, d_ in enrich_per_cid.items():
+                ddg = np.asarray(d_["ddg"])
+                if not len(ddg):
+                    continue
+                base = float((ddg < T).mean())
+                if base <= 0:
+                    continue
+                tail = np.asarray(d_["prob"])[:, lt].sum(1)   # P[ΔΔG < T]
+                k = max(1, int(round(len(ddg) * enrich_ratio / 100.0)))
+                order = np.argsort(-tail, kind="stable")      # most-stabilizing tail-mass first
+                efs.append(float((ddg[order][:k] < T).mean() / base))
+            return efs
+        # tracked EVERY epoch: EF@ratio% at the two stabilizing thresholds the user watches
+        for T, key in ((-0.5, "05"), (-1.0, "10")):
+            efs = _ef_at(T)
+            m[f"enrich_ef10_{key}"] = float(np.mean(efs)) if efs else float("nan")
+            m[f"enrich_n_{key}"] = len(efs)
+        # back-compat: enrich_ef10 = EF at the passed enrich_thresh (default -0.5, = select metric)
+        ef_def = _ef_at(enrich_thresh)
+        m["enrich_ef10"] = float(np.mean(ef_def)) if ef_def else float("nan")
+        m["enrich_n_targets"] = len(ef_def)
     return m
 
 

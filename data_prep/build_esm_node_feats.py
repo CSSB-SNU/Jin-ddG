@@ -79,13 +79,14 @@ def build_one(cid: str, base_path: Path, out_path: Path) -> dict:
 
 
 _BASE_DIR = {"train": C.GRAPH_CACHE, "dms": C.DMS_GRAPH_CACHE,
-             "skempi": C.SKEMPI_GRAPH_CACHE}
+             "skempi": C.SKEMPI_GRAPH_CACHE, "general_protein": C.GP_GRAPH_CACHE}
 _OUT_DIR = {"train": C.ESM_NODE_CACHE, "dms": C.ESM_NODE_DMS_CACHE,
-            "skempi": C.SKEMPI_ESM_NODE_CACHE}
-# train/dms share cache/esm2/manifest.json; skempi uses its own SKEMPI manifest.
+            "skempi": C.SKEMPI_ESM_NODE_CACHE, "general_protein": C.GP_ESM_NODE_CACHE}
+# train/dms share cache/esm2/manifest.json; skempi + general_protein use their own.
 _MANIFEST_FOR = {"train": C.ESM_CACHE / "manifest.json",
                  "dms": C.ESM_CACHE / "manifest.json",
-                 "skempi": C.SKEMPI_ESM_MANIFEST}
+                 "skempi": C.SKEMPI_ESM_MANIFEST,
+                 "general_protein": C.GP_ESM_CACHE / "manifest.json"}
 
 
 def _worker(args):
@@ -111,13 +112,18 @@ def _cids_for(which: str) -> list[str]:
 def main() -> int:
     global _MAN_PATH, _MAN
     ap = argparse.ArgumentParser()
-    ap.add_argument("--which", choices=["train", "dms", "both", "skempi"], default="both")
+    ap.add_argument("--which", choices=["train", "dms", "both", "skempi", "general_protein"],
+                    default="both")
     ap.add_argument("--procs", type=int, default=8)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--force", action="store_true")
     a = ap.parse_args()
 
     whiches = ["train", "dms"] if a.which == "both" else [a.which]
+    if a.which == "general_protein":
+        # build_one reads the chain-hash .pt from C.ESM_CACHE at call time (workers fork after
+        # this) -> point it at the gp store so the hashes resolve there, not in cache/esm2.
+        C.ESM_CACHE = C.GP_ESM_CACHE
     # all selected whiches must share one manifest (worker reads the module global)
     man_paths = {str(_MANIFEST_FOR[w]) for w in whiches}
     assert len(man_paths) == 1, f"mixed manifests {man_paths}; run skempi separately"

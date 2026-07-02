@@ -11,8 +11,13 @@ training sample. Samples whose gradient aligns with the DMS-validation gradient 
 up-weighted; those that point away are driven to zero.
 
 Design choices (per user):
-  * weight granularity = **per complex** (one weight per antibody-antigen graph in the
-    batch), so the per-entry FoldX loss is averaged within each complex first.
+  * weight granularity is configurable via `cfg.train.meta_weight_unit` ({"complex","entry"}):
+    "complex" = one weight per antibody-antigen graph (per-entry FoldX loss averaged within
+    each complex first); "entry" = one weight per masked (residue, target-AA) cell, i.e.
+    **per mutation**. The dataclass default is "complex", but every shipped metalearn config
+    (and all phase-2 metalearn runs) set "entry" -- it is the effective default, because the
+    Ren2018 hard clamp (step 5) zeros ~half the weights and the few-units-per-batch "complex"
+    granularity can collapse to all-zero, whereas thousands of per-entry weights ~cannot.
   * validation = the **full DMS set every step** (built once by the caller).
   * class-imbalance `alpha` is applied **inside** the per-sample loss (combined with the
     learned weights), matching the existing training loss.
@@ -137,10 +142,14 @@ class MetaWeightNet(nn.Module):
 
 
 def mwnet_step(model, wnet, b, eff_mask, val_batch, val_mask, loss_fn, opt, opt_w,
-               cfg, alpha, clip: float = 5.0):
+               cfg, alpha, clip: float = 5.0, aux_loss_fn=None):
     """One Meta-Weight-Net training step (Shu et al. 2019, Algorithm 1) at per-entry
     granularity. Updates BOTH the model (opt) and the weight-net Theta (opt_w) in place.
-    Returns (loss_value, w_mean, w_frac_low) or None if the batch has no labels."""
+    Returns (loss_value, w_mean, w_frac_low) or None if the batch has no labels.
+
+    aux_loss_fn(logits_f, b) -> scalar: optional auxiliary term added to the final real
+    loss (computed after the Theta update, so it does not affect the weight-net), reusing
+    the train forward output (logits_f)."""
     params = dict(model.named_parameters())
     gamma = cfg.train.gamma
     a_lr = cfg.train.meta_lr                          # virtual classifier step size alpha
@@ -178,6 +187,8 @@ def mwnet_step(model, wnet, b, eff_mask, val_batch, val_mask, loss_fn, opt, opt_
     with torch.no_grad():
         w = wnet(c_f.detach())
     l_real = (w * c_f).mean()
+    if aux_loss_fn is not None:                        # auxiliary ranking term (added, not weighted)
+        l_real = l_real + aux_loss_fn(logits_f, b)
     if not torch.isfinite(l_real):
         raise RuntimeError(f"non-finite MW-Net loss ({float(l_real)}); "
                            f"cids {b['cids'][:8]}")
@@ -213,10 +224,16 @@ def _per_graph_mean(loss_vec: torch.Tensor, gid: torch.Tensor, n_graphs: int) ->
 
 
 def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, alpha,
-                  clip: float = 5.0, val_alpha="train"):
+                  clip: float = 5.0, val_alpha="train", aux_loss_fn=None,
+                  base_fn=None, val_loss_override=None, ce_aux_fn=None, ce_ratio: float = 4.0):
     """One meta-reweighted training step (Algorithm 1). Performs the real AdamW update
     in place and returns `(loss_value, w_mean, w_frac_zero)`, or None if the train batch
     has no labelled entries (caller should fall back to the standard step).
+
+    aux_loss_fn(logits_f, b) -> scalar: optional auxiliary term (e.g. the ListMLE ranking
+    loss) added to the FINAL reweighted loss. It is NOT meta-reweighted -- it is computed
+    AFTER the meta-gradient (so it never perturbs the L2RW weights) and reuses the train
+    forward's output (logits_f), so it costs no extra forward pass.
 
     Raises on non-finite reweighted loss (fail-fast, matching train.py)."""
     params = dict(model.named_parameters())
@@ -225,21 +242,28 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, al
     if val_alpha == "train":            # default: meta-val uses the same class alpha as train
         val_alpha = alpha
 
-    # 1) train forward + per-entry FoldX loss (alpha applied inside)
+    # 1) train forward + the per-UNIT base loss the L2RW weights multiply.
     logits_f = model(b)
-    c_f = loss_fn(logits_f, b["y"], eff_mask, gamma=gamma, alpha=alpha, reduction="none")
-    if c_f.numel() == 0:
-        return None                                   # nothing to weight this step
-
-    # 2) choose weighting granularity, init per-unit weights eps=0
-    #    'entry'  -> one weight per masked (residue, target-AA) loss entry (vector [M]);
-    #               with thousands of weights the all-zero collapse is ~impossible.
-    #    'complex'-> one weight per antibody-antigen graph (per-complex mean loss [B]).
-    if getattr(cfg.train, "meta_weight_unit", "complex") == "entry":
-        base = c_f                                    # [M] per-entry losses
+    if base_fn is not None:
+        # ranking (ListNet) as the sole training loss: base = per-complex ranking CE [B]. Reuses the
+        # exact per-complex L2RW machinery (metalearn already weights one unit per antibody-antigen
+        # graph), so no CE/Huber is computed at all.
+        base = base_fn(logits_f, b, eff_mask)         # [B] per-complex loss (grad-carrying)
+        if base.numel() == 0 or float(base.detach().abs().sum()) == 0.0:
+            return None                               # no rankable complex this step
     else:
-        gid = entry_graph_ids(eff_mask, b["batch"])
-        base = _per_graph_mean(c_f, gid, len(b["cids"]))   # [B] per-complex mean loss
+        c_f = loss_fn(logits_f, b["y"], eff_mask, gamma=gamma, alpha=alpha, reduction="none")
+        if c_f.numel() == 0:
+            return None                               # nothing to weight this step
+        # 2) choose weighting granularity, init per-unit weights eps=0
+        #    'entry'  -> one weight per masked (residue, target-AA) loss entry (vector [M]);
+        #               with thousands of weights the all-zero collapse is ~impossible.
+        #    'complex'-> one weight per antibody-antigen graph (per-complex mean loss [B]).
+        if getattr(cfg.train, "meta_weight_unit", "complex") == "entry":
+            base = c_f                                # [M] per-entry losses
+        else:
+            gid = entry_graph_ids(eff_mask, b["batch"])
+            base = _per_graph_mean(c_f, gid, len(b["cids"]))   # [B] per-complex mean loss
     eps = torch.zeros(base.numel(), device=base.device, requires_grad=True)
     l_f = (eps * base).sum()                          # value 0, but graph carries d/d eps
 
@@ -247,17 +271,25 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, al
     #    allow_unused: the LAST layer's coord_mlp only updates coordinates x, which the
     #    head never reads (output = head(h)), so those params have no path to the loss
     #    -> grad None -> keep them unchanged in theta_hat.
-    grads = torch.autograd.grad(l_f, params.values(), create_graph=True,
+    # differentiate ONLY trainable params: under decoupled phase-2 (freeze_encoder) the frozen
+    # encoder params have requires_grad=False and are NOT valid autograd.grad inputs; they stay
+    # unchanged in theta_hat. With no freezing this is identical to differentiating all params.
+    tr_names = [n for n, p in params.items() if p.requires_grad]
+    grads = torch.autograd.grad(l_f, [params[n] for n in tr_names], create_graph=True,
                                 allow_unused=True)
-    theta_hat = {n: (p if g is None else p - meta_lr * g)
-                 for (n, p), g in zip(params.items(), grads)}
+    gmap = dict(zip(tr_names, grads))
+    theta_hat = {n: (p - meta_lr * gmap[n] if gmap.get(n) is not None else p)
+                 for n, p in params.items()}
 
     # 4) clean DMS-validation loss under the virtual params (dropout off)
     was_training = model.training
     model.eval()
     try:
         logits_v = functional_call(model, theta_hat, (val_batch,))
-        l_val = loss_fn(logits_v, val_batch["y"], val_mask, gamma=gamma, alpha=val_alpha)
+        if val_loss_override is not None:             # ranking meta-val (ListNet on clean DMS)
+            l_val = val_loss_override(logits_v, val_batch, val_mask)
+        else:
+            l_val = loss_fn(logits_v, val_batch["y"], val_mask, gamma=gamma, alpha=val_alpha)
     finally:
         if was_training:
             model.train()
@@ -281,6 +313,13 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, al
 
     # 6) real reweighted update with AdamW (reuse the train forward's loss graph)
     l_hat = (w.detach() * base).sum()
+    if ce_aux_fn is not None:                          # dynamic-ratio CE anchor (NOT reweighted):
+        # rescale so value(weighted base):value(CE) = ce_ratio:1 (phase-1 4:1, but base=ListNet here).
+        l_ce = ce_aux_fn(logits_f, b, eff_mask)
+        w_ce = l_hat.detach() / (ce_ratio * (l_ce.detach() + 1e-8))
+        l_hat = l_hat + w_ce * l_ce
+    if aux_loss_fn is not None:                        # auxiliary ranking term (added, NOT reweighted)
+        l_hat = l_hat + aux_loss_fn(logits_f, b)
     if not torch.isfinite(l_hat):
         raise RuntimeError(
             f"non-finite reweighted loss ({float(l_hat)}); aborting "

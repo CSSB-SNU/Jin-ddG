@@ -1,0 +1,71 @@
+# SGN (Shifted Gaussian Noise, Englesson & Azizpour ICLR'24) robust regression on noisy FoldX
+# pseudo-labels. Same backbone/data as the best model (esm_reg) — ESM2 nodes, continuous ΔΔG on
+# graphs_reg, DMS antigen-cluster held-out 5-fold CV — but instead of L2RW it uses SGN:
+#   (i)  heteroscedastic Gaussian NLL with a per-cell log-variance head (use_sgn_head)  -> loss reweighting
+#   (ii) EMA teacher net for label correction: target t' = α^e·t + (1-α^e)·μ_EMA           -> label correction
+# Eval/selection + best.pt use the EMA teacher (generalises better). SGN is the classification→
+# regression paper's Section 3.3 only; the ilr/label-smoothing transforms are skipped (we are
+# already regression). use_sgn and use_metalearn(L2RW) are MUTUALLY EXCLUSIVE — pick one config.
+#
+#   for f in 0 1 2 3 4; do
+#     srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=36G -t 02:00:00 \
+#       pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#       python -u /home/psh/MetaLearning/train.py --config configs/sgn.yaml \
+#       --set train.cv_fold=$f --run-name esm_reg_sgn_cv_f$f \
+#       > /home/psh/MetaLearning/runs/esm_reg_sgn_cv_f$f.log 2>&1 &
+#   done; wait
+data:
+  mutation_mode: all
+  label_mode: reg               # continuous ΔΔG (graphs_reg); SGN operates on this directly
+  label_source: foldx           # FoldX saturation ΔΔG (the noisy pseudo-label SGN denoises)
+  test_source: dms
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 1                  # regression mean head
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: true
+  esm_dim: 1280
+  use_sgn_head: true            # per-cell log-variance head for heteroscedastic NLL
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: huber                   # unused under use_sgn (SGN uses its own NLL); kept for reg validation
+  huber_delta: 1.0
+  gamma: 0.0
+  alpha: false
+  alpha_power: 0.5
+  # --- SGN ---
+  use_sgn: true                 # master switch (heteroscedastic NLL + EMA label correction)
+  sgn_ema_decay: 0.999          # EMA teacher decay
+  sgn_alpha: 0.99               # label-shift schedule t' = α^e·t + (1-α^e)·μ_EMA (1 = correction off)
+  sgn_logvar_min: -7.0
+  sgn_logvar_max: 7.0
+  use_metalearn: false          # MUST be false (mutually exclusive with SGN)
+  select_metric: spearman       # best checkpoint by held-out pooled Spearman(EMA μ, DMS ΔΔG)
+  select_on: test
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  cv_folds: 5
+  cv_fold: 0
+  meta_n_folds: 0
+  meta_holdout_n: 0
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

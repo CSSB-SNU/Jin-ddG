@@ -1,5 +1,6 @@
-"""Pure-PyTorch E(n)-equivariant GNN (Satorras et al., 2021) for residue-wise
-3-class ddG prediction. No torch_geometric / torch_scatter dependency --
+"""Pure-PyTorch E(n)-equivariant GNN (Satorras et al., 2021) for residue-wise,
+per-target-AA ddG prediction (n_classes selects ord3=3 / reg=1 / distogram=32). No
+torch_geometric / torch_scatter dependency --
 message aggregation uses Tensor.index_add_, so a flat (concatenated) batch with
 offset edge indices works out of the box.
 
@@ -10,14 +11,68 @@ Input is one (batched) interface graph:
   edge_index[2, E]     bidirectional edges (row=src, col=dst)
   edge_attr [E, 2]     [min_nonH_dist (A), is_inter (0/1)]
 Output:
-  logits    [N, 3]     per-residue class logits (stab / neutral / destab)
+  logits    [N, n_targets, n_classes]   per-residue, per-target-AA logits
+                                        (n_targets=20 = the AA_ORDER axis, WT slot masked;
+                                         n_classes=3 ord3 / 1 reg / 32 distogram)
 """
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 import config as C
+
+
+class LoRALinear(nn.Linear):
+    """nn.Linear + a trainable low-rank adapter (Hu et al. 2021). Subclasses nn.Linear so the base
+    `weight`/`bias` keep their ORIGINAL state-dict names -> a pretrained (non-LoRA) checkpoint loads
+    straight in by name (strict=False), and the adapter (lora_A/lora_B) starts as a no-op (B=0 ->
+    Δ=0) so the warm-started model == the base at step 0. Only lora_A/lora_B are trained; the base
+    weight/bias are frozen -> the pretrained representation is preserved (catastrophic-forgetting
+    mitigation). Δ = (dropout(x) @ A^T) @ B^T * (alpha/r)."""
+
+    @classmethod
+    def from_linear(cls, lin: nn.Linear, r: int, alpha: float, dropout: float = 0.0) -> "LoRALinear":
+        obj = cls(lin.in_features, lin.out_features, bias=lin.bias is not None)
+        obj.weight = lin.weight                          # REUSE base params (loaded from ckpt) ...
+        obj.bias = lin.bias
+        obj.weight.requires_grad_(False)                 # ... and freeze them
+        if obj.bias is not None:
+            obj.bias.requires_grad_(False)
+        obj.r = int(r)
+        obj.scaling = float(alpha) / float(r)
+        obj.lora_A = nn.Parameter(torch.zeros(r, lin.in_features))
+        obj.lora_B = nn.Parameter(torch.zeros(lin.out_features, r))
+        nn.init.kaiming_uniform_(obj.lora_A, a=5 ** 0.5)  # A random, B zero -> Δ starts exactly 0
+        obj.lora_drop = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
+        return obj
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        base = F.linear(x, self.weight, self.bias)
+        delta = (self.lora_drop(x) @ self.lora_A.t()) @ self.lora_B.t()
+        return base + delta * self.scaling
+
+
+def inject_lora(model: nn.Module, r: int = 8, alpha: float = 16.0, dropout: float = 0.0,
+                targets: str = "all") -> int:
+    """Replace targeted nn.Linear submodules of `model` with LoRALinear IN PLACE. `targets`:
+    'all' (every nn.Linear), or a comma list of module-name prefixes to match ('layers','head',
+    'if_proj', ...). Returns the number of layers adapted."""
+    want = None if targets == "all" else [t.strip() for t in targets.split(",") if t.strip()]
+
+    def match(qualified: str) -> bool:
+        return want is None or any(qualified == w or qualified.startswith(w + ".") for w in want)
+
+    n = 0
+    for mod_name, module in model.named_modules():
+        for child_name, child in list(module.named_children()):
+            if isinstance(child, nn.Linear) and not isinstance(child, LoRALinear):
+                qualified = f"{mod_name}.{child_name}" if mod_name else child_name
+                if match(qualified):
+                    setattr(module, child_name, LoRALinear.from_linear(child, r, alpha, dropout))
+                    n += 1
+    return n
 
 
 def _mlp(sizes: list[int], act=nn.SiLU, last_act=False) -> nn.Sequential:
@@ -93,21 +148,31 @@ class EGNN(nn.Module):
                  use_esm: bool = False, esm_dim: int = C.ESM_DIM,
                  use_ab_plm: bool = False, ab_plm_dim: int = 0, ab_plm_model: str = "",
                  use_torsion: bool = False, torsion_dim: int = C.TORSION_DIM,
+                 use_if: bool = False, if_unbound: bool = False,
+                 use_ifddg: bool = False,
                  use_dg_head: bool = False, dg_pool: str = "attn",
                  dg_att_dim: int = 64,
-                 pool_readout: bool = False, pool_readout_pool: str = "mean"):
+                 pool_readout: bool = False, pool_readout_pool: str = "mean",
+                 use_sgn_head: bool = False, lws: bool = False,
+                 use_crowd_layer: bool = False, crowd_transform: str = "SB",
+                 crowd_pertarget: bool = False, num_teachers: int = 4):
         super().__init__()
         self.n_targets = n_targets
         self.n_classes = n_classes
+        self.lws = lws                                # LWS (Kang 2020): per-bin logit scale
         self.target_aware_head = target_aware_head    # reserved; plain head for now
         self.use_esm = use_esm
         self.use_torsion = use_torsion
         self.use_ab_plm = use_ab_plm
+        self.use_if = use_if                          # ProteinMPNN inverse-folding log-prob node feat
+        self.if_unbound = if_unbound                  # also concat chain-alone (unbound) log-probs
+        self.use_ifddg = use_ifddg                    # eq.(8) IF-derived binding ΔΔG [N,20] node feat
         self.ab_plm_model = ab_plm_model              # which ab-PLM cache to load (eval-time metadata)
         self.use_dg_head = use_dg_head
         self.dg_pool = dg_pool
         self.pool_readout = pool_readout
         self.pool_readout_pool = pool_readout_pool
+        self.use_sgn_head = use_sgn_head
         self.aa_embed = nn.Embedding(C.N_AA, dim)
         self.side_embed = nn.Embedding(2, dim)
         if use_esm:                                   # ESM2 per-residue features -> node init
@@ -118,6 +183,12 @@ class EGNN(nn.Module):
             self.ab_proj = nn.Linear(ab_plm_dim, dim)
         if use_torsion:                               # per-node backbone+sidechain torsion feats
             self.tors_proj = nn.Linear(torsion_dim, dim)
+        if use_if:                                    # IF log-probs [N,20] (+[N,20] unbound) -> node
+            self.if_proj = nn.Linear(20 * (2 if if_unbound else 1), dim)
+        if use_ifddg:                                 # eq.(8) IF-derived ΔΔG [N,20] -> node (own proj)
+            if not (use_if and if_unbound):
+                raise ValueError("use_ifddg requires use_if and if_unbound (needs bound & unbound logits)")
+            self.ddg_proj = nn.Linear(20, dim)
         self.in_norm = nn.LayerNorm(dim)
         self.layers = nn.ModuleList(
             EGNNLayer(dim, edge_dim, update_coords=update_coords)
@@ -127,6 +198,8 @@ class EGNN(nn.Module):
             nn.Linear(dim, dim), nn.SiLU(), nn.Dropout(dropout),
             nn.Linear(dim, n_targets * n_classes),     # plain multi-head
         )
+        if lws:                                        # decoupled phase-2: per-ΔΔG-bin logit scale
+            self.lws_scale = nn.Parameter(torch.ones(n_classes))
         # graph-level dG head: pool node embeddings -> one SCALAR binding-strength score
         # per graph (trained by margin ranking; higher = weaker binding / larger Kd).
         # Pooling mirrors DGNet (segment-softmax attention, double-backward-safe).
@@ -154,6 +227,43 @@ class EGNN(nn.Module):
                 nn.Linear(2 * dim, dim), nn.SiLU(), nn.Dropout(dropout),
                 nn.Linear(dim, n_targets * n_classes),
             )
+        # SGN heteroscedastic head: per-cell log-variance [N, n_targets] for the Gaussian-NLL
+        # loss reweighting (Englesson & Azizpour 2024). Final layer zero-init so logσ²≈0 (σ²≈1)
+        # initially -> early NLL ≈ ½·L2 (attenuation off), then learns to down-weight noisy cells.
+        if use_sgn_head:
+            self.var_head = nn.Sequential(
+                nn.LayerNorm(dim),
+                nn.Linear(dim, dim), nn.SiLU(), nn.Dropout(dropout),
+                nn.Linear(dim, n_targets),
+            )
+            nn.init.zeros_(self.var_head[-1].weight)
+            nn.init.zeros_(self.var_head[-1].bias)
+        # Crowd layer (Rodrigues & Pereira, AAAI-18), regression variant, LABEL-side form: per-teacher
+        # affine f_t(z)=s_t·z+b_t is applied by INVERTING on each teacher's label at loss time
+        # (y_corrected_t = (y_t - b_t)/s_t) so the shared bottleneck z (distogram) is scored against a
+        # scale/shift-aligned target. Identity init (s=1 via log_scale=0, b=0) -> at start reduces to
+        # scoring z against every raw teacher label. Test-time uses z directly (crowd layer removed).
+        # transform: "S"=scale only, "B"=bias only (paper's best for regression), "SB"=both. Scalar per
+        # teacher by default (paper warns over-parametrization); per-target -> 20-vector per teacher.
+        self.use_crowd_layer = use_crowd_layer
+        if use_crowd_layer:
+            assert crowd_transform in ("S", "B", "SB"), crowd_transform
+            self.crowd_transform = crowd_transform
+            self.num_teachers = int(num_teachers)
+            P = n_targets if crowd_pertarget else 1
+            self.crowd_log_scale = nn.Parameter(torch.zeros(self.num_teachers, P))  # s_t = exp(·), init 1
+            self.crowd_bias = nn.Parameter(torch.zeros(self.num_teachers, P))       # b_t, init 0
+
+    def crowd_correct(self, y: torch.Tensor, t: int) -> torch.Tensor:
+        """Affine-invert teacher t's label [N,20] to the shared frame: (y - b_t)/s_t. Broadcasts a
+        scalar (P=1) or per-target (P=20) parameter over the 20-AA axis. s_t clamped positive."""
+        b = self.crowd_bias[t]                                   # [P]
+        s = self.crowd_log_scale[t].clamp(-4.0, 4.0).exp()       # [P] positive scale
+        if self.crowd_transform == "B":
+            return y - b
+        if self.crowd_transform == "S":
+            return y / s
+        return (y - b) / s
 
     def _node_init(self, batch: dict) -> torch.Tensor:
         """Pre-EGNN per-node encoding [N, dim]: aa/side embedding + optional ESM/ab-PLM/torsion
@@ -168,6 +278,15 @@ class EGNN(nn.Module):
             h = h + self.esm_proj(batch["esm_feat"])
         if self.use_torsion:                          # additive torsion-angle node features
             h = h + self.tors_proj(batch["tors_feat"])
+        if self.use_if:                               # additive inverse-folding log-prob features
+            if_feat = (torch.cat([batch["if_bound"], batch["if_unbound"]], dim=-1)
+                       if self.if_unbound else batch["if_bound"])
+            h = h + self.if_proj(if_feat)
+        if self.use_ifddg:                            # eq.(8) IF-derived binding ΔΔG [N,20]
+            dllr = batch["if_bound"] - batch["if_unbound"]     # per-AA binding log-LR
+            wt = batch["aa_idx"].clamp(0, 19).unsqueeze(-1)    # WT col (X->clamp; label masked)
+            ddg = -C.RT * (dllr - dllr.gather(1, wt))          # [N,20]; WT col == 0
+            h = h + self.ddg_proj(ddg)
         return self.in_norm(h)
 
     def encode(self, batch: dict, return_init: bool = False):
@@ -211,7 +330,7 @@ class EGNN(nn.Module):
                                 getattr(self, "dg_att_gate", None),
                                 getattr(self, "dg_att_val", None))
 
-    def forward(self, batch: dict, return_dg: bool = False):
+    def forward(self, batch: dict, return_dg: bool = False, return_var: bool = False):
         if self.pool_readout:
             h, h0 = self.encode(batch, return_init=True)
             g = self._pool_nodes(h, batch, self.pool_readout_pool,
@@ -223,6 +342,10 @@ class EGNN(nn.Module):
             return ddg
         h = self.encode(batch)
         ddg = self.head(h).view(-1, self.n_targets, self.n_classes)  # [N,T,C]
+        if self.lws:                                    # LWS: scale each ΔΔG-bin logit
+            ddg = ddg * self.lws_scale
+        if return_var and self.use_sgn_head:            # SGN: also emit per-cell log-variance [N,T]
+            return ddg, self.var_head(h)
         if return_dg and self.use_dg_head:
             dg = self.dg_head(self.pool_graph(h, batch)).squeeze(-1)  # [B] scalar score
             return ddg, dg
@@ -247,12 +370,15 @@ class HierEGNN(nn.Module):
                  target_aware_head: bool = False,
                  d_atom: int = 64, atom_layers: int = 2, atom_edge_dim: int = 2,
                  att_dim: int = 32, atom_pool: str = "attn",
-                 n_elements: int = C.N_ELEMENTS):
+                 n_elements: int = C.N_ELEMENTS,
+                 use_if: bool = False, if_unbound: bool = False):
         super().__init__()
         self.n_targets = n_targets
         self.n_classes = n_classes
         self.target_aware_head = target_aware_head
         self.atom_pool = atom_pool
+        self.use_if = use_if                       # ProteinMPNN IF log-prob node feat (= default signal)
+        self.if_unbound = if_unbound
         self.att_scale = 5.0                       # bounds attention logits -> safe exp()
 
         # --- atom tower ---
@@ -270,6 +396,8 @@ class HierEGNN(nn.Module):
         # --- residue tower (identical to EGNN) ---
         self.aa_embed = nn.Embedding(C.N_AA, dim)
         self.side_embed = nn.Embedding(2, dim)
+        if use_if:                                 # IF log-probs -> node (same as EGNN.if_proj)
+            self.if_proj = nn.Linear(20 * (2 if if_unbound else 1), dim)
         self.in_norm = nn.LayerNorm(dim)
         self.layers = nn.ModuleList(
             EGNNLayer(dim, edge_dim, update_coords=update_coords)
@@ -309,7 +437,12 @@ class HierEGNN(nn.Module):
         # residue query token, then pool atoms -> residues and fuse
         q = self.aa_embed(batch["aa_idx"]) + self.side_embed(batch["side"])
         pooled = self._pool(ha, batch["atom_to_residue"], q, n)
-        h = self.in_norm(q + self.atom_proj(pooled))
+        h = q + self.atom_proj(pooled)
+        if self.use_if:                            # additive IF log-prob feature (default's core signal)
+            if_feat = (torch.cat([batch["if_bound"], batch["if_unbound"]], dim=-1)
+                       if self.if_unbound else batch["if_bound"])
+            h = h + self.if_proj(if_feat)
+        h = self.in_norm(h)
         x = batch["pos"]
         ei, ea = batch["edge_index"], batch["edge_attr"]
         for layer in self.layers:
@@ -360,11 +493,22 @@ _ESMONLY_KWARGS = ("esm_dim", "esm_hidden", "esm_layers", "dropout",
 
 
 def build_model(model_kwargs: dict) -> nn.Module:
-    """Dispatch the architecture from a (checkpoint) model_kwargs dict. `esm_only` ->
-    structure-free MLP on the WT ESM2 embedding; `use_atom_graph` -> HierEGNN; otherwise
-    plain EGNN (optionally with use_esm / dG head). Keeps eval scripts architecture-
-    agnostic via the saved model_kwargs."""
+    """Dispatch the architecture from a (checkpoint) model_kwargs dict. `use_mpnn` ->
+    ProteinMPNN-encoder backbone (MPNNDist); `esm_only` -> structure-free MLP on the WT
+    ESM2 embedding; `use_atom_graph` -> HierEGNN; otherwise plain EGNN (optionally with
+    use_esm / dG head / LoRA adapters). Keeps eval scripts architecture-agnostic via the
+    saved model_kwargs."""
     kw = dict(model_kwargs)
+    if kw.pop("use_mpnn", False):                # ProteinMPNN-encoder backbone (MPNNDist)
+        from .mpnn import MPNNDist                # local import (avoids any import-order issues)
+        return MPNNDist(
+            dim=kw.get("dim", 128), n_targets=kw.get("n_targets", C.N_TARGETS),
+            n_classes=kw.get("n_classes", 32), dropout=kw.get("dropout", 0.1),
+            esm_dim=kw.get("esm_dim", C.ESM_DIM),
+            mpnn_hidden=kw.get("mpnn_hidden", 128), mpnn_layers=kw.get("mpnn_layers", 3),
+            mpnn_k=kw.get("mpnn_k", 48), mpnn_noise=kw.get("mpnn_noise", 0.0),
+            mpnn_weights=kw.get("mpnn_weights", "") or str(C.MPNN_WEIGHTS),
+            mpnn_freeze=kw.get("mpnn_freeze", False))
     if kw.pop("esm_only", False):                # sequence-only MLP: ignore all structural kwargs
         return ESMOnly(esm_dim=kw.get("esm_dim", C.ESM_DIM),
                        hidden=kw.get("esm_hidden", 512),
@@ -375,10 +519,23 @@ def build_model(model_kwargs: dict) -> nn.Module:
     if kw.pop("use_atom_graph", False):
         for k in _ESM_ONLY_KWARGS + _DG_ONLY_KWARGS + _TORSION_KWARGS + _POOL_RO_KWARGS:  # HierEGNN takes none
             kw.pop(k, None)
-        return HierEGNN(**kw)
+        for k in ("lws", "use_ifddg", "use_sgn_head", "use_lora",       # HierEGNN doesn't accept these
+                  "lora_rank", "lora_alpha", "lora_dropout", "lora_targets",
+                  "use_crowd_layer", "crowd_transform", "crowd_pertarget", "num_teachers"):
+            kw.pop(k, None)
+        return HierEGNN(**kw)                         # keeps use_if/if_unbound -> HierEGNN(use_if=...)
     for k in _ATOM_ONLY_KWARGS:                  # tolerate atom keys on a plain-EGNN ckpt
         kw.pop(k, None)
-    return EGNN(**kw)
+    # LoRA adapters (Hu et al. 2021): pop the lora kwargs (not EGNN.__init__ args) and, if enabled,
+    # inject after construction. Round-trips via model_kwargs so eval rebuilds the LoRA model too.
+    _lora = kw.pop("use_lora", False)
+    _lr, _la = kw.pop("lora_rank", 8), kw.pop("lora_alpha", 16.0)
+    _ld, _lt = kw.pop("lora_dropout", 0.0), kw.pop("lora_targets", "all")
+    m = EGNN(**kw)
+    if _lora:
+        n = inject_lora(m, r=_lr, alpha=_la, dropout=_ld, targets=_lt)
+        print(f"[lora] injected {n} LoRALinear (r={_lr}, alpha={_la}, targets={_lt})", flush=True)
+    return m
 
 
 class DGNet(nn.Module):

@@ -3,8 +3,8 @@
 
 External ddG models need to know which chains are the mutated partner (antibody, where
 all DMS mutations sit) vs the binding partner (antigen, the receptor context). We derive:
-  antibody chains = the chain ids that appear in the benchmark rows (mutations are on them)
-  antigen  chains = every other chain present in the resolved complex PDB
+  antibody chains = the complex JSON's authoritative ab_chains (restricted to chains present in the resolved PDB)
+  antigen  chains = the complex JSON's authoritative ag_chains (restricted to chains present in the resolved PDB)
 Antigen sequences (for the 40% leak clustering against SKEMPI/AbRank training antigens)
 are read straight from the resolved PDB (label_seq numbering), reusing mut_spec.pdb_residues.
 """
@@ -20,7 +20,7 @@ from bench.lib.mut_spec import pdb_residues
 
 def pdb_chain_residues(cid: str) -> dict:
     """{chain: [(resseq, aa1), ...] in ascending resseq} for the resolved complex PDB."""
-    res = pdb_residues(cid)                      # {(chain,resseq): aa1}, keyed on resolve? no
+    res = pdb_residues(cid)                      # {(chain,resseq): aa1} for the resolved PDB
     by_chain = defaultdict(list)
     for (ch, rs), aa in res.items():
         by_chain[ch].append((rs, aa))

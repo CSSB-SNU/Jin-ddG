@@ -1,0 +1,72 @@
+# DISTRIBUTION mode: predict a ΔΔG DISTRIBUTION over n_classes uniform bins on [dist_lo, dist_hi]
+# (distogram-style), trained with masked cross-entropy against the continuous FoldX ΔΔG binned
+# into the matching bin. Same backbone/data as the best model (esm_reg) -- ESM + L2RW meta-learning,
+# DMS antigen-cluster held-out 5-fold CV -- but the head emits [N,20,d] bin logits instead of a
+# scalar, and the score for DMS Spearman = expected ΔΔG = softmax(logits)·bin_centers.
+#
+# Reuses the reg data path (cache/graphs_reg continuous ΔΔG + cache/dms_labels_reg.json); binning
+# happens in the loss, so NO new cache. d = model.n_classes (= 32 here); range [dist_lo, dist_hi].
+#
+# Train all 5 folds and aggregate the held-out (OOF) metrics:
+#   for f in 0 1 2 3 4; do
+#     srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=36G -t 02:00:00 \
+#       pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#       python -u /home/psh/MetaLearning/train.py \
+#       --config /home/psh/MetaLearning/configs/distribution.yaml \
+#       --set train.cv_fold=$f --run-name esm_reg_dist_cv_f$f \
+#       > /home/psh/MetaLearning/runs/esm_reg_dist_cv_f$f.log 2>&1 &
+#   done; wait
+data:
+  mutation_mode: all
+  label_mode: distribution
+  label_source: foldx         # FoldX saturation ΔΔG (cache/graphs_reg), binned in the loss
+  dist_lo: -4.0               # lower edge of the ΔΔG bin range (kcal/mol)
+  dist_hi: 8.0                # upper edge
+  test_source: dms            # held-out = DMS antigen-cluster fold
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 32               # = number of ΔΔG bins (distribution head -> [N,20,32] logits)
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: true
+  esm_dim: 1280
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: distribution_ce       # masked cross-entropy over the d ΔΔG bins
+  gamma: 0.0
+  alpha: false
+  alpha_power: 0.5
+  select_metric: spearman     # best checkpoint by held-out pooled Spearman(expected ΔΔG, DMS ΔΔG)
+  select_on: test
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  use_metalearn: true
+  meta_lr: 1.0e-3
+  meta_val_batch: 0
+  meta_val_stab_balance: false
+  meta_val_alpha: false
+  meta_weight_unit: entry
+  cv_folds: 5
+  cv_fold: 0
+  meta_n_folds: 0
+  meta_holdout_n: 0
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Thorough analysis of the model on DMS.
 
-Per residue we have: model alanine-scan score s_prob = P[destab]-P[stab] (higher
+Per residue we have: model mutation score s_prob = P[destab]-P[stab] (higher
 => more destabilizing) and the experimental ddG = -RT ln(relative_affinity).
-A STABILIZER is a residue with ddG < 0 (alanine tightens binding). The model's
-'stabilizing score' is -s_prob = P[stab]-P[destab] (higher => more stabilizing).
+A STABILIZER is a residue whose mutation has ddG < 0 (mutation tightens binding).
+The model's 'stabilizing score' is -s_prob = P[stab]-P[destab] (higher => more stabilizing).
+(In mutation_mode='all' the score/ddG are at the measured mutant AA column, not alanine.)
 
 Reports, PER ANTIBODY and OVERALL (and per antigen target):
   - Spearman / Pearson (s_prob vs ddG)

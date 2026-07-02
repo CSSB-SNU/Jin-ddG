@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Map DMS alanine point-mutations onto interface-graph nodes and assign the
-experimental 3-class label, producing config.DMS_LABELS_JSON.
+"""Map DMS point-mutations (all 20 target AAs) onto interface-graph nodes and
+assign the experimental 3-class label, producing config.DMS_LABELS_JSON.
 
 For each cached DMS antibody (config.dms_antibody_cids()):
   1. WT VH/VL from data/dms_exp/<dir>/<ID>_info.csv (position is a 1-based index
@@ -10,9 +10,9 @@ For each cached DMS antibody (config.dms_antibody_cids()):
      chain -> map DMS position -> (chain, label_seq).
   3. (chain, label_seq) -> graph node index (skip positions not selected as
      interface nodes). Sanity-check the structure residue identity == DMS wt_aa.
-  4. Label from the mt_aa=='A' row(s): measured -> ddG=-RT*ln(rel) -> +/-0.85 bin;
+  4. Label per (node, mt_aa) target column: measured -> ddG=-RT*ln(rel) -> +/-0.85 bin;
      non_binding -> destabilizing(2); non_expression/unknown/missing -> drop.
-     Multiple rows for one position are aggregated by mean relative_affinity.
+     Multiple rows for one (position, target AA) are aggregated by mean relative_affinity.
 
 Login-node safe (no torch/GPU):
   pixi run python -m data_prep.dms_mapping            # all cached DMS antibodies

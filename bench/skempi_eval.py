@@ -3,8 +3,8 @@
 
 Used by train.py when train.select_skempi=true: returns the pooled Spearman of the model's
 predicted ΔΔG vs the experimental SKEMPI ΔΔG over the measured rows, so the best checkpoint is
-chosen on the SKEMPI evaluation set itself. SKEMPI graphs + ESM node cache are loaded once and
-cached across epochs.
+chosen on the SKEMPI evaluation set itself. SKEMPI graphs are loaded once and cached across
+epochs (the ESM node cache is re-read from disk each epoch by attach_esm).
 """
 from __future__ import annotations
 

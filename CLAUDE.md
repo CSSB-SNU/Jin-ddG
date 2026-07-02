@@ -10,16 +10,31 @@ saturation ΔΔG over SAbDab complexes (`/home/psh/FoldX`); validated/evaluated 
 real **DMS** point mutations. Classes are ordinal: `ΔΔG < −0.85` stabilizing(0),
 `[−0.85, 0.85)` neutral(1), `≥ 0.85` destabilizing(2). DMS ΔΔG = `−RT·ln(relative_affinity)`, `RT=0.593`.
 
-**BEST / DEFAULT model = `esm_reg`** (`configs/default.yaml`): the head predicts **continuous ΔΔG**
-(regression, Huber loss, `n_classes=1`) instead of the 3 ordinal classes, with **ESM2 node
-features** (`use_esm`) and **L2RW meta-learning** (`use_metalearn`, Ren et al. 2018, DMS-guided
-reweighting). It is evaluated leak-free on a **DMS antigen-cluster held-out 5-fold CV**
-(`cv_folds=5`, `group_kfold_by_cluster` — an antigen never spans train-meta and held-out; OOF
-scoring = each antibody by the fold that held its antigen cluster out). This beats every
-classification variant and the no-meta-learning baselines on DMS held-out (and beats BA-DDG:
-pooled Spearman +0.57 vs +0.34). The 3-class/ordinal lineage above is the older baseline
-(`configs/v3_ala.yaml` = the original alanine-only v3). `label_mode` ∈ {`ord3`,`bin0`,`ord3dms`,`reg`}
-selects the target encoding; `reg` is the default.
+**CURRENT DEFAULT model (STANDING, user 2026-06-30) = no-ESM + IF(bound+unbound), 4-mixed.**
+Continuous-ΔΔG regression head with **no ESM2 features** and the **ProteinMPNN inverse-folding (IF)
+logit, BOTH bound & unbound**, trained single-stage on the **4-mixed pseudo-label set**, **no
+meta-learning**. Settings: `model.use_esm=false`, `model.use_if=true`, `model.if_unbound=true`,
+`data.label_source=foldx+baddg+promptddg+p1pred`, `train.use_metalearn=false`; base config
+`configs/phase2_foldx_ml.yaml`. Run tag `fbpp_ifbu_noesm` (`scripts/sbatch_fbpp_ifbu_noesm.sh`); needs
+`cache/if_logits` (`build_if_logits.py`, both bound & unbound; SKEMPI via
+`build_mpnn_struct_skempi.py`). **Why:** with the IF logit present ESM is redundant — dropping ESM
+keeps bulk and the unbound channel *helps* the strong-stab tail; no-ESM + IF(b+u) beats the old
+default on every leak-free OOF metric (pooled ρ 0.5449→0.5474, avg ρ 0.5168→0.5299, EF@5%<−1
+3.66→4.56, wins 14/22 antibodies) and is cheaper (no 1280-d ESM2). Train/eval it with
+`--set model.use_esm=false --set model.use_if=true --set model.if_unbound=true`; `attach_if` + eval
+auto-detect IF via `hasattr(model,'if_proj')`.
+
+**`configs/default.yaml` (`esm_reg`) is the regression lineage / config-file default**, NOT the
+current best model: the head predicts **continuous ΔΔG** (regression, Huber loss, `n_classes=1`)
+instead of the 3 ordinal classes, with **ESM2 node features** (`use_esm`) and **L2RW meta-learning**
+(`use_metalearn`, Ren et al. 2018, DMS-guided reweighting). Evaluated leak-free on a **DMS
+antigen-cluster held-out 5-fold CV** (`cv_folds=5`, `group_kfold_by_cluster` — an antigen never spans
+train-meta and held-out; OOF scoring = each antibody by the fold that held its antigen cluster out).
+This beat every classification variant and the no-meta-learning baselines on DMS held-out (and beats
+BA-DDG: pooled Spearman +0.57 vs +0.34), and was the default before the no-ESM+IF(b+u) ablation won.
+The 3-class/ordinal lineage above is the older baseline (`configs/v3_ala.yaml` = the original
+alanine-only v3). `label_mode` ∈ {`ord3`,`bin0`,`ord3dms`,`reg`} selects the target encoding; `reg`
+is the default.
 
 ## Cluster topology (READ FIRST — non-obvious)
 

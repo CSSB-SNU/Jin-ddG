@@ -19,17 +19,60 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config as C
+from data_prep.build_skempi_graphs import (R_KCAL, parse_float, parse_mut,
+                                           parse_temperature)
 
 CLS = ["stab", "neutral", "destab"]
+
+
+def auth_index(cid: str) -> dict:
+    """{chain: {(auth_num, auth_icode): (label_seq, aa1)}} from the SKEMPI residue_map JSON."""
+    j = json.loads((C.SKEMPI_EXTRA_DIR / f"{cid}.json").read_text())
+    idx: dict = defaultdict(dict)
+    for ch, rl in j["residue_map"].items():
+        for label_seq, auth_num, icode, resname in rl:
+            idx[ch][(int(auth_num), (icode or "").strip())] = (
+                int(label_seq), C.THREE_TO_ONE.get(resname, "X"))
+    return idx
+
+
+def ddg_by_cell(cid: str, df_cid) -> dict:
+    """{(chain, label_seq, aa_idx): mean continuous ΔΔG} for single-point mapped rows,
+    recomputed exactly like data_prep.build_skempi_graphs (RT*ln(Kd_mut/Kd_wt))."""
+    idx = auth_index(cid)
+    acc: dict = defaultdict(list)
+    for _, row in df_cid.iterrows():
+        toks = [t for t in (row.get("Mutation(s)_cleaned") or "").strip().split(",") if t]
+        if len(toks) != 1:                      # single-point only (matches the label grid)
+            continue
+        p = parse_mut(toks[0])
+        if p is None:
+            continue
+        wt, chain, pos, icode, mut = p
+        r = idx.get(chain, {}).get((pos, (icode or "").strip()))
+        if r is None or r[1] != wt:
+            continue
+        wt_kd = parse_float(row.get("Affinity_wt_parsed"))
+        mut_kd = parse_float(row.get("Affinity_mut_parsed"))
+        if wt_kd is None or mut_kd is None:
+            continue
+        aa_i = C.aa_to_idx(mut)
+        if aa_i >= C.N_TARGETS or mut == wt:
+            continue
+        rt = R_KCAL * parse_temperature(row.get("Temperature"))
+        acc[(chain, r[0], aa_i)].append(rt * math.log(mut_kd / wt_kd))
+    return {k: sum(v) / len(v) for k, v in acc.items()}
 
 
 def cid_hold_out_type() -> dict[str, str]:
@@ -148,9 +191,12 @@ def build(abag_only: bool = False) -> None:
     keep = abag_cids() if abag_only else None
     labels_name = "metaval_abag_labels.json" if abag_only else "metaval_labels.json"
     manifest_name = "metaval_abag_manifest.txt" if abag_only else "metaval_manifest.txt"
+    df = pd.read_csv(C.SKEMPI_CSV, sep=";", dtype=str).fillna("")
+    df["pdbid"] = df["#Pdb"].astype(str)
     labels = []
     used_cids = []
     cls_tot = Counter()
+    n_ddg = n_no_ddg = 0
     for p in sorted(C.SKEMPI_GRAPH_CACHE.glob("*.pt")):
         g = torch.load(p, map_location="cpu", weights_only=False)
         cid = g["cid"]
@@ -162,12 +208,17 @@ def build(abag_only: bool = False) -> None:
         nz = m.nonzero(as_tuple=False).tolist()             # [[node, aa], ...]
         if not nz:
             continue
+        nchain = list(g["node_chain"]); nls = [int(x) for x in g["node_label_seq"]]
+        cell_ddg = ddg_by_cell(cid, df[df["pdbid"] == cid])  # continuous ΔΔG per (chain,ls,aa)
         used_cids.append(cid)
         for node, aa in nz:
             c = int(g["y"][node, aa]); cls_tot[c] += 1
+            ddg = cell_ddg.get((nchain[node], nls[node], aa))
+            n_ddg += ddg is not None; n_no_ddg += ddg is None
             labels.append({"cid": cid, "antibody": cid, "node_idx": int(node),
                            "aa_idx": int(aa), "mt_aa": C.AA_ORDER[int(aa)],
-                           "dms_class": int(c)})
+                           "dms_class": int(c),
+                           "ddg": (float(ddg) if ddg is not None else None)})
     C.SKEMPI_DIR.mkdir(parents=True, exist_ok=True)
     (C.SKEMPI_DIR / labels_name).write_text(
         json.dumps({"summary": {"n_complexes": len(used_cids), "n_labels": len(labels),
@@ -178,7 +229,8 @@ def build(abag_only: bool = False) -> None:
     t = sum(cls_tot.values())
     tag = "AB/AG-only" if abag_only else "full"
     print(f"[metaval] BUILD ({tag} leak-free pool): {len(used_cids)} complexes, "
-          f"{len(labels)} labels", flush=True)
+          f"{len(labels)} labels  (continuous ΔΔG: {n_ddg} cells; {n_no_ddg} unmapped -> ddg=null)",
+          flush=True)
     if t:
         print(f"[metaval] class balance: stab {cls_tot[0]} ({100*cls_tot[0]/t:.1f}%)  "
               f"neutral {cls_tot[1]} ({100*cls_tot[1]/t:.1f}%)  "

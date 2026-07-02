@@ -1,0 +1,61 @@
+# Ablation: isolate WHY stabilizer enrichment is low — pseudo-labeling ALL SAbDab structures,
+# or meta-learning? This run turns META-LEARNING COMPLETELY OFF (plain Huber regression, no
+# reweighting, no SGN, no cluster sampling) and trains on BA-DDG pseudo-labels over all SAbDab.
+# validation AND evaluation use the FULL DMS set (cv_folds=0 -> no held-out fold; all DMS in the
+# meta/selection set); the checkpoint with the highest FULL-DMS pooled Spearman is saved.
+# NOTE: not leak-free (checkpoint selected on the same full DMS it is evaluated on) — but the model
+# never sees DMS ΔΔG (only BA-DDG pseudo-labels), so DMS remains a held-out label source.
+#
+#   srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=36G -t 03:00:00 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u /home/psh/MetaLearning/train.py --config configs/baddg_noml.yaml \
+#     --run-name esm_reg_baddg_noml > runs/esm_reg_baddg_noml.log 2>&1
+data:
+  mutation_mode: all
+  label_mode: reg                 # continuous ΔΔG (plain Huber)
+  label_source: baddg             # BA-DDG pseudo-labels over all SAbDab (cache/graphs_baddg)
+  test_source: dms
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 1
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: true
+  esm_dim: 1280
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: huber
+  huber_delta: 1.0
+  gamma: 0.0
+  alpha: false
+  use_metalearn: false            # META-LEARNING OFF (the variable under test)
+  use_sgn: false                  # plain Huber (no SGN either)
+  cluster_sample: false           # no cluster sampling
+  select_metric: spearman         # save the checkpoint with the highest DMS pooled Spearman
+  select_on: val                  # val = meta set = FULL DMS (cv_folds=0)
+  patience: 40
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  cv_folds: 0                     # NO held-out CV -> full DMS in validation/evaluation
+  cv_fold: 0
+  meta_n_folds: 0
+  meta_holdout_n: 0
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

@@ -157,7 +157,13 @@ def main() -> int:
     ap.add_argument("--reg", action="store_true",
                     help="reg mode: bake continuous FoldX ΔΔG into cache/graphs_reg (float y); "
                          "DMS labels via dms_mapping --reg, SBE test reuses sbe_labels.json")
+    ap.add_argument("--source", choices=["sabdab", "general_protein"], default="sabdab",
+                    help="general_protein: bake gp graphs/<cid>.pt + gp saturation -> gp graphs_reg")
     a = ap.parse_args()
+    if a.source == "general_protein":   # redirect relabel_foldx_reg's C.X (read at call time)
+        C.DDG_SAT_TSV, C.GRAPH_CACHE, C.REG_GRAPH_CACHE = (
+            C.GP_DDG_SAT_TSV, C.GP_GRAPH_CACHE, C.GP_REG_GRAPH_CACHE)
+        print(f"[reg] source=general_protein -> {C.GP_GRAPH_CACHE} -> {C.GP_REG_GRAPH_CACHE}", flush=True)
     if a.reg:
         relabel_foldx_reg()
         print("[reg] done. DMS val labels: run  python -m data_prep.dms_mapping --reg "

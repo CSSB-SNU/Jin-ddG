@@ -122,7 +122,7 @@ def build_one(cid: str, base_path: Path, out_path: Path) -> dict:
     if A:
         assert int(atom_to_residue.max()) < n, f"{cid}: atom_to_residue OOB"
 
-    # atom edges: any two atoms within 5 A (bidirectional); attr = [dist, is_inter].
+    # atom edges: any two atoms within ATOM_EDGE_CUTOFF (bidirectional); attr = [dist, is_inter].
     pairs = (cKDTree(atom_pos.numpy()).query_pairs(r=C.ATOM_EDGE_CUTOFF,
                                                    output_type="ndarray")
              if A else np.zeros((0, 2), dtype=int))

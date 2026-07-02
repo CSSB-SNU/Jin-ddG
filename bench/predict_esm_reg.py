@@ -5,14 +5,14 @@ esm_reg is evaluated by antigen-cluster 5-fold CV (configs/default.yaml). For a 
 benchmark number, each DMS complex must be scored by the fold checkpoint that held its
 antigen cluster OUT of training. We reproduce the exact training partition
 (train.group_kfold_by_cluster over cache/dms_antigen_cluster.json, with a `local:<cid>`
-fallback -- identical to train.py:512-517), then for each fold load
+fallback -- identical to train.py's val-side antigen-cluster CV partition), then for each fold load
 runs/esm_reg_cv_f{f}_*/best.pt once and score only that fold's held-out complexes.
 
 The reg head emits [N,20,1]; predicted ddG = out.reshape(N,20)[node_idx, aa_idx]
-(NO softmax, NO sign flip -- train.py:55-62). Higher = more destabilizing (matches exp).
+(NO softmax, NO sign flip). Higher = more destabilizing (matches exp).
 
   srun -p gpu --gres=gpu:A6000:1 -c 4 --mem=24G \
-    python -m bench.predict_esm_reg --out bench/per_model/esm_reg.parquet
+    python -m bench.predict_esm_reg --out bench/per_model/esm_reg.csv
 """
 from __future__ import annotations
 

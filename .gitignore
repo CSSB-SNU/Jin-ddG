@@ -11,7 +11,9 @@ __pycache__/
 # cache/      = interface graphs, dms_graphs, dms_labels.json, splits, extra structures
 # runs/       = training run dirs (checkpoints, logs, config.json, history)
 # figures/    = result PNGs
+# /cache      = the machine-specific symlink to the real cache dir (cache/ alone misses the symlink)
 cache/
+/cache
 runs/
 figures/
 
@@ -20,6 +22,7 @@ figures/
 *.pth
 *.log
 *.tmp
+*.bak
 *.npz
 *.csv 
 *.pdb
@@ -34,6 +37,17 @@ data_proteinbase/
 
 # Scratch / one-off analysis scripts and their outputs (kept on disk, not tracked)
 tmp/
+
+# Directory-cleanup homes (2026-07-02): retired outputs + one-off analysis code moved
+# out of the repo root. All regenerable / reference-only, none tracked.
+# archive/  = non-default run dirs+logs retired from runs/
+# analysis/ = scratch_*.py / plot_*.py one-off scripts + *.pt score dumps
+# docs/     = reference PDFs + meeting notes
+# scripts/  = sbatch_*.sh launchers (moved out of root; abs-path, run `sbatch scripts/<f>.sh`)
+archive/
+analysis/
+docs/
+scripts/
 
 # bench/ — track the drivers (*.py, README) only; ignore heavy/regenerable trees.
 # (.gitignore has no inline comments, so patterns must be bare on their own line.)

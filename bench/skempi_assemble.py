@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Merge SKEMPI per-model predictions into a master table (mirrors bench.assemble).
 
-Base = bench/skempi/rows.csv (643 AB/AG leak-free single-point mutations + continuous ddG).
+Base = bench/skempi/rows.csv (643 AB/AG leak-free single-point mutation labels; continuous ddG
+where measured, exp_status flags rows without a finite ddG).
 Each bench/skempi/per_model/<model>.csv contributes pred_<model>/leak_<model>/ckpt_<model>,
 joined on (cid, node_idx, aa_idx). Adds antibody=cid so bench.summarize groups per complex.
 

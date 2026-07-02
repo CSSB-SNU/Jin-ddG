@@ -1,0 +1,76 @@
+# DISTRIBUTION head + AUXILIARY LISTWISE (ListMLE) RANKING LOSS, meta-learning OFF.
+#
+# Same distribution head as configs/distribution.yaml (predict a ΔΔG distribution over n_classes
+# bins, CE against binned continuous ΔΔG; DMS score = expected ΔΔG = softmax(logits)·bin_centers),
+# but with use_metalearn=false and the per-complex ListMLE ranking loss turned on to sharpen the
+# rare STABILIZING tail (the absolute-fit CE under-ranks strong stabilizers vs BA-DDG).
+#
+# Recipe = pretrain on FoldX, then FINE-TUNE on DMS (both meta-learning OFF). Two variants:
+#   (A) ranking ON in BOTH stages, (B) ranking ON in fine-tune ONLY.
+#
+#   # --- (A) pretrain on FoldX with ranking ON ---
+#   srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=36G -t 04:00:00 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u /home/psh/MetaLearning/train.py \
+#     --config /home/psh/MetaLearning/configs/distribution_rank.yaml \
+#     --run-name dist_rank_pre_A > /home/psh/MetaLearning/runs/dist_rank_pre_A.log 2>&1
+#   # --- (B) pretrain on FoldX with ranking OFF (plain distribution, no meta-learning) ---
+#   #   ... --config configs/distribution_rank.yaml --set train.ranking_loss_weight=0 --run-name dist_pre_B
+#   # --- fine-tune (both A and B) on DMS, ranking ON, per antigen-cluster fold ---
+#   #   ... --config configs/distribution_rank.yaml --set data.train_source=dms \
+#   #       --set train.init_ckpt=<pretrain best.pt> --set train.cv_fold=$f --run-name dist_rank_ft_..._f$f
+data:
+  mutation_mode: all
+  label_mode: distribution
+  label_source: foldx         # FoldX saturation ΔΔG (cache/graphs_reg), binned in the loss
+  dist_lo: -4.0               # lower edge of the ΔΔG bin range (kcal/mol)
+  dist_hi: 8.0                # upper edge
+  test_source: dms            # held-out = DMS antigen-cluster fold
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 32               # = number of ΔΔG bins (distribution head -> [N,20,32] logits)
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: true
+  esm_dim: 1280
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: distribution_ce       # masked cross-entropy over the d ΔΔG bins
+  gamma: 0.0
+  alpha: false
+  alpha_power: 0.5
+  select_metric: spearman     # best checkpoint by held-out pooled Spearman(expected ΔΔG, DMS ΔΔG)
+  select_on: test             # finetune default; pretrain overrides to 'val' (--set train.select_on=val)
+  patience: 20                # matches the established esm_dist pre/ft protocol
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  use_metalearn: false        # NO meta-learning (user decision)
+  cv_folds: 5
+  cv_fold: 0
+  # --- auxiliary listwise (ListMLE) ranking loss ---
+  ranking_loss_weight: 0.5    # >0 enables; relative weight of the aux ranking term (sweep 0.25/0.5/1.0)
+  ranking_anchor_thresh: -0.5 # random stabilizing anchor: ΔΔG < this
+  ranking_anchor_fallback: 0.0  # fallback anchor cutoff if no cell < anchor_thresh; else skip complex
+  ranking_gap: 0.5            # min ΔΔG spacing between consecutive list items
+  ranking_list_size: 5        # target list length
+  ranking_min_list: 2         # skip lists shorter than this
+  ranking_n_lists: 10         # lists per complex per step
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

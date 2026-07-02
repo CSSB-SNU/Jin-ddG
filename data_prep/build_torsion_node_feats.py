@@ -156,7 +156,7 @@ def _node_torsions(ch: str, ls: int, by_key: dict) -> list[float]:
     Np = None if nxt is None else _get(nxt_a, "N")
     CAp, Ccp = _get(prev_a, "CA"), _get(prev_a, "C")
 
-    # peptide-bond gates: only treat prev/next as bonded if C(i-1)-N(i) / C(i)-N(i+1) ~1.33A
+    # peptide-bond gates: only treat prev/next as bonded if C(i-1)-N(i) / C(i)-N(i+1) < 2.0A
     bonded_prev = (Cp is not None and N is not None
                    and float(np.linalg.norm(Cp - N)) < 2.0)
     bonded_next = (Cc is not None and Np is not None

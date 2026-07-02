@@ -6,7 +6,8 @@ same regardless of structural position. We quantify position-blindness two ways,
 the whole DMS dataset (measured rows, common library scored by every model):
 
   eta2  = variance of the quantity explained by substitution identity (wt_aa->mt_aa) alone,
-          eta2 = SS_between / SS_total over the 380 substitution groups. Higher = more
+          eta2 = SS_between / SS_total over the observed substitution groups (<=380 = 20x19
+          possible wt->mut types). Higher = more
           position-blind = more lookup-table-like (more "memorization"). The TRUTH (exp_ddg)
           sets the reference: a faithful model should sit near truth, not far above it.
   spread-r = Pearson r between each substitution's within-group positional std (normalized by

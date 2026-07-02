@@ -21,7 +21,7 @@ Must run under a python with ``fair-esm`` installed (NOT the MetaLearning pixi e
     srun -p h100 --qos=normal_h100 --gres=gpu:h100:4 -c 16 --mem=64G -t 240 \
       /home/psh/.conda/envs/protenix/bin/python \
       /home/psh/MetaLearning/data_prep/build_esm2_embeddings.py \
-      --out-root /home/psh/MetaLearning/cache/esm2 --world-size 4
+      --out-root /public_data02/psh/affinity_cache/esm2 --world-size 4
 """
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config as C
 
 ESM_MAX_CHUNK = 1022  # ESM-2 max input is 1024 incl. BOS/EOS.
-ESM_DIM = 1280
+ESM_DIM = C.ESM_DIM  # 1280, esm2_t33_650M_UR50D
 
 
 def seq_hash(seq: str) -> str:
@@ -152,13 +152,16 @@ def worker(rank: int, world_size: int, items: List[Tuple[str, str]], out_root: s
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--out-root", default=str(C.CACHE_DIR / "esm2"),
+    ap.add_argument("--out-root", default=str(C.ESM_CACHE),
                     help="Output dir for shared chain embeddings; <out-root>/<sha16>.pt")
-    ap.add_argument("--source", choices=["split", "skempi"], default="split",
+    ap.add_argument("--source", choices=["split", "skempi", "general_protein"], default="split",
                     help="split = FoldX/DMS cids from split.json (manifest -> <out-root>/"
-                         "manifest.json); skempi = SKEMPI cids (manifest -> SKEMPI_ESM_MANIFEST)")
+                         "manifest.json); skempi = SKEMPI cids (manifest -> SKEMPI_ESM_MANIFEST); "
+                         "general_protein = gp graph_residue cids, gp complexes/<cid>.json residue_maps "
+                         "(use --out-root cache/general_protein/esm2)")
     ap.add_argument("--world-size", type=int, default=torch.cuda.device_count() or 1)
     ap.add_argument("--overwrite", action="store_true")
+    ap.add_argument("--limit", type=int, default=0, help="cap #cids (smoke/testing)")
     args = ap.parse_args()
 
     out = Path(args.out_root)
@@ -171,12 +174,20 @@ def main() -> None:
         json_fn = lambda c: C.SKEMPI_EXTRA_DIR / f"{c}.json"   # noqa: E731
         manifest_path = C.SKEMPI_ESM_MANIFEST
         print(f"[load] {len(cids)} SKEMPI cids from {C.SKEMPI_MANIFEST}", flush=True)
+    elif args.source == "general_protein":
+        cids = sorted(p.stem for p in C.GP_GRAPH_DIR.glob("*.pt"))
+        json_fn = lambda c: C.GP_COMPLEX_DIR / f"{c}.json"     # noqa: E731
+        manifest_path = out / "manifest.json"                  # out = --out-root (gp esm2)
+        print(f"[load] {len(cids)} general_protein cids from {C.GP_GRAPH_DIR}", flush=True)
     else:
         cids = collect_cids()
         json_fn = None
         manifest_path = out / "manifest.json"
         print(f"[load] {len(cids)} cids from {C.SPLIT_JSON}", flush=True)
 
+    if args.limit:
+        cids = cids[:args.limit]
+        print(f"[load] --limit {args.limit} -> {len(cids)} cids", flush=True)
     manifest, unique = build_manifest(cids, json_fn=json_fn)
     if not unique:
         raise SystemExit("no chain sequences extracted")

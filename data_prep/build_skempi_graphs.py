@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build SKEMPI v2 training graphs for fine-tuning the v5+ESM2 residue ddG-class model.
+"""Build SKEMPI v2 training graphs for fine-tuning the residue ddG-class model.
 
 Group skempi_v2.csv rows by the chain-resolved #Pdb (e.g. 1CSE_E_I). For each complex:
   - read PDBs/<pdbid>.pdb. These are RDE-CLEANED structures: their author numbering

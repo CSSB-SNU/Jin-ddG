@@ -4,8 +4,9 @@
 A supervised ddG model's prediction for a DMS complex is "leak-suspect" if the model was
 trained on a complex whose chain is >=40% sequence-identical to the DMS antigen. We:
 
-  1. Reproduce each model's SKEMPI training partition. RDE-Network / Prompt-DDG use the
-     SAME 3-fold CV (rde/datasets/skempi.py): read the RAW skempi_v2.csv (sep=';'), compute
+  1. Reproduce each model's SKEMPI training partition. RDE-Network uses its own 3-fold CV
+     (rde/datasets/skempi.py, seed 2022); BA-DDG and Prompt-DDG share a DIFFERENT 3-fold split
+     (seed 3745754758): read the RAW skempi_v2.csv (sep=';'), compute
      ddG=(R T) ln(Aff), keep entries whose PDB exists + ddG finite + pdbcode not in {1KBH};
      complex_list = sorted unique '#Pdb'; random.Random(2022).shuffle; 3 contiguous chunks.
      Fold f's MODEL trains on the OTHER chunks, so it is leak-free ONLY for complexes in

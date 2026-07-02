@@ -5,9 +5,8 @@ For every DMS point mutation we look up the FoldX saturation ddG of the SAME
 mutation on the SAME mapped structure node, keyed (cid, chain, label_seq, mut_aa)
 -- exactly the join prepare_graphs.py uses to build training labels. The y value
 is the DMS experimental ddG = -RT ln(relative_affinity). Per-antibody subplots are
-laid out in the SAME order as figures/corr_v5_per_antibody.png (antibodies that
-have >=1 finite DMS ddG, sorted by (antigen target, antibody)). Antibodies whose
-mapped structure has no FoldX prediction get an EMPTY subplot.
+laid out sorted by (antigen target, antibody), over antibodies that have >=1 finite
+DMS ddG. Antibodies whose mapped structure has no FoldX prediction get an EMPTY subplot.
 
   srun -p gpu --gres=gpu:A6000:1 -c 4 --mem=16G python foldx_vs_dms.py \
       --plot figures/foldx_vs_dms_per_antibody.png
@@ -28,13 +27,17 @@ import config as C
 
 
 def dms_mutation_value(df):
-    """(antibody, position, mt_aa) -> (mean_relative_affinity | None, non_binding)."""
+    """(antibody, position, wt_aa, mt_aa) -> (mean_relative_affinity | None, non_binding).
+
+    wt_aa is in the key on purpose: a DMS position number recurs across the H and L chains
+    (and CDRs) for DIFFERENT residues, so (antibody, position, mt) alone is chain-BLIND and
+    merges unrelated mutations. Measured ΔΔG ground truth now comes from reg_dms_truth()."""
     df = df[df["mt_aa"] != df["wt_aa"]]
     agg = defaultdict(lambda: {"rels": [], "nb": False})
     for _, r in df.iterrows():
         if not str(r["position"]).isdigit():
             continue
-        key = (r["antibody_dir"], int(r["position"]), r["mt_aa"])
+        key = (r["antibody_dir"], int(r["position"]), r["wt_aa"], r["mt_aa"])
         if r["binding_status"] == "non_binding":
             agg[key]["nb"] = True
         elif r["binding_status"] == "measured" and r["relative_affinity"]:
@@ -44,6 +47,15 @@ def dms_mutation_value(df):
                 pass
     return {k: ((sum(v["rels"]) / len(v["rels"])) if v["rels"] else None, v["nb"])
             for k, v in agg.items()}
+
+
+def reg_dms_truth():
+    """(cid, chain, label_seq, mt_aa) -> measured DMS ΔΔG from the chain-aware, identity-
+    verified reg labels (config.REG_DMS_LABELS_JSON). Authoritative; not chain-blind."""
+    labs = json.loads(C.REG_DMS_LABELS_JSON.read_text())
+    labs = labs["labels"] if isinstance(labs, dict) else labs
+    return {(e["cid"], e["chain"], int(e["label_seq"]), e["mt_aa"]): float(e["ddg"])
+            for e in labs}
 
 
 def load_foldx_sat(cids: set) -> dict:
@@ -74,7 +86,7 @@ def main() -> int:
     a = ap.parse_args()
 
     labels = json.loads(C.DMS_LABELS_JSON.read_text())["labels"]
-    avals = dms_mutation_value(pd.read_csv(C.DMS_CSV, dtype=str).fillna(""))
+    reg = reg_dms_truth()              # authoritative measured ΔΔG (chain-aware, identity-verified)
     cids = {x["cid"] for x in labels}
     sat = load_foldx_sat(cids)
     print(f"[fx] DMS labels={len(labels)}  cids={len(cids)}  "
@@ -87,7 +99,7 @@ def main() -> int:
         node_meta[cid] = (list(g["node_chain"]), [int(x) for x in g["node_label_seq"]])
 
     # collect per-antibody pairs; track which abs have any finite DMS ddG (= appear
-    # in corr_v5_per_antibody.png) vs which actually have a FoldX prediction.
+    # in the per-antibody correlation grid) vs which actually have a FoldX prediction.
     pairs = defaultdict(list)          # ab -> [(foldx_ddg, dms_ddg), ...]
     has_dms = defaultdict(bool)        # ab -> has >=1 finite DMS ddG (graph order set)
     n_no_fx_cid = n_no_fx_node = 0
@@ -95,10 +107,9 @@ def main() -> int:
         ab, cid, ni = e["antibody"], e["cid"], e["node_idx"]
         mt = e.get("mt_aa", "A")
         aa = e.get("aa_idx", C.aa_to_idx(mt))
-        rel, nb = avals.get((ab, e["position"], mt), (None, False))
-        if rel is None or rel <= 0:
+        dms_ddg = reg.get((cid, e["chain"], int(e["label_seq"]), mt))  # chain-aware measured ΔΔG
+        if dms_ddg is None:
             continue                                       # need finite DMS ddG
-        dms_ddg = -C.RT * math.log(rel)
         has_dms[ab] = True
         chains, lseqs = node_meta[cid]
         fx = sat.get(cid, {}).get((chains[ni], lseqs[ni]), {}).get(aa)
@@ -110,7 +121,7 @@ def main() -> int:
             continue
         pairs[ab].append((fx, dms_ddg))
 
-    # antibody order identical to corr_v5_per_antibody.png
+    # antibody order identical to the per-antibody correlation grid
     abs_sorted = sorted(has_dms, key=lambda ab: (C.DMS_TARGET.get(ab, "?"), ab))
     matched = sum(len(v) for v in pairs.values())
     print(f"[fx] antibodies (with DMS ddG)={len(abs_sorted)}  "
@@ -132,7 +143,7 @@ def main() -> int:
             print(f"  {ab:24s} n={len(v):4d}  (no FoldX prediction)"
                   if not v else f"  {ab:24s} n={len(v):4d}  (too few)")
 
-    # --- plot: same grid/order as corr_v5_per_antibody.png --------------------
+    # --- plot: same grid/order as the per-antibody correlation grid --------------------
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt

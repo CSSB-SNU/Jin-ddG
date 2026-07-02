@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=32G -t 60 -J oofCrowd pixi run --manifest-path /home/psh/MetaLearning/pixi.toml python -u scratch_oof_epoch_curves.py crowd_sb_cv_f 60)"
+    ]
+  }
+}

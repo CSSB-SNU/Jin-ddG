@@ -53,7 +53,7 @@ import config as C
 
 from anarci import anarci
 
-OUT_PATH = C.CACHE_DIR / "ab_domains.json"
+OUT_PATH = C.AB_DOMAINS_JSON
 ANARCI_CHUNK = 512          # sequences per anarci() call (each call runs one hmmscan)
 
 

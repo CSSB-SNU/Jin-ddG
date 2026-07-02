@@ -1,0 +1,60 @@
+# 3-class ORDINAL (ord3) baseline, NO meta-learning, trained on the UNION of SAbDab + general_protein
+# FoldX pseudo-labels (label_source=foldx+gp -> cache/graphs UNION cache/general_protein/graphs).
+# Thresholds = the default ord3 band DDG_LO=-0.85 / DDG_HI=0.85 (stab0 / neutral1 / destab2), baked
+# into both ord3 graph caches. ESM2 node features ON (update_coords=false). NO held-out CV:
+# cv_folds=0 -> FULL DMS is the val/selection+eval set; the checkpoint with the highest FULL-DMS
+# pooled Spearman is saved (score = P[destab]-P[stab] per mutation, vs continuous DMS ΔΔG).
+#
+#   srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=48G -t 12:00:00 \
+#     pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#     python -u /home/psh/MetaLearning/train.py --config configs/ord3_gp_union_noml.yaml \
+#     --run-name ord3_gp_union_noml > runs/ord3_gp_union_noml.log 2>&1
+data:
+  mutation_mode: all
+  label_mode: ord3
+  label_source: foldx+gp       # SAbDab + general_protein FoldX pseudo-labels (UNION, ord3 caches)
+  test_source: dms
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 3                 # 3-class ordinal head
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: true
+  esm_dim: 1280
+
+train:
+  epochs: 200
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: emd                    # ordinal squared-EMD (class-order aware)
+  gamma: 2.0
+  alpha: true                  # inverse-freq class weights over the UNION (rare stab class up-weighted)
+  alpha_power: 0.5
+  use_metalearn: false         # NO meta-learning
+  use_sgn: false
+  cluster_sample: false
+  select_metric: spearman      # best checkpoint = highest FULL-DMS pooled Spearman(P[destab]-P[stab], ΔΔG)
+  select_on: val               # val = FULL DMS (cv_folds=0)
+  patience: 20
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  cv_folds: 0                  # NO held-out CV -> full DMS in validation/evaluation
+  cv_fold: 0
+  meta_n_folds: 0
+  meta_holdout_n: 0
+
+eval:
+  split: both
+
+wandb:
+  enabled: false
+  project: egnn-ddg-dms
+  mode: online

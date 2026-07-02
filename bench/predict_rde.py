@@ -126,6 +126,99 @@ def run_rdenet(df, ckpt_path, leak_json, device, batch_size=16, pred=False):
 
 
 # --------------------------------------------------------------------------- #
+# RDE-Network PSEUDO-LABELLING over FoldX/SKEMPI cells (incremental, resumable, sharded)
+# --------------------------------------------------------------------------- #
+@torch.no_grad()
+def run_rdenet_pseudo(cids, rows_fn, ab_ag_fn, pdb_fn, ckpt_path, device, out_path,
+                      batch_size=16, max_new_cids=0):
+    """Score every (node, target-AA) cell of each cid with RDE-Network (ALL folds averaged,
+    leak=False) and append per-cid to a resumable CSV. rows_fn(cid)->DataFrame[cid,chain,
+    label_seq,wt_aa,mt_aa,node_idx,aa_idx]; ab_ag_fn(cid)->(ab_chains, ag_chains); pdb_fn(cid)->path.
+    Mirrors predict_prompt_ddg's foldx_reg writer so a crash/OOM/time-limit never loses work."""
+    import csv as _csv
+    import time as _time
+    from torch.utils.data import DataLoader
+    from rde.datasets.pointmut import PMDataset
+    from rde.utils.data import PaddingCollate
+    from rde.utils.train import CrossValidation, recursive_to
+    from rde.utils.transforms import SelectedRegionFixedSizePatch
+    from rde.models.rde_ddg import DDG_RDE_Network
+
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    num_folds = len(ckpt["model"]["models"])
+    ckpt["config"].model.rde_checkpoint = str(Path(ckpt_path).resolve().parent / "RDE.pt")
+    cv_mgr = CrossValidation(model_factory=DDG_RDE_Network, config=ckpt["config"],
+                             num_cvfolds=num_folds).to(device)
+    cv_mgr.load_state_dict(ckpt["model"])
+    tag = f"rde_network[folds={'+'.join(map(str, range(num_folds)))}]"
+
+    out_path = Path(out_path); out_path.parent.mkdir(parents=True, exist_ok=True)
+    done = set()
+    if out_path.exists() and out_path.stat().st_size > 0:
+        try:
+            done = set(pd.read_csv(out_path, usecols=["cid"]).cid.astype(str))
+            print(f"[rde-pseudo] resume: {len(done)} cids already in {out_path}", flush=True)
+        except Exception as e:
+            print(f"[rde-pseudo] resume read failed ({e}); appending fresh", flush=True)
+    fh = open(out_path, "a", newline=""); writer = _csv.writer(fh)
+    if out_path.stat().st_size == 0:
+        writer.writerow(["cid", "node_idx", "aa_idx", "ddg", "leak", "ckpt"]); fh.flush()
+
+    t0 = _time.time(); new_done = n_skip = n_total = 0
+    for cid in cids:
+        if str(cid) in done:
+            continue
+        if max_new_cids and new_done >= max_new_cids:
+            print(f"[rde-pseudo] reached --max-new-cids={max_new_cids}; exit for fresh restart",
+                  flush=True)
+            break
+        grp = rows_fn(cid)
+        if grp is None or len(grp) == 0:
+            n_skip += 1; continue
+        muts, m2k = cid_mutations(grp)
+        ab, ag = ab_ag_fn(cid)
+        try:
+            ds = PMDataset(pdb_path=str(pdb_fn(cid)), mutations=muts,
+                           receptor_chains=ag, ligand_chains=ab,
+                           extra_transform_list=[SelectedRegionFixedSizePatch("mut_flag", 128)])
+            loader = DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=PaddingCollate())
+            acc = {}
+            for batch in loader:
+                batch = recursive_to(batch, device)
+                for f in range(num_folds):
+                    model, _, _ = cv_mgr.get(f); model.eval()
+                    _, od = model(batch)
+                    for ms, dd in zip(batch["mutstr"], od["ddG_pred"].cpu().tolist()):
+                        acc.setdefault(ms, []).append(dd)
+        except RuntimeError as e:
+            if "out of memory" not in str(e).lower():
+                raise
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            n_skip += 1
+            print(f"[rde-pseudo] {cid}: OOM -> SKIP this pass (retry on resume)", flush=True)
+            continue
+        cid_rows = [[cid, ni, aa, (sum(acc[ms]) / len(acc[ms])) if acc.get(ms) else float("nan"),
+                     False, tag] for ms, (ni, aa) in m2k.items()]
+        writer.writerows(cid_rows); fh.flush()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        new_done += 1; n_total += len(cid_rows)
+        print(f"[rde-pseudo] {cid}: {len(acc)}/{len(muts)} muts scored ({new_done} cids this run)",
+              flush=True)
+    fh.close()
+    print(f"[SCORE_SEC] rde_pseudo {_time.time() - t0:.4f}", flush=True)
+    try:
+        done_now = set(pd.read_csv(out_path, usecols=["cid"]).cid.astype(str))
+    except Exception:
+        done_now = done
+    remaining = [c for c in cids if str(c) not in done_now]
+    print(f"[rde-pseudo] this run: {new_done} new cids ({n_total} rows), {n_skip} skipped; "
+          f"{len(remaining)} of {len(cids)} still TODO -> {out_path}", flush=True)
+    return len(remaining)
+
+
+# --------------------------------------------------------------------------- #
 # RDE-Linear (unsupervised) -- shell out to the repo's entropy script per cid
 # --------------------------------------------------------------------------- #
 def run_rdelinear(df, ckpt_path, device, work_tag="rde_linear", pred=False):
@@ -164,9 +257,45 @@ def main() -> int:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--shard", type=int, default=0)
     ap.add_argument("--nshards", type=int, default=1,
-                    help="split mutations into N shards (rdelinear speed); run one per GPU")
+                    help="split mutations (dms) or cids (foldx_reg/skempi_reg) into N shards; one per GPU")
     ap.add_argument("--pred", action="store_true", help="predicted-structure benchmark")
+    ap.add_argument("--rows", choices=["dms", "foldx_reg", "skempi_reg"], default="dms",
+                    help="dms benchmark (default) | foldx_reg (ALL graphs_reg SAbDab cells, pseudo-label) "
+                         "| skempi_reg (ALL skempi/graphs_reg cells, pseudo-label)")
+    ap.add_argument("--max-new-cids", type=int, default=0,
+                    help="(pseudo) stop after N new cids -> exit so a wrapper restarts fresh (mem reset)")
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--swap", action="store_true",
+                    help="(pseudo) swap ligand<->receptor so RDE mutates the OTHER partner "
+                         "(antigen side); merge with the default pass for full both-sides coverage")
     a = ap.parse_args()
+
+    # ---- RDE-Network pseudo-labelling over FoldX (SAbDab) or SKEMPI cells (sharded by cid) ---- #
+    if a.rows in ("foldx_reg", "skempi_reg"):
+        assert a.mode == "rdenet", "pseudo-labelling is RDE-Network only"
+        if a.rows == "foldx_reg":
+            from bench.lib.rows_foldx import build_foldx_reg_rows, foldx_reg_cids, foldx_ab_ag
+            cids = foldx_reg_cids()
+            rows_fn = lambda c: build_foldx_reg_rows([c])
+            ab_ag_fn = foldx_ab_ag
+            pdb_fn = resolve_pdb
+        else:
+            from bench.lib.rows_skempi_reg import (build_skempi_reg_rows, skempi_reg_cids,
+                                                   skempi_ab_ag, skempi_pdb)
+            cids = skempi_reg_cids()
+            rows_fn = build_skempi_reg_rows
+            ab_ag_fn = skempi_ab_ag
+            pdb_fn = skempi_pdb
+        if a.swap:                              # mutate the OTHER partner (antigen side)
+            _base = ab_ag_fn
+            ab_ag_fn = lambda c: (_base(c)[1], _base(c)[0])   # (ab,ag)->(ag,ab): ligand becomes antigen
+        if a.nshards > 1:
+            cids = cids[a.shard::a.nshards]
+        print(f"[rde-pseudo] {a.rows} shard {a.shard}/{a.nshards} swap={a.swap}: {len(cids)} cids",
+              flush=True)
+        rem = run_rdenet_pseudo(cids, rows_fn, ab_ag_fn, pdb_fn, a.ckpt, a.device, a.out,
+                                batch_size=a.batch, max_new_cids=a.max_new_cids)
+        return 3 if rem > 0 else 0      # nonzero while work remains -> retry wrapper restarts fresh
 
     df = pred_rows() if a.pred else build_rows()
     if a.nshards > 1:

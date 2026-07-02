@@ -1,0 +1,67 @@
+# MPNNDist STAGE 2 -- DMS finetune (antigen-cluster 5-fold OOF), no metalearn
+#
+# Fine-tune the STAGE-1 FoldX base (init_ckpt) on the DMS continuous-ΔΔG graphs
+# (cache/dms_graphs_reg) under antigen-cluster grouped CV: train on the non-held-out folds,
+# select+evaluate on the held-out fold (leak-free OOF). Same distribution head/loss/eval.
+# L2RW OFF; small LR so the base prior is preserved. cluster_sample OFF (DMS is small/per-complex).
+#
+# 5 folds (init_ckpt = the single STAGE-1 base best.pt):
+#   for f in 0 1 2 3 4; do
+#     srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=40G -t 04:00:00 \
+#       pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+#       python -u /home/psh/MetaLearning/train.py --config configs/mpnn_dist_ft.yaml \
+#       --set train.cv_fold=$f \
+#       --set train.init_ckpt=/home/psh/MetaLearning/runs/<mpnn_dist_base_TS>/best.pt \
+#       --run-name mpnn_dist_ft_f$f \
+#       > /home/psh/MetaLearning/runs/mpnn_dist_ft_f$f.log 2>&1 &
+#   done; wait
+data:
+  mutation_mode: all
+  train_source: dms            # finetune on DMS train folds (cache/dms_graphs_reg)
+  label_mode: distribution
+  label_source: foldx          # (ignored for train_source=dms; DMS graphs carry continuous ΔΔG)
+  dist_lo: -4.0
+  dist_hi: 8.0
+  test_source: dms
+
+model:
+  dim: 128
+  n_targets: 20
+  n_classes: 32
+  dropout: 0.1
+  update_coords: false
+  use_esm: true
+  esm_dim: 1280
+  use_mpnn: true
+  mpnn_hidden: 128
+  mpnn_layers: 3
+  mpnn_k: 48
+  mpnn_noise: 0.0
+  mpnn_freeze: false
+
+train:
+  epochs: 60
+  lr: 1.0e-5                   # small LR for finetune (preserve the FoldX/MPNN prior)
+  weight_decay: 1.0e-4
+  batch_size: 4
+  loss: distribution_ce
+  gamma: 0.0
+  alpha: false
+  select_metric: spearman
+  select_on: test             # held-out fold = OOF selection + eval
+  patience: 20
+  num_workers: 4
+  seed: 0
+  use_metalearn: false
+  cluster_sample: false
+  cv_folds: 5
+  cv_fold: 0                   # overridden per fold via --set train.cv_fold=$f
+  init_ckpt: ""               # set via --set train.init_ckpt=<stage1 best.pt>
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

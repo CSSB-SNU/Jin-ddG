@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Augment each cached interface graph with the inputs the EGNN needs:
 CA coordinates, node features (aa_idx + side), bidirectional edges, and the
-per-node 3-class ddG label + loss mask.
+per-node x 20-target-AA 3-class ddG label grid + loss mask.
 
 Input  : config.GRAPH_DIR/<cid>.pt           (identity + edges, no coords/labels)
          config.COMPLEX_DIR/<cid>.pdb         (label_seq-numbered -> CA coords)
-         config.DDG_TSV                        (FoldX ALA ddG -> labels)
+         config.DDG_SAT_TSV                    (FoldX full-saturation ddG -> labels,
+                                                default when present)
+         config.DDG_TSV                        (FoldX alanine-only ddG, --no-sat fallback)
 Output : config.GRAPH_CACHE/<cid>.pt          (ready-to-train graph dict)
 
-The label join key is (complex_id, chain, label_seq); a node with no FoldX ddG
-gets mask=0 and y=IGNORE_INDEX (excluded from the loss). Graphs that are
-empty / have zero labeled nodes are skipped.
+The label join key is (complex_id, chain, label_seq, target_aa_idx); a node/AA
+cell with no FoldX ddG gets mask=0 and y=IGNORE_INDEX (excluded from the loss).
+Graphs that are empty / have zero labeled cells are skipped.
 
 CLI mirrors FoldX scripts/12_cache_graphs.py so the same SLURM array harness drives it:
   pixi run python -m data_prep.prepare_graphs --procs 8
@@ -205,8 +207,15 @@ def main() -> int:
                     help="force alanine-only (ddg_results.tsv); fills column 0")
     ap.add_argument("--write-manifest", metavar="PATH",
                     help="write not-yet-prepared cids to PATH and exit")
+    ap.add_argument("--source", choices=["sabdab", "general_protein"], default="sabdab",
+                    help="general_protein: read/write the dedicated cache/general_protein dirs")
     a = ap.parse_args()
     C.ensure_dirs()
+    if a.source == "general_protein":   # redirect every C.X consumer (read at call time) to gp dirs
+        C.GRAPH_DIR, C.COMPLEX_DIR = C.GP_GRAPH_DIR, C.GP_COMPLEX_DIR
+        C.DDG_SAT_TSV, C.GRAPH_CACHE = C.GP_DDG_SAT_TSV, C.GP_GRAPH_CACHE
+        C.GRAPH_CACHE.mkdir(parents=True, exist_ok=True)
+        print(f"[prep] source=general_protein -> graphs {C.GP_GRAPH_DIR} / out {C.GP_GRAPH_CACHE}", flush=True)
     _FORCE = a.force
 
     if a.write_manifest:

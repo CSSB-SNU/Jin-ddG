@@ -101,6 +101,88 @@ def leak_folds(cid, leak_json, nfolds):
     return list(range(nfolds)), True
 
 
+def _run_foldx(a, df, cv, nfolds, collate, DataLoader, _time):
+    """foldx_reg pseudo-labelling: incremental, resumable, sharded CSV (mirrors predict_ba).
+
+    leakage is ignored (every cid scored by all `nfolds`). Output is appended per-cid so a crash /
+    OOM / time-limit never loses scored work; on resume cids already in the CSV are skipped. Exit 3
+    (non-zero) while any cid remains so a retry wrapper restarts a FRESH process (memory reset)."""
+    import csv as _csv
+
+    out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    done = set()
+    if out_path.exists() and out_path.stat().st_size > 0:
+        try:
+            done = set(pd.read_csv(out_path, usecols=["cid"]).cid.astype(str))
+            print(f"[prompt_ddg] resume: {len(done)} cids already in {out_path}, skipping", flush=True)
+        except Exception as e:
+            print(f"[prompt_ddg] resume read failed ({e}); appending fresh", flush=True)
+    fh = open(out_path, "a", newline="")
+    writer = _csv.writer(fh)
+    if out_path.stat().st_size == 0:
+        writer.writerow(["cid", "node_idx", "aa_idx", "ddg", "leak", "ckpt"]); fh.flush()
+
+    ckpt_tag = f"prompt_ddg[folds={'+'.join(map(str, range(nfolds)))}]"
+    target = set(str(c) for c in df.cid.unique())
+    _score_t0 = _time.time()
+    n_total = new_done = n_skip = 0
+    stopped_early = False
+    for cid, grp in df.groupby("cid"):
+        if str(cid) in done:
+            continue
+        if a.max_new_cids and new_done >= a.max_new_cids:
+            stopped_early = True
+            print(f"[prompt_ddg] reached --max-new-cids={a.max_new_cids}; exit for fresh restart "
+                  f"(resets accumulated GPU memory)", flush=True)
+            break
+        rows = list(grp.itertuples(index=False))
+        try:
+            ds = MutDataset(resolve_pdb(cid), rows)
+            loader = DataLoader(ds, batch_size=a.batch, shuffle=False, collate_fn=collate)
+            acc = {}                              # (ni,aa) -> [per-fold preds]
+            for batch in loader:
+                nis = batch["node_idx"]; aas = batch["aa_idx"]
+                batch = recursive_to(batch, a.device)
+                for f in range(nfolds):
+                    model, _, _ = cv.get(f)
+                    model.eval()
+                    _, od = model(batch)
+                    for j, dd in enumerate(od["ddG_pred"].cpu().tolist()):
+                        acc.setdefault((int(nis[j]), int(aas[j])), []).append(dd)
+        except RuntimeError as e:                # OOM -> skip this cid this pass (retry on resume)
+            if "out of memory" not in str(e).lower():
+                raise
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            n_skip += 1
+            print(f"[prompt_ddg] {cid}: OOM -> SKIP this pass (retried on fresh resume)", flush=True)
+            continue
+        cid_rows = [[cid, ni, aa, sum(vals) / len(vals), False, ckpt_tag]
+                    for (ni, aa), vals in acc.items()]
+        writer.writerows(cid_rows); fh.flush()       # persist this cid before moving on
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        n_total += len(cid_rows); new_done += 1
+        print(f"[prompt_ddg] {cid}: {len(acc)}/{len(rows)} muts scored", flush=True)
+    fh.close()
+    print(f"[SCORE_SEC] prompt_ddg {_time.time() - _score_t0:.4f}", flush=True)
+    print(f"[prompt_ddg] this run: {new_done} new cids ({n_total} rows), {n_skip} skipped -> {out_path}",
+          flush=True)
+    try:
+        done_now = set(pd.read_csv(out_path, usecols=["cid"]).cid.astype(str))
+    except Exception:
+        done_now = done
+    remaining = target - done_now
+    if remaining:
+        print(f"[prompt_ddg] {len(remaining)}/{len(target)} cids remaining "
+              f"(stopped_early={stopped_early}, skipped_this_pass={n_skip}) -> exit 3 (fresh resume)",
+              flush=True)
+        return 3
+    print(f"[prompt_ddg] shard COMPLETE: all {len(target)} cids done", flush=True)
+    return 0
+
+
 @torch.no_grad()
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -110,11 +192,32 @@ def main() -> int:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--pred", action="store_true", help="predicted-structure benchmark")
+    ap.add_argument("--rows", choices=["dms", "foldx_reg"], default="dms",
+                    help="row universe: dms benchmark (default) | foldx_reg (ALL cache/graphs_reg "
+                         "FoldX-labelled cells, for Prompt-DDG pseudo-labelling; leakage ignored)")
+    ap.add_argument("--cid-shard", default=None,
+                    help="'i/N' (foldx_reg only): score cids[i::N] for multi-GPU sharding")
+    ap.add_argument("--max-new-cids", type=int, default=0,
+                    help=">0: process at most this many NEW cids then exit non-zero, so a retry "
+                         "wrapper restarts a FRESH process (resets accumulated GPU memory)")
     a = ap.parse_args()
     args = Namespace(**PARAM)
     nfolds = args.num_cvfolds
-    df = pred_rows() if a.pred else build_rows()
-    leak_json = json.loads(Path(a.leak_json).read_text()) if Path(a.leak_json).exists() else None
+
+    foldx = a.rows == "foldx_reg"
+    if foldx:
+        from bench.lib.rows_foldx import build_foldx_reg_rows, foldx_reg_cids
+        cids = foldx_reg_cids()
+        if a.cid_shard:
+            si, sn = (int(x) for x in a.cid_shard.split("/"))
+            cids = cids[si::sn]
+        df = build_foldx_reg_rows(cids)
+        print(f"[prompt_ddg] foldx_reg universe: {df.cid.nunique()} cids, {len(df)} cells"
+              f"{f' (shard {a.cid_shard})' if a.cid_shard else ''}", flush=True)
+        leak_json = None
+    else:
+        df = pred_rows() if a.pred else build_rows()
+        leak_json = json.loads(Path(a.leak_json).read_text()) if Path(a.leak_json).exists() else None
 
     cv = CrossValidation(config=args, num_cvfolds=nfolds, model_factory=DDG_RDE_Network).to(a.device)
     cv.load_state_dict(torch.load(a.ckpt, map_location=a.device))
@@ -123,6 +226,10 @@ def main() -> int:
     from torch.utils.data import DataLoader
 
     import time as _time
+
+    if foldx:
+        return _run_foldx(a, df, cv, nfolds, collate, DataLoader, _time)
+
     _score_t0 = _time.time()                         # inference-only (struct parse + forwards)
     out_rows = []
     for cid, grp in df.groupby("cid"):

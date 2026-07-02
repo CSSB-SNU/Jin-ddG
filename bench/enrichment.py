@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Enrichment of strongly-stabilizing DMS mutations (exp_ddg < -1) under model-guided filtering.
+"""Enrichment of stabilizing DMS mutations (exp_ddg < THRESH, default -0.5) under model-guided filtering.
 
 Pooled over the WHOLE DMS dataset (all antibodies together, not per-target). For each model we
 rank every measured mutation by its predicted ddG (sign-aligned: higher = destabilizing, so the
 most promising mutations have the LOWEST predicted ddG), keep the top `r%` ("filtering ratio"),
-and report what fraction of the kept set are truly strongly-stabilizing (exp_ddg < -1).
+and report what fraction of the kept set are truly stabilizing (exp_ddg < THRESH).
 
-  x-axis : filtering ratio r in {100, 80, 60, 40, 20, 10}  (% of data retained; 100 = baseline)
-  y-axis : fraction of retained mutations with exp_ddg < THRESH (-1)
+  x-axis : filtering ratio r in {100, 80, 60, 40, 20, 10, 5}  (% of data retained; 100 = baseline)
+  y-axis : fraction of retained mutations with exp_ddg < THRESH (default -0.5)
 
 At r=100 nothing is filtered, so every model sits on the dataset base-rate (shared baseline).
 A model that ranks well climbs as r shrinks. All models share one common row set (rows every

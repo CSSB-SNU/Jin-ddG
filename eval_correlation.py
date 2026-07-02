@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Correlate the model's per-residue alanine-scanning score with the actual DMS
-continuous value.
+"""Correlate the model's per-residue mutation score with the actual DMS continuous value.
 
-Model score (per residue) = -1*out[0] + 1*out[2]   (out[0]=stabilizing,
-out[2]=destabilizing), computed from the raw LOGITS and, separately, from the
-softmax PROBABILITIES (expected ordinal direction). The experimental value is the
-alanine mutation's ddG = -RT*ln(relative_affinity); non_binding has no finite ddG
+Classification/ordinal head: score (per residue) = -1*out[0] + 1*out[2] (out[0]=stabilizing,
+out[2]=destabilizing), from raw LOGITS and, separately, softmax PROBABILITIES. In distribution
+mode the score is instead the expected ΔΔG = softmax·bin_centers (s_logit==s_prob). Only when
+mutation_mode='ala' is scoring restricted to alanine; otherwise every measured mt_aa is scored.
+The experimental value is the mutation's ddG = -RT*ln(relative_affinity); non_binding has no finite ddG
 and is excluded from Pearson (counted separately). Reports Pearson & Spearman,
 pooled across all residues and averaged per-antibody.
 
@@ -27,17 +27,23 @@ from scipy.stats import pearsonr, spearmanr
 
 import config as C
 from dataset import attach_ab_plm, attach_atoms, attach_esm, collate, to_device
-from egnn import build_model
+from egnn import build_model, expected_ddg_from_logits
 
 
 def dms_mutation_value(df):
-    """(antibody, position, mt_aa) -> (mean_relative_affinity | None, non_binding)."""
+    """(antibody, position, wt_aa, mt_aa) -> (mean_relative_affinity | None, non_binding).
+
+    wt_aa is part of the key on purpose: a DMS *position* number recurs across the H and L
+    chains (and CDRs) for DIFFERENT physical residues, so keying on (antibody, position, mt)
+    alone is chain-BLIND and merges chemically unrelated mutations. The measured ΔΔG ground
+    truth is taken from reg.json (see reg_dms_truth); this map is used only for the
+    non_binding flag of non-measured cells."""
     df = df[df["mt_aa"] != df["wt_aa"]]
     agg = defaultdict(lambda: {"rels": [], "nb": False})
     for _, r in df.iterrows():
         if not str(r["position"]).isdigit():
             continue
-        key = (r["antibody_dir"], int(r["position"]), r["mt_aa"])
+        key = (r["antibody_dir"], int(r["position"]), r["wt_aa"], r["mt_aa"])
         if r["binding_status"] == "non_binding":
             agg[key]["nb"] = True
         elif r["binding_status"] == "measured" and r["relative_affinity"]:
@@ -50,6 +56,16 @@ def dms_mutation_value(df):
         rel = (sum(v["rels"]) / len(v["rels"])) if v["rels"] else None
         out[k] = (rel, v["nb"])
     return out
+
+
+def reg_dms_truth():
+    """(cid, chain, label_seq, mt_aa) -> measured DMS ΔΔG, from the chain-aware, identity-
+    verified reg labels (config.REG_DMS_LABELS_JSON / data_prep.dms_mapping --reg). This is
+    the authoritative ground truth; do NOT recompute it chain-blind from DMS_CSV."""
+    labs = json.loads(C.REG_DMS_LABELS_JSON.read_text())
+    labs = labs["labels"] if isinstance(labs, dict) else labs
+    return {(e["cid"], e["chain"], int(e["label_seq"]), e["mt_aa"]): float(e["ddg"])
+            for e in labs}
 
 
 def report(tag, x, y):
@@ -163,6 +179,10 @@ def main() -> int:
     ckpt = torch.load(a.ckpt, map_location=a.device, weights_only=False)
     model = build_model(ckpt["model_kwargs"]).to(a.device).eval()
     model.load_state_dict(ckpt["model_state"])
+    # distribution mode: score = expected ΔΔG (softmax·bin_centers), a continuous value
+    # directly comparable to DMS ΔΔG (so s_logit==s_prob==pred ΔΔG, NOT P[destab]-P[stab]).
+    is_dist = cfg.data.label_mode == "distribution"
+    d_lo, d_hi = float(cfg.data.dist_lo), float(cfg.data.dist_hi)
     want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
     want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
     want_ab_plm = hasattr(model, "ab_proj")          # EGNN(use_ab_plm) -> needs ab_feat/ab_mask
@@ -172,7 +192,8 @@ def main() -> int:
     if mode == "ala":
         labels = [x for x in labels if x.get("mt_aa", "A") == "A"]
     df = pd.read_csv(C.DMS_CSV, dtype=str).fillna("")
-    avals = dms_mutation_value(df)
+    avals = dms_mutation_value(df)     # chain-aware; used only for the non_binding flag
+    reg = reg_dms_truth()              # authoritative measured ΔΔG (chain-aware, identity-verified)
     print(f"[corr] mutation_mode={mode}  labels={len(labels)}")
 
     by_cid = defaultdict(list)
@@ -202,22 +223,27 @@ def main() -> int:
             attach_torsion(g, cid, dms=True, required=True)
         b = to_device(collate([g]), a.device)
         logits = model(b).cpu()
-        probs = F.softmax(logits, dim=-1)
+        exp_grid = expected_ddg_from_logits(logits, d_lo, d_hi) if is_dist else None  # [N,20]
+        probs = None if is_dist else F.softmax(logits, dim=-1)
         for e in labs:
             ni = e["node_idx"]
             aa = e.get("aa_idx", 0)
-            lg = logits[ni, aa] if logits.dim() == 3 else logits[ni]
-            pr = probs[ni, aa] if probs.dim() == 3 else probs[ni]
-            s_logit = float(-lg[0] + lg[2])
-            s_prob = float(-pr[0] + pr[2])
-            rel, nb = avals.get((e["antibody"], e["position"], e.get("mt_aa", "A")),
-                                (None, False))
-            if rel is not None and rel > 0:
-                ddg = -C.RT * math.log(rel)
-            elif nb:
-                n_nb += 1; ddg = None
+            if is_dist:                                  # score = predicted (expected) ΔΔG
+                s_logit = s_prob = float(exp_grid[ni, aa])
             else:
-                n_norel += 1; ddg = None
+                lg = logits[ni, aa] if logits.dim() == 3 else logits[ni]
+                pr = probs[ni, aa] if probs.dim() == 3 else probs[ni]
+                s_logit = float(-lg[0] + lg[2])
+                s_prob = float(-pr[0] + pr[2])
+            # measured ΔΔG from reg.json (chain-aware); avals only for the non_binding flag
+            ddg = reg.get((e["cid"], e["chain"], int(e["label_seq"]), e.get("mt_aa", "A")))
+            _, nb = avals.get((e["antibody"], int(e["position"]), e["wt_aa"], e.get("mt_aa", "A")),
+                              (None, False))
+            if ddg is None:
+                if nb:
+                    n_nb += 1
+                else:
+                    n_norel += 1
             rows.append({"ab": e["antibody"], "s_logit": s_logit,
                          "s_prob": s_prob, "ddg": ddg, "nb": nb})
 

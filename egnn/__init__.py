@@ -1,7 +1,15 @@
-from .model import EGNN, HierEGNN, ESMOnly, DGNet, build_model
+from .model import EGNN, HierEGNN, ESMOnly, DGNet, build_model, LoRALinear, inject_lora
+from .mpnn import MPNNDist
 from .losses import (masked_focal_loss, masked_emd_loss, masked_huber_loss,
-                     inverse_freq_alpha)
+                     masked_distribution_ce_loss, masked_distribution_ce_soft,
+                     expected_ddg_from_logits,
+                     masked_sgn_nll_loss, inverse_freq_alpha, listwise_ranking_loss,
+                     listnet_ranking_loss, listnet_ranking_loss_per_complex)
 
-__all__ = ["EGNN", "HierEGNN", "ESMOnly", "DGNet", "build_model",
+__all__ = ["EGNN", "HierEGNN", "ESMOnly", "DGNet", "MPNNDist", "build_model",
+           "LoRALinear", "inject_lora",
            "masked_focal_loss", "masked_emd_loss", "masked_huber_loss",
-           "inverse_freq_alpha"]
+           "masked_distribution_ce_loss", "masked_distribution_ce_soft",
+           "expected_ddg_from_logits",
+           "masked_sgn_nll_loss", "inverse_freq_alpha", "listwise_ranking_loss",
+           "listnet_ranking_loss", "listnet_ranking_loss_per_complex"]
