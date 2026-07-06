@@ -114,6 +114,45 @@ def make_entry(data, seq_map, r):
     return TFM(d)
 
 
+def make_entry_multi(data, seq_map, muts, cid):
+    """A MULTI-point-mutation combo -> a transformed BA-DDG data dict (mirrors make_entry, but sets
+    several positions in aa_mut at once; BA-DDG's mut_flag=(aa!=aa_mut) already supports >1 mutation,
+    as trained on SKEMPI multi-mutations). Returns None if any mut is unmappable or the resulting
+    mut_flag count != len(muts) (a mt that equals the structure WT, or two muts on one residue)."""
+    d = copy.deepcopy(data)
+    aa_mut = d["aa"].clone()
+    for m in muts:
+        key = (m["chain"], int(m["label_seq"]))
+        if key not in seq_map:
+            return None
+        aa_mut[seq_map[key]] = one_to_index(m["mt_aa"])
+    d["aa_mut"] = aa_mut
+    d["mut_flag"] = (d["aa"] != d["aa_mut"])
+    if int(d["mut_flag"].sum().item()) != len(muts):
+        return None
+    import numpy as np
+    d["ddG"] = np.float32(0.0)
+    d["dG_wt"] = np.float32(0.0)
+    d["dG_mut"] = np.float32(0.0)
+    d["id"] = 0
+    d["complex"] = cid
+    d["num_muts"] = len(muts)
+    d["mutstr"] = ";".join(f"{m['chain']}{int(m['label_seq'])}{m['mt_aa']}" for m in muts)
+    return TFM(d)
+
+
+def load_multimut_candidates(path):
+    """cache/multimut_candidates.jsonl -> {cid: [combo, ...]} (combo = {combo_id, n_mut, muts, ...})."""
+    cands = {}
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                rec = json.loads(line)
+                cands[str(rec["cid"])] = rec["combos"]
+    return cands
+
+
 def score_chunk(cv, folds, collate, entries, device):
     """Forward `entries` through each fold; return [per-entry [fold0,fold1,...]].
     On CUDA OOM, recursively halve the chunk (down to 1) so a single huge complex never
@@ -153,6 +192,186 @@ def leak_folds(cid, leak_json, nfolds):
 
 
 @torch.no_grad()
+def _run_multimut(a):
+    """Score the SHARED multi-mutation candidate list (cache/multimut_candidates.jsonl) with BA-DDG.
+    Incremental / resumable / sharded like the foldx_reg path; leakage ignored (training pseudo-labels).
+    Output CSV columns: cid, combo_id, n_mut, ddg, ckpt."""
+    import csv as _csv
+    import time as _time
+    cands = load_multimut_candidates(a.candidates)
+    cids = sorted(cands.keys())
+    if a.cid_shard:
+        si, sn = (int(x) for x in a.cid_shard.split("/"))
+        cids = cids[si::sn]
+    n_combo = sum(len(cands[c]) for c in cids)
+    print(f"[{a.mode}] multimut universe: {len(cids)} cids, {n_combo} combos"
+          f"{f' (shard {a.cid_shard})' if a.cid_shard else ''}", flush=True)
+
+    cv, nfolds = load_cv(a.mode, a.device)
+    collate = MPNNPaddingCollate()
+    folds = list(range(nfolds))
+    ckpt = f"{a.mode}[folds={'+'.join(map(str, folds))}]"
+    print(f"[{a.mode}] model loaded ({nfolds} folds) on {a.device}", flush=True)
+
+    out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    done = set()
+    if out_path.exists() and out_path.stat().st_size > 0:
+        try:
+            done = set(pd.read_csv(out_path, usecols=["cid"]).cid.astype(str))
+            print(f"[{a.mode}] resume: {len(done)} cids already in {out_path}, skipping", flush=True)
+        except Exception as e:
+            print(f"[{a.mode}] resume read failed ({e}); appending fresh", flush=True)
+    fh = open(out_path, "a", newline="")
+    writer = _csv.writer(fh)
+    if out_path.stat().st_size == 0:
+        writer.writerow(["cid", "combo_id", "n_mut", "ddg", "ckpt"]); fh.flush()
+
+    target = set(cids)
+    _score_t0 = _time.time()
+    n_total = new_done = n_skip = n_drop = 0
+    stopped_early = False
+    for cid in cids:
+        if cid in done:
+            continue
+        if a.max_new_cids and new_done >= a.max_new_cids:
+            stopped_early = True
+            print(f"[{a.mode}] reached --max-new-cids={a.max_new_cids}; exit for fresh restart "
+                  f"(resets accumulated GPU memory)", flush=True)
+            break
+        combos = cands[cid]
+        try:
+            data, seq_map = parse_structure(cid, None, foldx=True)   # ab/ag from graph node_side
+            cid_rows = []
+            for i in range(0, len(combos), a.batch):
+                chunk = combos[i:i + a.batch]
+                entries, meta = [], []
+                for c in chunk:
+                    e = make_entry_multi(data, seq_map, c["muts"], cid)
+                    if e is None:
+                        n_drop += 1
+                        continue
+                    entries.append(e); meta.append((c["combo_id"], c["n_mut"]))
+                if not entries:
+                    continue
+                preds = score_chunk(cv, folds, collate, entries, a.device)
+                for (cbid, nm), vals in zip(meta, preds):
+                    cid_rows.append([cid, cbid, nm,
+                                     (sum(vals) / len(vals)) if vals else float("nan"), ckpt])
+        except RuntimeError as e:
+            if "out of memory" not in str(e).lower():
+                raise
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            n_skip += 1
+            print(f"[{a.mode}] {cid}: OOM after full split -> SKIP this pass", flush=True)
+            continue
+        writer.writerows(cid_rows); fh.flush()
+        del data, seq_map
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        n_total += len(cid_rows); new_done += 1
+        print(f"[{a.mode}] {cid}: {len(cid_rows)}/{len(combos)} combos scored", flush=True)
+    fh.close()
+    print(f"[SCORE_SEC] {a.mode} {_time.time() - _score_t0:.4f}", flush=True)
+    print(f"[{a.mode}] this run: {new_done} new cids ({n_total} rows), {n_skip} OOM-skipped, "
+          f"{n_drop} combos dropped (unmappable) -> {out_path}", flush=True)
+    try:
+        done_now = set(pd.read_csv(out_path, usecols=["cid"]).cid.astype(str))
+    except Exception:
+        done_now = done
+    remaining = target - done_now
+    if remaining:
+        print(f"[{a.mode}] {len(remaining)}/{len(target)} cids remaining "
+              f"(stopped_early={stopped_early}, skipped_this_pass={n_skip}) -> exit 3 (fresh resume)",
+              flush=True)
+        return 3
+    print(f"[{a.mode}] shard COMPLETE: all {len(target)} cids done", flush=True)
+    return 0
+
+
+@torch.no_grad()
+def _run_epistasis(a):
+    """Score the EXPERIMENTAL epistasis eval variants (adali_landscape / DMS-multi / de-novo design;
+    cache/epistasis_labels.json) with BA-DDG, LEAK-AWARE: each cid is scored only by its safe SKEMPI
+    CV folds (bench/leakage/leak_matrix.json -> ba_ddg); fully-leaking cids (safe_folds==[]) fall back
+    to all folds but are flagged leak=True so downstream plotting can exclude them.
+    Output CSV: cid, combo_id, src, ab, n_mut, binding, ddg, ddg_exp, leak, folds."""
+    import csv as _csv
+    import time as _time
+    from bench.lib.epistasis_rows import build_epistasis_combos
+
+    by_cid, n_drop = build_epistasis_combos(a.epi_labels)
+    cids = sorted(by_cid.keys())
+    if a.cid_shard:
+        si, sn = (int(x) for x in a.cid_shard.split("/"))
+        cids = cids[si::sn]
+    n_combo = sum(len(by_cid[c]) for c in cids)
+    print(f"[{a.mode}] epistasis universe: {len(cids)} cids, {n_combo} variants "
+          f"({n_drop} dropped unmappable){f' (shard {a.cid_shard})' if a.cid_shard else ''}", flush=True)
+
+    leak_json = json.loads(Path(a.leak_json).read_text()) if Path(a.leak_json).exists() else None
+    cv, nfolds = load_cv(a.mode, a.device)
+    collate = MPNNPaddingCollate()
+    print(f"[{a.mode}] model loaded ({nfolds} folds) on {a.device}", flush=True)
+
+    out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    done = set()
+    if out_path.exists() and out_path.stat().st_size > 0:
+        try:
+            done = set(pd.read_csv(out_path, usecols=["cid"]).cid.astype(str))
+            print(f"[{a.mode}] resume: {len(done)} cids already in {out_path}, skipping", flush=True)
+        except Exception as e:
+            print(f"[{a.mode}] resume read failed ({e}); appending fresh", flush=True)
+    fh = open(out_path, "a", newline="")
+    writer = _csv.writer(fh)
+    if out_path.stat().st_size == 0:
+        writer.writerow(["cid", "combo_id", "src", "ab", "n_mut", "binding",
+                         "ddg", "ddg_exp", "leak", "folds"]); fh.flush()
+
+    _score_t0 = _time.time()
+    n_total = new_done = n_dropm = 0
+    for cid in cids:
+        if str(cid) in done:
+            continue
+        combos = by_cid[cid]
+        ab, ag = ab_ag_chains(cid)                       # authoritative ab/ag from complex JSON
+        model = PDBParser(QUIET=True).get_structure(cid, str(resolve_pdb(cid)))[0]
+        data, seq_map = parse_biopython_structure(model, antibody_chain_id=ab, antigen_chain_id=ag)
+        folds, is_leak = leak_folds(cid, leak_json, nfolds)   # safe_folds only (leak-minimised)
+        cid_rows = []
+        for i in range(0, len(combos), a.batch):
+            chunk = combos[i:i + a.batch]
+            entries, meta = [], []
+            for c in chunk:
+                e = make_entry_multi(data, seq_map, c["muts"], cid)
+                if e is None:
+                    n_dropm += 1
+                    continue
+                entries.append(e); meta.append(c)
+            if not entries:
+                continue
+            preds = score_chunk(cv, folds, collate, entries, a.device)
+            for c, vals in zip(meta, preds):
+                cid_rows.append([cid, c["combo_id"], c["src"], c["ab"], c["n_mut"], c["binding"],
+                                 (sum(vals) / len(vals)) if vals else float("nan"),
+                                 c["ddg_exp"], bool(is_leak), "+".join(map(str, folds))])
+        writer.writerows(cid_rows); fh.flush()
+        del data, seq_map
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        n_total += len(cid_rows); new_done += 1
+        print(f"[{a.mode}] {cid}: {len(cid_rows)}/{len(combos)} variants, folds={folds}, "
+              f"leak={is_leak}", flush=True)
+    fh.close()
+    print(f"[SCORE_SEC] {a.mode} {_time.time() - _score_t0:.4f}", flush=True)
+    print(f"[{a.mode}] epistasis: {new_done} new cids ({n_total} rows), {n_dropm} unmappable "
+          f"-> {out_path}", flush=True)
+    return 0
+
+
+@torch.no_grad()
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", required=True, choices=["ba_cycle", "ba_ddg"])
@@ -161,14 +380,21 @@ def main() -> int:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--pred", action="store_true", help="predicted-structure benchmark")
-    ap.add_argument("--rows", choices=["dms", "foldx_reg", "foldx_all", "dms_all"], default="dms",
+    ap.add_argument("--rows", choices=["dms", "foldx_reg", "foldx_all", "dms_all", "multimut",
+                                       "epistasis"],
+                    default="dms",
                     help="row universe: dms benchmark (default) | foldx_reg (cache/graphs_reg "
                          "FoldX-labelled cells, BA-DDG pseudo-labelling) | foldx_all (ALL "
                          "cache/graphs_reg nodes x non-WT AA) | dms_all (ALL cache/dms_graphs nodes "
-                         "x non-WT AA). foldx_all/dms_all = BA-cycle input-FEATURE universe; "
-                         "leakage ignored")
+                         "x non-WT AA) | multimut (double/triple combos from --candidates jsonl) | "
+                         "epistasis (experimental adali/DMS-multi/design variants from --epi-labels, "
+                         "LEAK-AWARE). foldx_all/dms_all/multimut = leakage ignored")
+    ap.add_argument("--candidates", default=str(C.CACHE_DIR / "multimut_candidates.jsonl"),
+                    help="multimut: shared candidate-combo jsonl (build_multimut_candidates.py)")
+    ap.add_argument("--epi-labels", default=str(C.CACHE_DIR / "epistasis_labels.json"),
+                    help="epistasis: experimental multi-mutation label cache (build_epistasis_labels.py)")
     ap.add_argument("--cid-shard", default=None,
-                    help="'i/N' (foldx_reg/foldx_all/dms_all): score cids[i::N] for multi-GPU sharding")
+                    help="'i/N' (foldx_reg/foldx_all/dms_all/multimut): score cids[i::N] for multi-GPU sharding")
     ap.add_argument("--max-new-cids", type=int, default=0,
                     help=">0: process at most this many NEW cids then exit non-zero, so a retry "
                          "wrapper restarts a FRESH process (resets accumulated GPU memory — lets "
@@ -180,6 +406,10 @@ def main() -> int:
                          "reproducible. 2022 = the BA-DDG config seed")
     a = ap.parse_args()
     torch.manual_seed(a.seed)            # reproducible decoding-order draws (single-sample BA-cycle)
+    if a.rows == "multimut":
+        return _run_multimut(a)
+    if a.rows == "epistasis":
+        return _run_epistasis(a)
     foldx = a.rows == "foldx_reg"
     allnode = a.rows in ("foldx_all", "dms_all")      # BA-cycle input-feature universe (ALL nodes)
     allnode_cache = None

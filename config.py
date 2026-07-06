@@ -503,6 +503,15 @@ DMS_TARGET: dict[str, str] = {
     "Dupilumab": "IL4R", "ABC120_anti-BCL2": "BCL2",
 }
 
+# Canonical antibody order for epistasis per-antibody 3x3 figures. FIXED placement (grouped by
+# antigen target) so every epistasis plot puts the same antibody in the same grid cell; antibodies
+# absent from a given dataset leave their cell empty rather than reflowing. Keep this list stable.
+EPISTASIS_AB_ORDER: list[str] = [
+    "ABC111_Ipilimumab",    "ABC173_anti-GIPR",     "ABC101_Trastuzumab",     # CTLA4 | GIPR | HER2
+    "ABC102_Pertuzumab",    "ABC117_Pembrolizumab", "ABC110_Avelumab",        # HER2  | PD-1 | PD-L1
+    "ABC130_Bamlanivimab",  "ABC108_Adalimumab",    "ABC149_anti-HIV-gp41",   # SARS2 | TNF  | gp41
+]
+
 
 # Antibodies whose PDB is NOT in the SAbDab/FoldX cache and is built locally by
 # data_prep/build_complex.py. Explicit complex_id (chain pairing) per antibody.
