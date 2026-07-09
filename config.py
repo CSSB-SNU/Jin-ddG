@@ -442,6 +442,47 @@ AA_TO_IDX = {a: i for i, a in enumerate(AA_ORDER)}
 AA_X_IDX = 20
 N_AA = 21
 
+# ---------------------------------------------------------------------------------------------
+# NON-UNIFORM distogram bin schemes (data.bin_scheme). Built by analysis/scratch_bin_schemes.py as
+# EQUAL-FREQUENCY bins over the pooled DMS+SKEMPI experimental single-point ΔΔG, with 0 forced as a
+# hard edge (ΔΔG<0 and ΔΔG>=0 never share a bin). Fixes the class imbalance that starves the rare
+# stabilizing bins under a uniform grid. `centers` = per-bin MEAN ΔΔG (not midpoint) -> unbiased
+# E[ΔΔG] and tail-mass thresholds on wide/uneven bins. n_classes must equal len(edges)-1.
+#   nu24 : 5 wide stab bins + 19 destab bins, ~600 samples each (balanced)
+#   nu15 : same 5 stab bins + 10 destab bins (the 19 destab merged to 10; stab kept fine-grained)
+DIST_BIN_SCHEMES = {
+    "nu24": {
+        "edges": [-6.0000, -0.5519, -0.2713, -0.1369, -0.0625, 0.0000, 0.0474, 0.1043, 0.1704,
+                  0.2371, 0.3146, 0.4048, 0.5086, 0.6352, 0.7761, 0.9432, 1.1224, 1.3124, 1.5110,
+                  1.7612, 2.0265, 2.3327, 2.7329, 3.3262, 8.0000],
+        "centers": [-1.3392, -0.3901, -0.1962, -0.0981, -0.0313, 0.0187, 0.0754, 0.1353, 0.2010,
+                    0.2748, 0.3581, 0.4555, 0.5702, 0.7009, 0.8590, 1.0328, 1.2172, 1.4114, 1.6325,
+                    1.8903, 2.1758, 2.5363, 2.9951, 4.4535],
+    },
+    "nu15": {
+        "edges": [-6.0000, -0.5519, -0.2713, -0.1369, -0.0625, 0.0000, 0.0985, 0.2204, 0.3771,
+                  0.5783, 0.8594, 1.2036, 1.5790, 2.0849, 2.7734, 8.0000],
+        "centers": [-1.3392, -0.3901, -0.1962, -0.0981, -0.0313, 0.0443, 0.1586, 0.2957, 0.4738,
+                    0.7119, 1.0248, 1.3830, 1.8268, 2.4077, 3.7751],
+    },
+}
+
+
+def dist_bins(scheme: str, lo: float, hi: float, n_classes: int):
+    """Return (edges, centers) for a distogram bin scheme.
+      "uniform": edges = linspace(lo,hi,n_classes+1), centers = bin midpoints  (edges=None sentinel
+                 for the loss so it keeps the fast floor-binning path).
+      "nu24"/"nu15": the hardcoded non-uniform arrays above (edges is a real list -> bucketize path).
+    Returns edges as None for uniform (loss uses lo/hi floor), else a list of len n_classes+1."""
+    if scheme == "uniform":
+        w = (hi - lo) / n_classes
+        centers = [lo + (i + 0.5) * w for i in range(n_classes)]
+        return None, centers
+    s = DIST_BIN_SCHEMES[scheme]
+    assert len(s["edges"]) - 1 == n_classes == len(s["centers"]), \
+        f"bin_scheme={scheme} has {len(s['edges'])-1} bins but n_classes={n_classes}"
+    return list(s["edges"]), list(s["centers"])
+
 THREE_TO_ONE = {
     "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
     "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
@@ -664,6 +705,12 @@ class DataCfg:
                                         # reg data path (graphs_reg continuous ΔΔG, binned in the loss).
     dist_lo: float = -4.0               # distribution mode: lower edge of the ΔΔG bin range (kcal/mol)
     dist_hi: float = 8.0                # distribution mode: upper edge of the ΔΔG bin range (kcal/mol)
+    bin_scheme: str = "uniform"         # distribution mode bin layout: "uniform" (n_classes bins on
+                                        # [dist_lo,dist_hi]) or a NON-UNIFORM equal-frequency scheme
+                                        # {"nu24","nu15"} (config.DIST_BIN_SCHEMES; 0 = hard edge,
+                                        # wide stab bins for class balance). n_classes must match the
+                                        # scheme's bin count (nu24->24, nu15->15). Works with
+                                        # train.loss in {distribution_ce, distribution_emd}.
     label_source: str = "foldx"         # reg-mode TRAIN label source (full set in _ENUMS). Points:
                                         # foldx/baddg/promptddg/modelpred/modelpred_self, mean, gls; mixes: foldx+gp,
                                         # foldx+baddg[+promptddg[+p1pred[+rde]]] (the +p1pred 4-mix = current DEFAULT).
@@ -792,6 +839,13 @@ class TrainCfg:
     # cells, randomly drop non-stab labeled cells so stab cells reach >= stab_subsample_frac of each
     # complex's retained labels (no-op if a complex is already above). Re-drawn every epoch.
     stab_subsample_frac: float = 0.0    # 0 = off; target stab fraction per complex (e.g. 0.10/0.20/0.30)
+    # --- STAB-TAIL RANKING aux loss (egnn.losses.masked_stab_rank_loss): per-complex pairwise margin
+    # that pushes true strong-stabilizers' tail-mass P[ΔΔG<thresh] above non-stabilizers' -> directly
+    # targets EF@top-p% while distribution_ce keeps bulk. distribution mode only; added via aux_loss_fn.
+    stab_rank_weight: float = 0.0       # 0 = off; λ scaling the stab-tail ranking term added to the loss
+    stab_rank_thresh: float = -0.5      # stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
+    stab_rank_margin: float = 0.1       # margin in the softplus(margin-(s_pos-s_neg)) pairwise term
+    stab_rank_neg_cap: int = 20         # hardest-negatives per complex (highest tail-mass non-stabilizers)
     stab_subsample_thresh: float = -0.85
     # --- auxiliary LISTWISE (ListMLE) ranking loss: per-complex ΔΔG-order learning. Counters the
     # absolute-fit Huber/CE loss mis-ranking the rare STABILIZING tail. Requires a continuous-ΔΔG
@@ -855,6 +909,16 @@ class TrainCfg:
     # --- meta-learning example reweighting (Ren et al. 2018) ---
     use_metalearn: bool = True          # DEFAULT = L2RW meta-learning (reweight FoldX train by DMS-val
                                         # loss). SGN (use_sgn) and plain are opt-in; set false to disable.
+    teacher_mixture: bool = False       # replace the stochastic 4-mix SWITCHING with ONE combined label:
+                                        # each cell's target = MEAN over the 4 teachers' soft-bin distograms
+                                        # (E_t[CE(p,softbin(y_t))] = CE(p, mean_t softbin(y_t)), i.e. the
+                                        # de-randomised switching target). Reuses the crowd teacher loading
+                                        # (y_multi); trains via masked_distribution_ce_target. Requires
+                                        # label_source=foldx+baddg+promptddg+p1pred + label_mode=distribution
+                                        # + use_metalearn=false + model.use_crowd_layer=false.
+    mixture_align: bool = True          # teacher_mixture: scale-align each teacher (z-score -> FoldX moments,
+                                        # teacher_align_moments.json) before soft-binning (else raw). Aligned
+                                        # = fair equal-weight combine; raw = faithful de-randomisation.
     meta_lr: float = 1e-3               # virtual SGD step size alpha (~ train.lr)
     meta_val_batch: int = 0             # 0 = full DMS set every step; >0 = sample K complexes
     meta_val_source: str = "dms"        # {"dms","skempi","dms+skempi"} reweighting target;
@@ -882,9 +946,29 @@ class TrainCfg:
     meta_fold: int = 0                  # which fold index is the TEST set (0..meta_n_folds-1)
     meta_weight_mode: str = "l2rw"      # {"l2rw"=clamp(>=0)+L1 (Ren2018), "softmax"=soft, no hard 0s}
     meta_temp: float = 1.0              # softmax temperature on standardized -grad_eps (higher=softer)
-    meta_method: str = "l2rw"           # {"l2rw"(Ren 2018), "mwnet"(Shu 2019 Meta-Weight-Net)}
+    meta_method: str = "l2rw"           # {"l2rw"(Ren 2018), "mwnet"(Shu 2019 Meta-Weight-Net),
+                                        #  "ieg"(Zhang 2020, re-weight + re-label; see below)}
     meta_wnet_hidden: int = 100         # MW-Net hidden units (1-layer MLP)
     meta_wnet_lr: float = 1e-3          # MW-Net (Theta) optimizer lr (beta)
+    # --- IEG (Zhang et al. CVPR 2020, "Distilling Effective Supervision from Severe Label Noise"):
+    # meta re-WEIGHT (omega) + meta re-LABEL (lambda) on the distribution head. Augmentation-consistency
+    # pseudo-labels g(x) let noisy 4-mix cells be RE-LABELED (kept, corrected toward the DMS+SKEMPI probe)
+    # instead of only zero-weighted -- targets the L2RW strong-stab-tail collapse. meta_method="ieg";
+    # requires label_mode=distribution + a DMS meta-val. See metalearn.ieg_step. ---
+    ieg_aug_coord_sigma: float = 0.3    # Angstrom std of CA-coordinate (pos) Gaussian jitter per aug view
+    ieg_n_aug: int = 2                  # K augmentation views for pseudo-label g(x) + KL consistency
+    ieg_temp: float = 0.5               # temperature sharpening of g(x) (1.0 = off)
+    ieg_consistency_weight: float = 1.0 # k: weight of the KL augmentation-consistency loss
+    ieg_lambda_init: float = 0.9        # lambda0: re-label init (0.9 = lean to original 4-mix label)
+    ieg_relabel_unit: str = "entry"     # lambda granularity {"entry"(per (residue,AA) cell),"node","complex"}
+    ieg_warmup_epochs: int = 5          # epochs of standard (no-meta) distribution-CE before IEG kicks in
+    # v2 (eq.9) protein-safe MANIFOLD mixup: interpolate EGNN node embeddings h (NOT raw coords/seq --
+    # avoids structure distortion), pooled probe(clean)+train, convex-combo-of-losses CE. Added to the
+    # ieg_step loss as w_mix*L_mix. See metalearn.ieg_step / plan section 7.
+    ieg_use_mixup: bool = False         # enable v2 manifold mixup (off = v1)
+    ieg_mixup_alpha: float = 0.2        # Beta(alpha,alpha) mixing coefficient (PDF: 0.2-0.4)
+    ieg_mixup_weight: float = 1.0       # w_mix: weight of the manifold-mixup loss term
+    ieg_mixup_probe_k: int = 4          # # probe complexes sampled/step to pool with train (0 = train-only)
     # --- per-step reference-shift AUGMENTATION of the DMS meta-val (metaval_refshift.py) ---
     # Each step, re-reference <=cap residues/CDR (>=4.5A apart, widest mutant-ddG spread, band-feasible)
     # to a fresh new "WT" drawn from {measured non-WT mutant : mult*KD_wt < KD < kd_max} with
@@ -1009,11 +1093,12 @@ _ENUMS = {
     "data.train_source": {"foldx", "skempi", "dms", "dms+skempi"},
     "data.test_source": {"dms", "sbe"},
     "data.label_mode": {"ord3", "bin0", "ord3dms", "reg", "distribution"},
+    "data.bin_scheme": {"uniform", "nu24", "nu15"},
     "data.label_source": {"foldx", "baddg", "promptddg", "modelpred", "modelpred_self", "foldx+gp",
                           "foldx+baddg", "foldx+baddg+promptddg",
                           "foldx+baddg+promptddg+p1pred", "foldx+baddg+promptddg+p1pred+rde",
                           "mean", "gls"},
-    "train.loss": {"emd", "focal", "huber", "distribution_ce"},
+    "train.loss": {"emd", "focal", "huber", "distribution_ce", "distribution_emd"},
     "train.ranking_loss_type": {"listmle", "listnet"},
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "auroc_stab", "mean_auroc",
                             "spearman", "enrich"},
@@ -1021,7 +1106,8 @@ _ENUMS = {
     "train.meta_weight_unit": {"complex", "entry"},
     "train.meta_val_source": {"dms", "skempi", "dms+skempi"},
     "train.meta_weight_mode": {"l2rw", "softmax"},
-    "train.meta_method": {"l2rw", "mwnet"},
+    "train.meta_method": {"l2rw", "mwnet", "ieg"},
+    "train.ieg_relabel_unit": {"entry", "node", "complex"},
     "train.select_on": {"val", "test"},
     "model.atom_pool": {"attn", "mean"},
     "model.crowd_transform": {"S", "B", "SB"},

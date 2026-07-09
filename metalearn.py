@@ -34,6 +34,10 @@ from collections import defaultdict
 from torch.func import functional_call
 from torch.nn.utils import clip_grad_norm_
 
+from egnn.losses import (soft_bin_target, masked_distribution_ce_target, sharpen,
+                         scatter_valid_to_dense)
+import config as C
+
 
 class BalancedCellSampler:
     """Per-step, class-balanced re-sampling of which (node, target-AA) cells of a FIXED
@@ -332,3 +336,206 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, al
     w_mean = float(w.mean())
     w_frac_zero = float((w == 0).float().mean())
     return float(l_hat.detach()), w_mean, w_frac_zero
+
+
+# ============================================================================================
+# IEG (Zhang et al. CVPR 2020, "Distilling Effective Supervision from Severe Label Noise")
+# ============================================================================================
+def ieg_augment_batch(b: dict, sigma: float) -> dict:
+    """Return a shallow copy of the batch with CA coordinates (`pos`) Gaussian-jittered by `sigma`
+    (Angstrom). Everything else (edge_index, edge_attr, if_bound/if_unbound, aa_idx, side, ...) is
+    shared unchanged -- the EGNN recomputes per-edge dist2 from `pos` each forward, so jittering pos
+    alone perturbs the messages (a stochastic augmentation) WITHOUT rebuilding the graph or re-running
+    the MPNN inverse-folding features. sigma<=0 returns the batch unchanged (no-op)."""
+    if sigma <= 0.0:
+        return b
+    aug = dict(b)
+    aug["pos"] = b["pos"] + sigma * torch.randn_like(b["pos"])
+    return aug
+
+
+def _cell_unit_ids(unit: str, eff_mask: torch.Tensor, batch_vec: torch.Tensor):
+    """Per-valid-cell unit id [M] and unit count U, for granularity {entry, node, complex}, in the
+    SAME flattened valid order as entry_graph_ids / the masked losses. "entry" = one unit per
+    (residue,target-AA) cell; "node" = per residue; "complex" = per antibody-antigen graph."""
+    if unit == "complex":
+        return entry_graph_ids(eff_mask, batch_vec), int(batch_vec.max().item()) + 1
+    if eff_mask.dim() == 2:
+        n, t = eff_mask.shape
+        valid = eff_mask.reshape(-1).bool()
+        if unit == "node":
+            nid = torch.arange(n, device=eff_mask.device).view(n, 1).expand(n, t).reshape(-1)[valid]
+            return nid, n
+        m = int(valid.sum().item())                                     # entry
+        return torch.arange(m, device=eff_mask.device), m
+    valid = eff_mask.bool()                                             # 1-D mask fallback
+    if unit == "node":
+        return torch.arange(eff_mask.numel(), device=eff_mask.device)[valid], eff_mask.numel()
+    m = int(valid.sum().item())
+    return torch.arange(m, device=eff_mask.device), m
+
+
+def _ieg_head_logits(model, h):
+    """Apply the model head to node embeddings h -> [N, n_targets, n_classes], matching the standard
+    (non pool_readout) EGNN.forward path. Used by v2 manifold mixup, which mixes h then re-heads."""
+    lg = model.head(h).view(-1, model.n_targets, model.n_classes)
+    if getattr(model, "lws", False):
+        lg = lg * model.lws_scale
+    return lg
+
+
+def ieg_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, alpha,
+             clip: float = 5.0, val_alpha="train", mixup_probe=None):
+    """One IEG training step on the DISTRIBUTION head: meta re-WEIGHT (omega) + meta re-LABEL
+    (lambda) with augmentation-consistency pseudo-labels. Generalises reweight_step by adding a
+    second meta-variable lambda that, per unit, chooses between the original (4-mix) soft-bin label
+    and the model's own augmentation-averaged pseudo-label g(x) -- so noisy cells are RE-LABELED
+    (kept, corrected toward the clean DMS+SKEMPI probe) instead of only zero-weighted.
+
+    Performs the real AdamW update in place; returns (loss_value, w_mean, lambda_keep_frac) or None
+    if the train batch has no labelled cells. Requires label_mode=distribution (distribution_ce loss,
+    so `loss_fn` and `model` output per-cell bin logits [N,T,d]). Raises on non-finite loss.
+
+    Key correctness note vs reweight_step's eps=0 trick: omega is initialised to 1/U_w (NONZERO) so
+    the virtual update depends on lambda (via the mixed label) and lambda gets a meta-gradient; with
+    omega==0 the lookahead update would be 0 and d L_p / d lambda would vanish."""
+    params = dict(model.named_parameters())
+    gamma = cfg.train.gamma
+    meta_lr = cfg.train.meta_lr
+    lo, hi = float(cfg.data.dist_lo), float(cfg.data.dist_hi)
+    # non-uniform bin scheme: the IEG soft-bin re-label targets must live on the SAME bins the head
+    # predicts over (else uniform soft-bin mismatches the nu24/nu15 head). None -> uniform (unchanged).
+    _edges, _centers = C.dist_bins(cfg.data.bin_scheme, lo, hi, int(cfg.model.n_classes))
+    sbt_cen = _centers if _edges is not None else None
+    lam0 = float(cfg.train.ieg_lambda_init)
+    if val_alpha == "train":
+        val_alpha = alpha
+
+    mixup_on = bool(cfg.train.ieg_use_mixup)
+    if mixup_on and getattr(model, "pool_readout", None):
+        raise ValueError("IEG manifold mixup is not supported with model.pool_readout")
+
+    valid_flat = eff_mask.reshape(-1).bool()
+    if int(valid_flat.sum()) == 0:
+        return None                                                     # nothing labelled this step
+
+    # 0) forwards: clean (grad) + K augmentation views (grad kept for KL). softmax over d bins.
+    #    When mixup is on, split encode/head so the node embeddings h_t can be re-used for manifold mixup.
+    if mixup_on:
+        h_t = model.encode(b)                                           # [Nt, dim]
+        logits_f = _ieg_head_logits(model, h_t)                         # == model(b) (standard head path)
+    else:
+        h_t = None
+        logits_f = model(b)                                             # [N,T,d]
+    d = logits_f.shape[-1]
+    n_aug = int(cfg.train.ieg_n_aug)
+    aug_logits = [model(ieg_augment_batch(b, float(cfg.train.ieg_aug_coord_sigma)))
+                  for _ in range(n_aug)]
+
+    def _valid_probs(lg):
+        return F.softmax(lg.reshape(-1, d)[valid_flat], dim=-1)         # [M,d] valid-cell softmax
+    p_clean = _valid_probs(logits_f)                                    # [M,d] (grad; also KL ref)
+    p_views = [p_clean] + [_valid_probs(a) for a in aug_logits]
+    g = sharpen(torch.stack(p_views, 0).mean(0), float(cfg.train.ieg_temp)).detach()   # [M,d] g(x)
+    y_dist = soft_bin_target(b["y"], eff_mask, lo, hi, d, centers=sbt_cen).detach()       # [M,d] label
+
+    # 1) meta variables: omega0 = 1/U_w (NONZERO), lambda0 (lean to original label). Build mixed
+    #    label P(lambda) and its per-cell CE, then the per-omega-unit mean -> lookahead loss.
+    w_uid, U_w = _cell_unit_ids(cfg.train.meta_weight_unit, eff_mask, b["batch"])
+    l_uid, U_l = _cell_unit_ids(cfg.train.ieg_relabel_unit, eff_mask, b["batch"])
+    w = torch.full((U_w,), 1.0 / U_w, device=logits_f.device, requires_grad=True)
+    lam = torch.full((U_l,), lam0, device=logits_f.device, requires_grad=True)
+    lam_cell = lam[l_uid].unsqueeze(1)                                  # [M,1]
+    P = lam_cell * y_dist + (1.0 - lam_cell) * g                        # mixed label P(lambda) [M,d]
+    c = masked_distribution_ce_target(logits_f, P, eff_mask, reduction="none")   # [M] per-cell CE
+    base_w = _per_graph_mean(c, w_uid, U_w)                             # [U_w] per-omega-unit mean CE
+    lookahead = (w * base_w).sum()                                      # depends on BOTH omega & lambda
+
+    # 2) virtual SGD step on trainable params (create_graph for the second-order term)
+    tr_names = [n for n, p in params.items() if p.requires_grad]
+    grads = torch.autograd.grad(lookahead, [params[n] for n in tr_names],
+                                create_graph=True, allow_unused=True)
+    gmap = dict(zip(tr_names, grads))
+    theta_hat = {n: (p - meta_lr * gmap[n] if gmap.get(n) is not None else p)
+                 for n, p in params.items()}
+
+    # 3) clean probe loss (DMS+SKEMPI) under the virtual params (dropout off)
+    was_training = model.training
+    model.eval()
+    try:
+        logits_v = functional_call(model, theta_hat, (val_batch,))
+        l_val = loss_fn(logits_v, val_batch["y"], val_mask, gamma=gamma, alpha=val_alpha)
+    finally:
+        if was_training:
+            model.train()
+
+    # 4) meta-gradients -> omega* (re-weight) and lambda* (re-label; rectified sign -> binary)
+    g_w, g_lam = torch.autograd.grad(l_val, [w, lam], retain_graph=True)
+    if getattr(cfg.train, "meta_weight_mode", "l2rw") == "softmax":
+        gg = -g_w
+        gg = (gg - gg.mean()) / (gg.std() + 1e-8)
+        w_star = torch.softmax(gg / max(float(cfg.train.meta_temp), 1e-6), dim=0)
+    else:                                                              # Ren2018: clamp(omega0 - grad)+L1
+        w_tilde = (1.0 / U_w - g_w).clamp(min=0.0)
+        denom = w_tilde.sum()
+        w_star = (w_tilde / denom) if float(denom) > 0.0 else w_tilde
+    lam_star = (-g_lam > 0).float()                                    # [U_l] 1=keep original, 0=relabel
+
+    # 5) supervised losses on the REAL params (reuse logits_f; all targets/weights detached).
+    #    L_lam*: uniform weight omega0 with the CORRECTED label y*  (eq.8 first term).
+    #    L_w*:   meta weight omega* with the lambda0-mixed label P0  (eq.8 second term).
+    lam_star_cell = lam_star[l_uid].unsqueeze(1).detach()              # [M,1] binary
+    y_star = (lam_star_cell * y_dist + (1.0 - lam_star_cell) * g).detach()          # [M,d]
+    P0 = (lam0 * y_dist + (1.0 - lam0) * g).detach()                                # [M,d]
+    c_lam = masked_distribution_ce_target(logits_f, y_star, eff_mask, reduction="none")   # [M]
+    c_w = masked_distribution_ce_target(logits_f, P0, eff_mask, reduction="none")         # [M]
+    base_lam = _per_graph_mean(c_lam, w_uid, U_w)                       # [U_w]
+    base_0 = _per_graph_mean(c_w, w_uid, U_w)                           # [U_w]
+    L_lam = base_lam.mean()                                             # omega0=1/U_w uniform -> mean
+    L_w = (w_star.detach() * base_0).sum()                             # omega* sums to 1 -> weighted mean
+    net = 0.5 * (L_lam + L_w)
+
+    # 6) KL augmentation-consistency (eq.4): KL(stopgrad p_clean || p_aug), mean over aug views
+    kl = logits_f.new_zeros(())
+    k_cons = float(cfg.train.ieg_consistency_weight)
+    if aug_logits and k_cons > 0.0:
+        p_ref = p_clean.detach()                                       # [M,d]
+        logp_ref = p_ref.clamp_min(1e-8).log()
+        for a in aug_logits:
+            logp_a = F.log_softmax(a.reshape(-1, d)[valid_flat], dim=-1)
+            kl = kl + (p_ref * (logp_ref - logp_a)).sum(-1).mean()
+        kl = kl / len(aug_logits)
+    loss = net + k_cons * kl
+
+    # 7) v2 (eq.9) protein-safe MANIFOLD mixup: interpolate node embeddings h (NOT raw coords/seq), pooled
+    #    probe(clean)+train, convex-combo-of-losses CE. Train nodes carry the RE-LABELED target y*; probe
+    #    nodes carry the real-ΔΔG soft-bin target. All targets detached (grad flows via head(H_mix)->encode).
+    if mixup_on:
+        Y = scatter_valid_to_dense(y_star, eff_mask, d)                 # [Nt,T,d] re-labeled train target
+        H, M = h_t, eff_mask
+        if mixup_probe is not None and int(cfg.train.ieg_mixup_probe_k) > 0:
+            b_p, mask_p = mixup_probe
+            h_p = model.encode(b_p)                                     # [Np, dim]
+            yp = soft_bin_target(b_p["y"], mask_p, lo, hi, d, centers=sbt_cen).detach()  # [Mp,d] real-ΔΔG soft-bin
+            Y = torch.cat([Y, scatter_valid_to_dense(yp, mask_p, d)], 0)
+            H = torch.cat([h_t, h_p], 0)
+            M = torch.cat([eff_mask, mask_p], 0)
+        a_mix = max(float(cfg.train.ieg_mixup_alpha), 1e-3)
+        lam_mix = float(torch.distributions.Beta(torch.tensor(a_mix), torch.tensor(a_mix)).sample())
+        perm = torch.randperm(H.shape[0], device=H.device)
+        logits_mix = _ieg_head_logits(model, lam_mix * H + (1.0 - lam_mix) * H[perm])   # [N,T,d]
+        mb = M.reshape(-1).bool()
+        mpb = M[perm].reshape(-1).bool()
+        l_mix = (lam_mix * masked_distribution_ce_target(logits_mix, Y.reshape(-1, d)[mb], M)
+                 + (1.0 - lam_mix) * masked_distribution_ce_target(
+                     logits_mix, Y[perm].reshape(-1, d)[mpb], M[perm]))
+        loss = loss + float(cfg.train.ieg_mixup_weight) * l_mix
+
+    if not torch.isfinite(loss):
+        raise RuntimeError(
+            f"non-finite IEG loss ({float(loss)}); aborting (cids in batch: {b['cids'][:8]})")
+    opt.zero_grad()
+    loss.backward()
+    clip_grad_norm_(model.parameters(), clip)
+    opt.step()
+    return float(loss.detach()), float(w_star.mean()), float(lam_star.mean())

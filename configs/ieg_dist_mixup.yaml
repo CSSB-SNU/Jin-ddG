@@ -1,0 +1,84 @@
+# IEG v2 = ieg_dist.yaml + protein-safe MANIFOLD MIXUP (eq.9).
+#
+# On top of IEG re-weight + re-label (v1), turn on the eq.9 mixup as a MANIFOLD mixup: interpolate
+# EGNN node embeddings h (dim=128, SAME per node regardless of complex size -- mixing is node-level, so
+# no graph-alignment / dimension-mismatch issue) between a POOLED set of probe(clean DMS+SKEMPI) + train
+# nodes, with convex-combo-of-losses CE (train nodes use the re-labeled y*, probe nodes use real ΔΔG).
+# Raw coord/seq interpolation is avoided (would distort structure). Added to the ieg_step loss as
+# w_mix * L_mix.
+#
+# Warm-started (fine-tune) from the default fold checkpoint, same as v1 (set per fold in the sbatch).
+# epochs bumped to 40 to give the mixup regularizer runway (v1 e* was very early at ~2).
+#   sbatch --array=0-4 -o runs/ieg_dist_mixup_cv_f%a.log scripts/sbatch_ieg_dist_mixup.sh
+data:
+  mutation_mode: all
+  label_mode: distribution
+  label_source: foldx+baddg+promptddg+p1pred   # 4-mix pseudo-labels (default recipe)
+  train_source: foldx
+  dist_lo: -4.0
+  dist_hi: 8.0
+  test_source: dms
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 32
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: false          # default = NO ESM node features
+  use_if: true            # ProteinMPNN inverse-folding logit ...
+  if_unbound: true        # ... BOTH bound & unbound
+
+train:
+  epochs: 40                  # v2: more runway for the mixup regularizer (v1 e* ~2)
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: distribution_ce
+  gamma: 0.0
+  alpha: false
+  alpha_power: 0.5
+  select_metric: spearman
+  select_on: test
+  patience: 1000
+  save_epoch_ckpts: false     # OOF: override with --set train.save_epoch_ckpts=true, aggregate e*, prune
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  init_ckpt: ""               # WARM-START: set PER FOLD in the sbatch to fbpp_ifbu_noesm_cv_f{f}/ep24.pt
+  # --- IEG meta step (guided by real DMS+SKEMPI ΔΔG) ---
+  use_metalearn: true
+  meta_method: ieg
+  meta_lr: 1.0e-3
+  meta_val_batch: 0
+  meta_val_source: dms+skempi
+  meta_val_skempi_abag: false
+  meta_val_alpha: false
+  meta_weight_unit: complex
+  meta_weight_mode: softmax
+  ieg_aug_coord_sigma: 0.3
+  ieg_n_aug: 2
+  ieg_temp: 0.5
+  ieg_consistency_weight: 1.0
+  ieg_lambda_init: 0.9
+  ieg_relabel_unit: entry
+  ieg_warmup_epochs: 0        # warm-started -> IEG (incl. mixup) from step 0
+  # --- v2 manifold mixup (eq.9) ---
+  ieg_use_mixup: true
+  ieg_mixup_alpha: 0.2        # Beta(a,a) (PDF 0.2-0.4)
+  ieg_mixup_weight: 1.0       # w_mix (IEG p=5 is image-scale; sweep from 1)
+  ieg_mixup_probe_k: 4        # probe complexes pooled with train per step (0 = train-only)
+  cv_folds: 5
+  cv_fold: 0
+
+eval:
+  split: both
+
+wandb:
+  enabled: true
+  project: egnn-ddg-dms
+  mode: online

@@ -23,6 +23,7 @@ scikit-learn = "*"       # f1 / confusion matrix / roc_auc metrics
 tqdm = "*"
 pyyaml = "*"             # YAML run configs
 matplotlib = "*"         # correlation / result plots
+easydict = ">=1.13,<2"
 
 [tasks]
 # All of these must be launched THROUGH SLURM, e.g.:

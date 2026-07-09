@@ -96,6 +96,7 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     reg_pred, reg_true = [], []                       # continuous (reg only)
     cls_score, cls_ddg = [], []                       # ord3: P[destab]-P[stab] vs continuous ΔΔG
     per_ab = defaultdict(lambda: {"t": [], "p": []})
+    per_ab_cont = defaultdict(lambda: {"p": [], "t": []})   # reg/dist: per-antibody continuous (pred,true) ΔΔG
     per_tgt = defaultdict(lambda: {"t": [], "p": []})
     # dist-only: per-target (per-cid) stab-enrichment inputs -- true ΔΔG + FULL ΔΔG bin distribution
     # (so EF@ratio% can be computed at MULTIPLE tail thresholds, e.g. -0.5 and -1.0, from one pass)
@@ -131,10 +132,12 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         dist_prob = None
         if dist is not None:                         # [N,20,d] bin logits -> expected ΔΔG [N,20]
             dist_prob = F.softmax(out, dim=-1).cpu()  # keep full bin distribution for tail-mass
-            if centers is None:
+            _cen = dist[2] if len(dist) > 2 else None    # non-uniform bin centers (per-bin means) or None
+            if centers is None:                          # NON-UNIFORM: use given centers; else uniform grid
                 nb = dist_prob.shape[-1]
-                centers = dist[0] + (np.arange(nb) + 0.5) * (dist[1] - dist[0]) / nb
-            out = expected_ddg_from_logits(out, dist[0], dist[1])
+                centers = (np.asarray(_cen, dtype=float) if _cen is not None
+                           else dist[0] + (np.arange(nb) + 0.5) * (dist[1] - dist[0]) / nb)
+            out = expected_ddg_from_logits(out, dist[0], dist[1], centers=_cen)
         grid = out.reshape(out.shape[0], out.shape[1]).cpu() if reg else None   # [N,20] ddG
         prob = None if reg else F.softmax(out, dim=-1).cpu()                     # [N,20,C]
         for e in labs:
@@ -152,6 +155,7 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
                 pcls = C.ddg_to_class(pv, lo=C.DDG_LO_DMS, hi=C.DDG_HI_DMS)
                 reg_pred.append(pv); reg_true.append(tv)
                 y_true.append(tcls); y_pred.append(pcls)
+                per_ab_cont[e["antibody"]]["p"].append(pv); per_ab_cont[e["antibody"]]["t"].append(tv)
                 per_ab[e["antibody"]]["t"].append(tcls); per_ab[e["antibody"]]["p"].append(pcls)
                 per_tgt[mt]["t"].append(tcls); per_tgt[mt]["p"].append(pcls)
                 if dist_prob is not None:            # full ΔΔG bin distribution -> multi-threshold tail-mass EF
@@ -179,6 +183,14 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
             sp = (spearmanr(cls_score, cls_ddg).correlation
                   if len(cls_ddg) > 2 and np.std(cls_score) > 0 else float("nan"))
             m["spearman"] = float(sp) if sp == sp else float("nan")
+    # AVG per-antibody Spearman (reg/dist): mean over antibodies of spearman(pred ΔΔG, true ΔΔG)
+    # [[judge-by-average-spearman]]. Complements the pooled m["spearman"]; nan if <2 valid antibodies.
+    if per_ab_cont:
+        from scipy.stats import spearmanr as _spr
+        _sps = [_spr(v["p"], v["t"]).correlation for v in per_ab_cont.values()
+                if len(v["t"]) >= 4 and np.std(v["p"]) > 0]
+        _sps = [s for s in _sps if s == s]
+        m["avg_spearman"] = float(np.mean(_sps)) if _sps else float("nan")
     m["cids"] = used_cids
     m["per_antibody"] = {
         ab: {"n": len(v["t"]),
@@ -208,8 +220,10 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
                 order = np.argsort(-tail, kind="stable")      # most-stabilizing tail-mass first
                 efs.append(float((ddg[order][:k] < T).mean() / base))
             return efs
-        # tracked EVERY epoch: EF@ratio% at the two stabilizing thresholds the user watches
-        for T, key in ((-0.5, "05"), (-1.0, "10")):
+        # tracked EVERY epoch: EF@ratio% at the stabilizing thresholds the user watches. -0.55 is the
+        # nu24/nu15 strong-stab bin-0 edge -> the class-balance comparison threshold (true ΔΔG<-0.55 =
+        # bin 0; ranked by P[ΔΔG<-0.55], same hit definition across uniform/nu24/nu15 for a fair EF).
+        for T, key in ((-0.5, "05"), (-1.0, "10"), (-0.55, "055")):
             efs = _ef_at(T)
             m[f"enrich_ef10_{key}"] = float(np.mean(efs)) if efs else float("nan")
             m[f"enrich_n_{key}"] = len(efs)

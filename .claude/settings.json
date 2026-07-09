@@ -2,7 +2,11 @@
   "permissions": {
     "allow": [
       "Bash(srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=32G -t 60 -J oofCrowd pixi run --manifest-path /home/psh/MetaLearning/pixi.toml python -u scratch_oof_epoch_curves.py crowd_sb_cv_f 60)",
-      "Bash(SSHPASS='dasanDASAN!Q@W#E' expect /tmp/claude-1038/-home-psh-MetaLearning/435b23a7-fac4-41ae-b21f-d65ebeaeb306/scratchpad/biossh.exp ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 7777 psh@147.47.210.99 'echo \"=== shard0 log ===\"; grep -vE \"^$\" /home/psh/foldx_multimut/logs/fxmm_s0.log 2>/dev/null | tail -5; echo \"=== out CSV rows ===\"; for s in 0 1 2 3 4 5 6 7 8; do f=/home/psh/foldx_multimut/out/foldx_multi.s$s.csv; if [ -f $f ]; then echo \"s$s: $\\(\\($\\(wc -l < $f\\)-1\\)\\) rows\"; else echo \"s$s: \\(none yet\\)\"; fi; done')"
+      "Bash(SSHPASS='dasanDASAN!Q@W#E' expect /tmp/claude-1038/-home-psh-MetaLearning/435b23a7-fac4-41ae-b21f-d65ebeaeb306/scratchpad/biossh.exp ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 7777 psh@147.47.210.99 'echo \"=== shard0 log ===\"; grep -vE \"^$\" /home/psh/foldx_multimut/logs/fxmm_s0.log 2>/dev/null | tail -5; echo \"=== out CSV rows ===\"; for s in 0 1 2 3 4 5 6 7 8; do f=/home/psh/foldx_multimut/out/foldx_multi.s$s.csv; if [ -f $f ]; then echo \"s$s: $\\(\\($\\(wc -l < $f\\)-1\\)\\) rows\"; else echo \"s$s: \\(none yet\\)\"; fi; done')",
+      "Bash(srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=32G -t 40 --export=ALL,OOF_OUTDIR=figures/ieg pixi run --manifest-path /home/psh/MetaLearning/pixi.toml python -u /home/psh/MetaLearning/analysis/scratch_oof_epoch_curves.py ieg_dist_cv_f 20)",
+      "Bash(squeue -u psh -n mlbnieg -o \"%.16i %.8T %.20R\")",
+      "Bash(sinfo -p gpu -o \"%.12n %.6t %.20G %.30C %e\")",
+      "Bash(scontrol show *)"
     ]
   }
 }

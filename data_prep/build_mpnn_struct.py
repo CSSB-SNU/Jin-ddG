@@ -34,12 +34,16 @@ from pathlib import Path
 
 import torch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # repo root importable when run by path
 import config as C
 
 # BA-DDG training package (parser + transforms) -- same path bench.predict_ba uses.
 _REPO = C.HERE / "bench" / "repos" / "BA-DDG" / "training"
 sys.path.insert(0, str(_REPO))
 from Bio.PDB.PDBParser import PDBParser                              # noqa: E402
+import Bio.PDB.Polypeptide as _pp                                    # noqa: E402
+if not hasattr(_pp, "three_to_one"):        # Biopython>=1.80 removed it; BA-DDG parsers still import it
+    _pp.three_to_one = lambda r: _pp.protein_letters_3to1[r]         # KeyError on non-standard (caller catches)
 from common_utils.protein.parsers import parse_biopython_structure  # noqa: E402
 from common_utils.transforms import get_transform                   # noqa: E402
 
@@ -74,8 +78,9 @@ def target_cids() -> list[str]:
     return sorted(c for c in cids if c not in excl)
 
 
-def build_one(cid: str) -> dict | None:
-    pdb = resolve_pdb(cid)                                  # FoldX-cleaned PDB (or local label_seq PDB)
+def build_one(cid: str, gp_pdb_dir=None) -> dict | None:
+    # general_protein: read GP_COMPLEX_DIR/<cid>.pdb directly (resolve_pdb only knows SAbDab/FoldX cids)
+    pdb = (gp_pdb_dir / f"{cid}.pdb") if gp_pdb_dir is not None else resolve_pdb(cid)
     model = PDBParser(QUIET=True).get_structure(cid, str(pdb))[0]
     data, seq_map = parse_biopython_structure(model)       # ALL chains -> full complex context
     if data is None:
@@ -93,13 +98,13 @@ def build_one(cid: str) -> dict | None:
 def _worker(arg: tuple) -> tuple:
     """Pool worker: build+save one cid (skip if present). Returns (cid, status, info).
     torch threads pinned to 1 -- we parallelise at the PROCESS level (one parse per core)."""
-    cid, force = arg
+    cid, force, gp_pdb_dir = arg
     torch.set_num_threads(1)
     out = C.mpnn_struct_path(cid)
     if out.exists() and not force:
         return (cid, "skip", "")
     try:
-        rec = build_one(cid)
+        rec = build_one(cid, gp_pdb_dir)
         if rec is None:
             return (cid, "fail", "parser returned None")
         torch.save(rec, out)
@@ -114,18 +119,26 @@ def main() -> int:
     ap.add_argument("--shard", default=None, help="'i/N': build cids[i::N] (multi-process)")
     ap.add_argument("--procs", type=int, default=1,
                     help=">1: parse cids in parallel with a multiprocessing pool of N workers")
+    ap.add_argument("--source", choices=["sabdab", "general_protein"], default="sabdab",
+                    help="general_protein: build the 41k gp dimers from GP_COMPLEX_DIR pdbs "
+                         "(cids from GP_GRAPH_CACHE), written to the same MPNN_STRUCT_CACHE (cids disjoint)")
     a = ap.parse_args()
 
     C.MPNN_STRUCT_CACHE.mkdir(parents=True, exist_ok=True)
-    cids = target_cids()
+    if a.source == "general_protein":
+        cids = sorted(p.stem for p in C.GP_GRAPH_CACHE.glob("*.pt"))
+        gp_pdb_dir = C.GP_COMPLEX_DIR
+    else:
+        cids = target_cids()
+        gp_pdb_dir = None
     if a.shard:
         i, n = (int(x) for x in a.shard.split("/"))
         cids = cids[i::n]
-    print(f"[mpnn-struct] {len(cids)} cids -> {C.MPNN_STRUCT_CACHE}"
+    print(f"[mpnn-struct] source={a.source} {len(cids)} cids -> {C.MPNN_STRUCT_CACHE}"
           f"{f' (shard {a.shard})' if a.shard else ''} | procs={a.procs}", flush=True)
 
     n_done = n_skip = n_fail = 0
-    args = [(cid, a.force) for cid in cids]
+    args = [(cid, a.force, gp_pdb_dir) for cid in cids]
     if a.procs > 1:
         with mp.Pool(a.procs) as pool:
             for k, (cid, status, info) in enumerate(pool.imap_unordered(_worker, args, chunksize=4)):
@@ -141,7 +154,7 @@ def main() -> int:
                           f"{cid}: {info}", flush=True)
     else:
         for k, cid in enumerate(cids):
-            cid_, status, info = _worker((cid, a.force))
+            cid_, status, info = _worker((cid, a.force, gp_pdb_dir))
             if status == "ok":
                 n_done += 1
                 if n_done % 100 == 0:

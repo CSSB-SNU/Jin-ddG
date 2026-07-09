@@ -10,19 +10,32 @@ saturation ΔΔG over SAbDab complexes (`/home/psh/FoldX`); validated/evaluated 
 real **DMS** point mutations. Classes are ordinal: `ΔΔG < −0.85` stabilizing(0),
 `[−0.85, 0.85)` neutral(1), `≥ 0.85` destabilizing(2). DMS ΔΔG = `−RT·ln(relative_affinity)`, `RT=0.593`.
 
-**CURRENT DEFAULT model (STANDING, user 2026-06-30) = no-ESM + IF(bound+unbound), 4-mixed.**
-Continuous-ΔΔG regression head with **no ESM2 features** and the **ProteinMPNN inverse-folding (IF)
-logit, BOTH bound & unbound**, trained single-stage on the **4-mixed pseudo-label set**, **no
-meta-learning**. Settings: `model.use_esm=false`, `model.use_if=true`, `model.if_unbound=true`,
-`data.label_source=foldx+baddg+promptddg+p1pred`, `train.use_metalearn=false`; base config
-`configs/phase2_foldx_ml.yaml`. Run tag `fbpp_ifbu_noesm` (`scripts/sbatch_fbpp_ifbu_noesm.sh`); needs
-`cache/if_logits` (`build_if_logits.py`, both bound & unbound; SKEMPI via
-`build_mpnn_struct_skempi.py`). **Why:** with the IF logit present ESM is redundant — dropping ESM
-keeps bulk and the unbound channel *helps* the strong-stab tail; no-ESM + IF(b+u) beats the old
-default on every leak-free OOF metric (pooled ρ 0.5449→0.5474, avg ρ 0.5168→0.5299, EF@5%<−1
-3.66→4.56, wins 14/22 antibodies) and is cheaper (no 1280-d ESM2). Train/eval it with
-`--set model.use_esm=false --set model.use_if=true --set model.if_unbound=true`; `attach_if` + eval
-auto-detect IF via `hasattr(model,'if_proj')`.
+**CURRENT DEFAULT model (STANDING, user 2026-07-09) = `l2rwsr_l3`: nu15 distogram + no-ESM + IF(b+u) +
+L2RW meta + λ=3 stab-tail ranking aux.** A **nu15 15-bin distogram head** (5 stab + 10 destab bins,
+ΔΔG=0 hard edge; `data.label_mode=distribution`, `data.bin_scheme=nu15`, `model.n_classes=15`,
+`train.loss=distribution_ce`, range [−4,8]) with **no ESM2** and the **ProteinMPNN IF logit, BOTH bound
+& unbound**, trained with **L2RW meta-learning** (`train.use_metalearn=true`, `train.meta_method=l2rw`,
+`train.meta_val_source=dms`) PLUS a **λ=3 stab-tail ranking aux loss** (`egnn.losses.masked_stab_rank_loss`;
+`train.stab_rank_weight=3`, `stab_rank_thresh=-0.5`, `stab_rank_margin=0.1`, `stab_rank_neg_cap=20`).
+Warm-started from the general-protein+SAbDab FoldX nu15 pretrain (`runs/gpnu15_ce_20260708_141527/ep1.pt`),
+then trained on **SAbDab FoldX** (`data.label_source=foldx`). Settings: `model.use_esm=false`,
+`model.use_if=true`, `model.if_unbound=true`; base config `configs/phase2_foldx_ml.yaml`, launched by
+`scripts/sbatch_l2rwsr.sh` (λ=3 = array idx 10–14). Needs `cache/if_logits` (`build_if_logits.py`, both
+bound & unbound). **Weights:** leak-free 5-fold OOF → `runs/l2rwsr_l3_cv_f{0..4}_20260708_*/`; OOF eval
+uses ONE fixed epoch for all folds (`figures/l2rwsr_l3_oof/oof_report.json`: **`e_spearman=ep5`** for
+bulk, **`e_ef=ep7`** for EF). **Why:** goal = raise bulk Spearman WITHOUT suppressing strong-stab
+enrichment. Plain L2RW lifts bulk but kills EF; the λ=3 stab-rank aux (L2RW applies it to the real loss
+AFTER reweighting) preserves/raises EF. vs no-ML baseline: bulk avg-ρ significantly up (paired Wilcoxon
+p=2.4e-6), EF not hurt (McNemar ns). Evaluated in `figures/stabrank/` (ef_curves_l2rw_byEF,
+spearman_violin, paired vs FT+sr, vs no-ML); judge bulk by AVERAGE per-antibody Spearman.
+
+**Prior default (SUPERSEDED 2026-07-09) = `fbpp_ifbu_noesm`: no-ESM + IF(bound+unbound), 4-mixed, no-meta.**
+Distogram head with no ESM2 and IF(b+u), trained single-stage on the 4-mixed pseudo-label set
+(`data.label_source=foldx+baddg+promptddg+p1pred`, `train.use_metalearn=false`; `scripts/sbatch_fbpp_ifbu_noesm.sh`,
+run dirs `runs/fbpp_ifbu_noesm_cv_f{0..4}_*/ep24.pt`). It beat the older ESM+IF-bound default on every
+leak-free OOF metric (pooled ρ 0.5449→0.5474, avg ρ 0.5168→0.5299, EF@5%<−1 3.66→4.56, 14/22 wins);
+now superseded by `l2rwsr_l3`. `attach_if` + eval auto-detect IF via `hasattr(model,'if_proj')`; with
+`use_esm=false` the model has no `esm_proj` and ignores any attached `esm_feat`.
 
 **`configs/default.yaml` (`esm_reg`) is the regression lineage / config-file default**, NOT the
 current best model: the head predicts **continuous ΔΔG** (regression, Huber loss, `n_classes=1`)

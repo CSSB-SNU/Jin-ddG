@@ -131,19 +131,29 @@ def masked_huber_loss(pred: torch.Tensor, target: torch.Tensor, mask: torch.Tens
     return per if reduction == "none" else per.mean()
 
 
+def _bin_index(yv: torch.Tensor, d: int, lo: float, hi: float, edges=None) -> torch.Tensor:
+    """Continuous ΔΔG -> bin index 0..d-1. Uniform (edges=None): floor((y-lo)/(hi-lo)*d).
+    NON-UNIFORM: torch.bucketize on the d+1 edge tensor (left-closed [e_k, e_{k+1}); values below
+    edges[0] -> bin 0, at/above edges[-1] -> bin d-1). 0 sits exactly on an edge so y<0 and y>=0
+    never share a bin."""
+    if edges is not None:
+        e = torch.as_tensor(edges, device=yv.device, dtype=yv.dtype)
+        return torch.bucketize(yv, e[1:-1].contiguous(), right=True).clamp(0, d - 1)
+    return (((yv - lo) / (hi - lo)) * d).floor().long().clamp(0, d - 1)
+
+
 def masked_distribution_ce_loss(logits: torch.Tensor, y_cont: torch.Tensor,
                                 mask: torch.Tensor, lo: float = -4.0, hi: float = 8.0,
                                 gamma: float = 0.0, alpha: torch.Tensor | None = None,
                                 stab_weight: float = 1.0, stab_thresh: float = -0.85,
-                                reduction: str = "mean") -> torch.Tensor:
+                                edges=None, reduction: str = "mean") -> torch.Tensor:
     """ΔΔG-distribution cross-entropy (distogram-style). logits [N,T,d] are per-cell bin
-    logits over the ΔΔG range [lo, hi] split into d UNIFORM bins; y_cont [N,T] is the
-    CONTINUOUS target ΔΔG, binned on the fly into class indices 0..d-1 (values outside
-    [lo, hi] clamp to the edge bins). Only mask==1 cells contribute.
+    logits; y_cont [N,T] is the CONTINUOUS target ΔΔG, binned on the fly into class indices
+    0..d-1 (values outside the range clamp to the edge bins). Only mask==1 cells contribute.
 
-    gamma/alpha are accepted for a drop-in signature with the other losses: alpha[d] is an
-    optional per-bin weight; gamma>0 applies a focal modulator (1-p_true)^gamma. lo/hi are
-    bound via functools.partial in train.py. reduction='none' returns the per-masked-entry
+    Bins: UNIFORM over [lo,hi] (edges=None) OR arbitrary NON-UNIFORM `edges` (d+1 tensor). gamma/alpha
+    are accepted for a drop-in signature: alpha[d] optional per-bin weight; gamma>0 focal (1-p_true)^gamma.
+    lo/hi/edges are bound via functools.partial in train.py. reduction='none' returns the per-masked-entry
     vector [M] (for the L2RW meta reweighter); 'mean' returns the scalar mean."""
     logits, y_cont, mask = _flatten(logits, y_cont, mask)
     valid = mask.bool()
@@ -154,7 +164,7 @@ def masked_distribution_ce_loss(logits: torch.Tensor, y_cont: torch.Tensor,
     lv = logits[valid]                                          # [M,d]
     d = lv.shape[-1]
     yv = y_cont[valid].to(lv.dtype)                             # [M] continuous ΔΔG
-    idx = (((yv - lo) / (hi - lo)) * d).floor().long().clamp(0, d - 1)   # [M] bin index
+    idx = _bin_index(yv, d, lo, hi, edges)                      # [M] bin index
     logp = F.log_softmax(lv, dim=-1)                            # [M,d]
     logpt = logp.gather(1, idx.unsqueeze(1)).squeeze(1)         # [M]
     loss = -logpt
@@ -208,15 +218,140 @@ def masked_distribution_ce_soft(logits: torch.Tensor, y_cont: torch.Tensor,
 
 
 def expected_ddg_from_logits(logits: torch.Tensor, lo: float = -4.0,
-                             hi: float = 8.0) -> torch.Tensor:
+                             hi: float = 8.0, centers=None) -> torch.Tensor:
     """Reduce ΔΔG-distribution logits [..., d] to a scalar expected ΔΔG [...]:
-    E[ΔΔG] = sum_i softmax(logits)_i * center_i, center_i = lo + (i+0.5)*(hi-lo)/d.
-    Used at eval/inference to turn the predicted bin distribution into a continuous ΔΔG."""
+    E[ΔΔG] = sum_i softmax(logits)_i * center_i.
+
+    Uniform bins: center_i = lo + (i+0.5)*(hi-lo)/d (from lo/hi). NON-UNIFORM bins: pass `centers`
+    (len d, e.g. per-bin data means) -- lo/hi are ignored and these are used verbatim. Using the
+    per-bin MEAN ΔΔG (not the geometric midpoint) keeps E[ΔΔG] unbiased on wide/uneven bins."""
     d = logits.shape[-1]
-    width = (hi - lo) / d
-    centers = lo + (torch.arange(d, device=logits.device, dtype=logits.dtype) + 0.5) * width
+    if centers is not None:
+        cen = torch.as_tensor(centers, device=logits.device, dtype=logits.dtype)
+        assert cen.numel() == d, f"centers len {cen.numel()} != n_bins {d}"
+    else:
+        width = (hi - lo) / d
+        cen = lo + (torch.arange(d, device=logits.device, dtype=logits.dtype) + 0.5) * width
     p = F.softmax(logits, dim=-1)
-    return (p * centers).sum(dim=-1)
+    return (p * cen).sum(dim=-1)
+
+
+def masked_distribution_emd_loss(logits: torch.Tensor, y_cont: torch.Tensor, mask: torch.Tensor,
+                                 edges, centers, gamma: float = 0.0,
+                                 alpha: torch.Tensor | None = None,
+                                 stab_weight: float = 1.0, stab_thresh: float = -0.85,
+                                 reduction: str = "mean") -> torch.Tensor:
+    """ORDINAL squared-EMD loss for the ΔΔG-distribution head, in ΔΔG UNITS (center-aware).
+
+    Like masked_emd_loss (Hou et al. 2016, squared cumulative-CDF distance) but (a) the target is the
+    CONTINUOUS ΔΔG binned on the fly (hard bin via `edges`, identical to the CE binning so CE vs EMD
+    differ ONLY in the loss), and (b) each cumulative-difference term is weighted by the ΔΔG gap between
+    adjacent bin CENTERS -- so the penalty is the Cramér/1-Wasserstein² distance measured in kcal/mol,
+    NOT in (meaningless-for-non-uniform-bins) bin-index units:
+        EMD = sum_{k=0}^{d-2} ( CDF_p(k) - CDF_t(k) )^2 * (center_{k+1} - center_k).
+    For uniform bins the gaps are constant, so this is the classic squared-EMD scaled by the bin width.
+    gamma>0 focal; alpha[d] per-bin weight at the target bin; reduction='none'->[M] for the reweighter."""
+    logits, y_cont, mask = _flatten(logits, y_cont, mask)
+    valid = mask.bool()
+    if valid.sum() == 0:
+        return logits.new_zeros(0) if reduction == "none" else logits.sum() * 0.0
+    lv = logits[valid]                                          # [M,d]
+    d = lv.shape[-1]
+    yv = y_cont[valid].to(lv.dtype)                             # [M] continuous ΔΔG
+    idx = _bin_index(yv, d, -4.0, 8.0, edges)                   # [M] target bin (edges required here)
+    p = F.softmax(lv, dim=-1)                                   # [M,d]
+    cdf_p = torch.cumsum(p, dim=-1)                             # [M,d]
+    ks = torch.arange(d, device=p.device).unsqueeze(0)         # [1,d]
+    cdf_t = (ks >= idx.unsqueeze(1)).to(p.dtype)               # [M,d] step CDF of the one-hot target
+    cen = torch.as_tensor(centers, device=p.device, dtype=p.dtype)   # [d] bin centers (ΔΔG)
+    gap = torch.zeros(d, device=p.device, dtype=p.dtype)
+    gap[:-1] = cen[1:] - cen[:-1]                              # [d]; last term weight 0 (CDF=1 both)
+    loss = ((cdf_p - cdf_t) ** 2 * gap.unsqueeze(0)).sum(dim=-1)   # [M] ΔΔG-metric squared-EMD
+    if gamma > 0:
+        pt = p.gather(1, idx.unsqueeze(1)).squeeze(1).clamp(max=1.0)
+        loss = ((1.0 - pt) ** gamma) * loss
+    if alpha is not None:
+        loss = alpha.to(lv.device)[idx] * loss
+    if stab_weight != 1.0:
+        loss = loss * torch.where(yv < stab_thresh, yv.new_tensor(stab_weight), yv.new_tensor(1.0))
+    return loss if reduction == "none" else loss.mean()
+
+
+# --- IEG (Zhang et al. 2020) helpers on the distribution head ---------------------------
+def soft_bin_target(y_cont: torch.Tensor, mask: torch.Tensor, lo: float = -4.0,
+                    hi: float = 8.0, d: int = 32, centers=None) -> torch.Tensor:
+    """Continuous ΔΔG -> soft-bin probability distribution over d bins, linear interpolation across the
+    two neighbouring bins (mass 1-frac / frac). Returns [M, d] for the mask==1 cells, in the SAME
+    flattened order as `logits.reshape(-1, d)[mask.reshape(-1).bool()]`.
+
+    UNIFORM (centers=None): position (y-lo)/(hi-lo)*d, mirrors masked_distribution_ce_soft.
+    NON-UNIFORM (centers = d bin centers, sorted): interpolate on the two neighbouring CENTERS so the
+    distribution's expected value ≈ y (consistent with expected_ddg_from_logits centers); y outside
+    [centers[0], centers[-1]] clamps to the edge bin. REQUIRED for non-uniform schemes so the IEG
+    re-label soft target lives on the SAME bins the head predicts over."""
+    if y_cont.dim() == 2:
+        y_cont = y_cont.reshape(-1)
+        mask = mask.reshape(-1)
+    valid = mask.bool()
+    yv = y_cont[valid].float()                                       # [M]
+    m = yv.numel()
+    out = yv.new_zeros(m, d)
+    if m == 0:
+        return out
+    if centers is not None:                                          # non-uniform: interpolate on centers
+        cen = torch.as_tensor(centers, device=yv.device, dtype=yv.dtype)   # [d] sorted
+        yc = yv.clamp(float(cen[0]), float(cen[-1]))
+        k = (torch.searchsorted(cen, yc, right=True) - 1).clamp(0, d - 2)  # left center index
+        c0 = cen[k]; c1 = cen[k + 1]
+        frac = ((yc - c0) / (c1 - c0).clamp(min=1e-6)).clamp(0.0, 1.0)      # mass on k+1
+        out.scatter_(1, k.unsqueeze(1), (1.0 - frac).unsqueeze(1))
+        out.scatter_add_(1, (k + 1).unsqueeze(1), frac.unsqueeze(1))
+        return out
+    pos = (((yv - lo) / (hi - lo)) * d).clamp(0.0, d - 1.0 - 1e-4)   # [M] continuous bin position
+    b0 = pos.floor().long().clamp(0, d - 1)                          # lower bin
+    b1 = (b0 + 1).clamp(0, d - 1)                                    # upper bin
+    frac = pos - b0.to(pos.dtype)                                    # [M] mass on upper bin
+    out.scatter_(1, b0.unsqueeze(1), (1.0 - frac).unsqueeze(1))
+    out.scatter_add_(1, b1.unsqueeze(1), frac.unsqueeze(1))          # b0==b1 edge -> sums to 1
+    return out
+
+
+def masked_distribution_ce_target(logits: torch.Tensor, target_dist: torch.Tensor,
+                                  mask: torch.Tensor, reduction: str = "mean") -> torch.Tensor:
+    """Cross-entropy of the per-cell predicted bin distribution against an ARBITRARY soft target
+    distribution: -sum_bins target * log_softmax(logits), over mask==1 cells only. `target_dist`
+    is [M, d] aligned to the valid (mask==1) cells (e.g. from soft_bin_target or a pseudo-label).
+    reduction='none' -> [M] per-cell vector (for IEG's per-unit weighting); 'mean' -> scalar mean."""
+    if logits.dim() == 3:
+        logits = logits.reshape(-1, logits.shape[-1])
+        mask = mask.reshape(-1)
+    valid = mask.bool()
+    if valid.sum() == 0:
+        return logits.new_zeros(0) if reduction == "none" else logits.sum() * 0.0
+    logp = F.log_softmax(logits[valid], dim=-1)                      # [M,d]
+    loss = -(target_dist * logp).sum(dim=-1)                         # [M]
+    return loss if reduction == "none" else loss.mean()
+
+
+def sharpen(p: torch.Tensor, temp: float = 0.5, dim: int = -1) -> torch.Tensor:
+    """Temperature sharpening of a probability distribution (IEG eq.3 / MixMatch): p^(1/temp)
+    renormalised along `dim`. temp<1 sharpens, temp==1 is identity."""
+    if temp == 1.0:
+        return p
+    pt = p.clamp_min(1e-8).pow(1.0 / temp)
+    return pt / pt.sum(dim=dim, keepdim=True).clamp_min(1e-8)
+
+
+def scatter_valid_to_dense(target_valid: torch.Tensor, mask: torch.Tensor, d: int) -> torch.Tensor:
+    """Scatter a per-VALID-cell target distribution `target_valid` [M, d] (in the flattened
+    `mask.reshape(-1).bool()` order) back to a DENSE per-node tensor Y [N, T, d] (zeros where
+    mask==0). Used by IEG v2 manifold mixup, which mixes node embeddings and must carry each node's
+    full [T,d] soft-bin target so the mixed prediction can be scored per cell."""
+    n, t = mask.shape
+    valid = mask.reshape(-1).bool()                                  # [N*T]
+    Y = target_valid.new_zeros(n * t, d)
+    Y[valid] = target_valid
+    return Y.view(n, t, d)
 
 
 def masked_sgn_nll_loss(mu: torch.Tensor, logvar: torch.Tensor, target: torch.Tensor,
@@ -449,3 +584,46 @@ def listnet_ranking_loss_per_complex(pred_ddg: torch.Tensor, y: torch.Tensor, ma
     if vals:                                                     # out-of-place index_put keeps grad
         out = out.index_put((torch.as_tensor(idxs, device=pred_ddg.device),), torch.stack(vals))
     return out
+
+
+def masked_stab_rank_loss(logits: torch.Tensor, y_cont: torch.Tensor, mask: torch.Tensor,
+                          batch_ids: torch.Tensor, centers, thresh: float = -0.5,
+                          margin: float = 0.1, neg_cap: int = 20) -> torch.Tensor:
+    """PER-COMPLEX pairwise-margin loss that pushes the stabilizing-tail score of TRUE strong-stabilizers
+    (y_cont < thresh) ABOVE that of non-stabilizers (y_cont >= thresh) -- directly targets EF@top-p%.
+
+    Per-cell stab-score s = P[ΔΔG < thresh] = sum of softmax over bins whose CENTER < thresh (exactly the
+    tail-mass EF ranks by). Per graph: mean over (positive, hard-negative) pairs of
+    softplus(margin - (s_pos - s_neg)); the neg_cap HARDEST negatives (highest s -- the ones that would
+    displace true stabilizers from the top-p%) are used. Only the stab/non-stab BOUNDARY is penalised
+    (not full-list order), so bulk ranking is left largely intact. Graphs with 0 positives OR 0 negatives
+    contribute nothing; returns the scalar mean over contributing graphs (0 if none).
+    logits [N,T,d], y_cont/mask [N,T], batch_ids [N]; centers len d (per-bin ΔΔG, same as eval)."""
+    N, T, d = logits.shape
+    cen = torch.as_tensor(centers, device=logits.device, dtype=logits.dtype)
+    lt = cen < thresh                                            # [d] stabilizing-tail bins
+    if int(lt.sum()) == 0:
+        return logits.sum() * 0.0
+    s = F.softmax(logits, dim=-1)[..., lt].sum(-1).reshape(-1)   # [N*T] tail-mass per cell
+    y = y_cont.reshape(-1)
+    valid = mask.reshape(-1).bool()
+    gid = batch_ids.view(N, 1).expand(N, T).reshape(-1)
+    terms: list[torch.Tensor] = []
+    for g in range(int(batch_ids.max().item()) + 1):
+        sel = valid & (gid == g)
+        if int(sel.sum()) < 2:
+            continue
+        yg = y[sel]
+        sg = s[sel]
+        pos = yg < thresh
+        if int(pos.sum()) == 0 or int((~pos).sum()) == 0:
+            continue
+        s_pos = sg[pos]
+        s_neg = sg[~pos]
+        if s_neg.numel() > neg_cap:                             # hardest negatives (highest tail-mass)
+            s_neg = torch.topk(s_neg, neg_cap).values
+        diff = margin - (s_pos.unsqueeze(1) - s_neg.unsqueeze(0))   # [|pos|, |neg|]
+        terms.append(F.softplus(diff).mean())
+    if not terms:
+        return logits.sum() * 0.0
+    return torch.stack(terms).mean()
