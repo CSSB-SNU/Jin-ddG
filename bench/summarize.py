@@ -27,13 +27,15 @@ import config as C
 # internal model name -> display label + order (top = best/our model last)
 LABELS = {"foldx": "FoldX", "proteinmpnn": "ProteinMPNN", "rde_linear": "RDE-linear",
           "ba_cycle": "BA-cycle", "rde_network": "RDE-network", "ba_ddg": "BA-ddG",
-          "prompt_ddg": "Prompt-DDG", "abrank": "AbRank", "esm_reg": "ours"}
+          "prompt_ddg": "Prompt-DDG", "cath_ddg": "CATH-ddG", "usp_ddg": "USP-ddG",
+          "abrank": "AbRank", "esm_reg": "ours"}
 PLOT_ORDER = ["foldx", "proteinmpnn", "rde_linear", "ba_cycle", "rde_network", "ba_ddg",
-              "prompt_ddg", "abrank", "esm_reg"]
+              "prompt_ddg", "cath_ddg", "usp_ddg", "abrank", "esm_reg"]
 # baselines: soft, distinguishable (ColorBrewer Set3-ish); ours: bold accent that pops
 COLORS = {"foldx": "#9db0c8", "proteinmpnn": "#fdb462", "rde_linear": "#8dd3c7",
           "ba_cycle": "#bebada", "rde_network": "#d9b38c", "ba_ddg": "#fb8072",
-          "prompt_ddg": "#b3de69", "abrank": "#bc80bd", "esm_reg": "#2c7fb8"}
+          "prompt_ddg": "#b3de69", "cath_ddg": "#80b1d3", "usp_ddg": "#ffed6f",
+          "abrank": "#bc80bd", "esm_reg": "#2c7fb8"}
 
 
 def model_cols(df):

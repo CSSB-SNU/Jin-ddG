@@ -56,15 +56,7 @@ scripts/
 # skempi/  = SKEMPI graph/ESM caches + skempi-benchmark outputs
 # inputs/  = built complex PDBs + rde shards (regen by lib/build_extra_pdb)
 # per_model/, summary/, predictions.csv = regen by predict_*.py / summarize.py / assemble.py
-/bench/repos/
-/bench/weights/
-/bench/skempi/
-/bench/inputs/
-/bench/per_model/
-/bench/summary/
-/bench/predictions.csv
-/bench/pred/foldx_cache/
-/bench/_timing/
+/bench/
 # leakage: keep the small documented leak_matrix.json, drop fastas/clusters/tmp
 /bench/leakage/*
 !/bench/leakage/leak_matrix.json

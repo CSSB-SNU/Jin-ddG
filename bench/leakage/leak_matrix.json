@@ -634,5 +634,601 @@
       ],
       "leaking_complexes": []
     }
+  },
+  "cath_ddg": {
+    "1bj1_HL_W": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 3,
+      "leaking_complexes": [
+        "1BJ1_HL_VW",
+        "1CZ8_HL_VW",
+        "3BDY_HL_V"
+      ],
+      "leaking_train_complexes": [
+        "1BJ1_HL_VW",
+        "1CZ8_HL_VW",
+        "3BDY_HL_V"
+      ]
+    },
+    "1yy9_DC_A": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 3,
+      "leaking_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ],
+      "leaking_train_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ]
+    },
+    "3hmx_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "3q1s_HL_I": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "3wd5_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "4g3y_HL_C": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5ggs_CD_Y": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5grj_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5sx4_HL_N": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 3,
+      "leaking_complexes": [
+        "4KRL_A_B"
+      ],
+      "leaking_train_complexes": [
+        "4KRL_A_B"
+      ]
+    },
+    "5tru_HL_C": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5xj4_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5xxy_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "6dkj_HL_C": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "6oge_BC_A": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 3,
+      "leaking_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ],
+      "leaking_train_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ]
+    },
+    "6oge_DE_A": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 3,
+      "leaking_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ],
+      "leaking_train_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ]
+    },
+    "6wgl_AB_C": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 3,
+      "leaking_complexes": [
+        "1IAR_A_B"
+      ],
+      "leaking_train_complexes": [
+        "1IAR_A_B"
+      ]
+    },
+    "6ye3_DE_F": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "7cu5_Aa_Q": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "7kmg_AB_C": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 3,
+      "leaking_complexes": [
+        "2AJF_A_E"
+      ],
+      "leaking_train_complexes": [
+        "2AJF_A_E"
+      ]
+    },
+    "7l7d_HL_E": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 3,
+      "leaking_complexes": [
+        "2AJF_A_E"
+      ],
+      "leaking_train_complexes": [
+        "2AJF_A_E"
+      ]
+    },
+    "7wsl_HL_D": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "7wvm_AB_E": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2
+      ],
+      "n_ensemble": 3,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    }
+  },
+  "usp_ddg": {
+    "1bj1_HL_W": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 5,
+      "leaking_complexes": [
+        "1BJ1_HL_VW",
+        "1CZ8_HL_VW",
+        "3BDY_HL_V"
+      ],
+      "leaking_train_complexes": [
+        "1BJ1_HL_VW",
+        "1CZ8_HL_VW",
+        "3BDY_HL_V"
+      ]
+    },
+    "1yy9_DC_A": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 5,
+      "leaking_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ],
+      "leaking_train_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ]
+    },
+    "3hmx_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "3q1s_HL_I": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "3wd5_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "4g3y_HL_C": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5ggs_CD_Y": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5grj_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5sx4_HL_N": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 5,
+      "leaking_complexes": [
+        "4KRL_A_B"
+      ],
+      "leaking_train_complexes": [
+        "4KRL_A_B"
+      ]
+    },
+    "5tru_HL_C": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5xj4_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "5xxy_HL_A": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "6dkj_HL_C": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "6oge_BC_A": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 5,
+      "leaking_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ],
+      "leaking_train_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ]
+    },
+    "6oge_DE_A": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 5,
+      "leaking_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ],
+      "leaking_train_complexes": [
+        "1N8Z_AB_C",
+        "1YY9_CD_A",
+        "3BE1_HL_A",
+        "3MZW_A_B",
+        "3N85_A_LH",
+        "4KRO_A_B",
+        "4KRP_A_B"
+      ]
+    },
+    "6wgl_AB_C": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 5,
+      "leaking_complexes": [
+        "1IAR_A_B"
+      ],
+      "leaking_train_complexes": [
+        "1IAR_A_B"
+      ]
+    },
+    "6ye3_DE_F": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "7cu5_Aa_Q": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "7kmg_AB_C": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 5,
+      "leaking_complexes": [
+        "2AJF_A_E"
+      ],
+      "leaking_train_complexes": [
+        "2AJF_A_E"
+      ]
+    },
+    "7l7d_HL_E": {
+      "leak": true,
+      "safe_folds": [],
+      "n_ensemble": 5,
+      "leaking_complexes": [
+        "2AJF_A_E"
+      ],
+      "leaking_train_complexes": [
+        "2AJF_A_E"
+      ]
+    },
+    "7wsl_HL_D": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    },
+    "7wvm_AB_E": {
+      "leak": false,
+      "safe_folds": [
+        0,
+        1,
+        2,
+        3,
+        4
+      ],
+      "n_ensemble": 5,
+      "leaking_complexes": [],
+      "leaking_train_complexes": []
+    }
   }
 }

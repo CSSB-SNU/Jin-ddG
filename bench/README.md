@@ -21,6 +21,8 @@ model column is sign-aligned to this. Correlation is on `exp_status=="measured"`
 | BA-cycle | unsupervised (ProteinMPNN cycle) | thermodynamic cycle | BA-DDG | n/a |
 | BA-ddG | supervised (SKEMPI) | native ΔΔG | BA-DDG | per-cid leak-free fold (seed 3745754758) or flag |
 | Prompt-DDG | supervised (SKEMPI) | native ΔΔG | Prompt-DDG | per-cid leak-free fold (seed 3745754758) or flag |
+| CATH-ddG | supervised (SKEMPI, ProteinMPNN-based + ESM2 + FoldX) | native ΔΔG | CATH-ddG | CATH-split **ensemble** (3 models) → per-cid leak flag (see below) |
+| USP-ddG | supervised (SKEMPI, inverse-folding + FoldX + geometric MoE) | native ΔΔG | USP-ddG | CATH-split **ensemble** (5 models) → per-cid leak flag (see below) |
 | ~~AbRank (WALLE-Affinity)~~ | — | — | — | **EXCLUDED: no public affinity checkpoint released (training code only)** |
 
 ## Leakage control (supervised SKEMPI models)
@@ -34,6 +36,17 @@ when one exists; otherwise predict with all folds and set `leak=True`.
 
 Result: 8/22 DMS antigens overlap SKEMPI at 40% (HER2, EGFR, VEGF, SARS-RBD); the rest are
 leak-free. Per-model leak flags + chosen folds are in `bench/leakage/leak_matrix.json`.
+
+**CATH-ddG / USP-ddG (ak422) leak handling differs.** These are NOT per-fold CV models: each is
+an ENSEMBLE (CATH-ddG 3 members, USP-ddG 5 "sampler" members) trained on ONE fixed SKEMPI split
+defined by CATH homologous-superfamily membership (`cath_fold` column, `num_cvfolds=1`; both repos
+use the identical split — 340 common complexes, 0 disagreements). There is no held-out fold to
+pick, so leak-awareness is BINARY per antibody: a DMS complex is leak-flagged iff any of its
+≥40%-antigen-identical SKEMPI complexes is in the CATH **training** set (`cath_fold=='train'`);
+complexes in the held-out CATH test set (val) or unassigned do not leak. Every antibody is scored
+with the FULL ensemble; the 8 SKEMPI-overlapping antibodies carry `leak=True` (all their matches
+fall in CATH-train), so `leakfree_rho` in the summary uses only the 14 clean antibodies.
+`bench/leakage/augment_cath_usp.py` writes the `cath_ddg`/`usp_ddg` entries into `leak_matrix.json`.
 
 ## Layout
 
@@ -58,6 +71,14 @@ python -m bench.build_leak_matrix        # pixi (CPU, mmseqs)
 python -m bench.predict_rde   --mode rdenet|rdelinear   # RDE env (GPU)
 python -m bench.predict_ba    --mode ba_ddg|ba_cycle    # BA-DDG env (GPU)
 python -m bench.predict_prompt_ddg                      # Prompt-DDG env (GPU)
+# CATH-ddG / USP-ddG (ak422): 2-stage. Stage 1 = shared, model-independent FoldX mutant cache
+# (RepairPDB->BuildModel->Optimize->AnalyseComplex per mutation, ~12 s/mut); Stage 2 = GPU inference
+# reading the cache with ESM2-650M + the released CATH-split ensemble (3 / 5 members).
+sbatch --array=0-21 bench/sbatch_foldx_cache.sh repair   # per-cid RepairPDB (once)
+sbatch --array=0-39 bench/sbatch_foldx_cache.sh mut      # per-mutation FoldX (afterok:repair)
+sbatch --array=0-7  bench/sbatch_predict.sh cath         # CATH-ddG env (GPU), _shards/cath_ddg.*.csv
+sbatch --array=0-7  bench/sbatch_predict.sh usp          # USP-ddG env (GPU),  _shards/usp_ddg.*.csv
+python -m bench.merge_pred_shards cath_ddg usp_ddg       # -> per_model/{cath,usp}_ddg.csv
 python -m bench.assemble && python -m bench.summarize   # pixi (CPU)
 python -m bench.enrichment --ef --thresh 0              # stabilizer enrichment vs filter ratio
 python -m bench.memorization                            # position-blindness (eta2) + spread-fidelity
