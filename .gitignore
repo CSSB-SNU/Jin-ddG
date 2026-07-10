@@ -15,6 +15,7 @@ __pycache__/
 cache/
 /cache
 runs/
+ckpt/
 figures/
 
 # model / data blobs
