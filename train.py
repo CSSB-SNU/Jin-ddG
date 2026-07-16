@@ -39,7 +39,7 @@ from egnn import (build_model, masked_emd_loss, masked_focal_loss, masked_huber_
                   masked_distribution_emd_loss,
                   expected_ddg_from_logits, masked_sgn_nll_loss,
                   listwise_ranking_loss, listnet_ranking_loss, listnet_ranking_loss_per_complex,
-                  masked_stab_rank_loss)
+                  masked_stab_rank_loss, masked_within_complex_rank_loss)
 from egnn.losses import (inverse_freq_alpha, effective_number_alpha,
                          soft_bin_target, masked_distribution_ce_target)
 from eval_dms import evaluate, load_dms_labels, print_metrics
@@ -460,6 +460,17 @@ def main() -> int:
               f"thresh={cfg.train.stab_rank_thresh}, margin={cfg.train.stab_rank_margin}, "
               f"neg_cap={cfg.train.stab_rank_neg_cap}): per-complex pairwise margin pushing true "
               f"stabilizers' P[ΔΔG<{cfg.train.stab_rank_thresh}] above hard negatives", flush=True)
+    # DDGSRC within-complex ranking (ranking-kind DB single cells; train_source=dms+ddgsrc).
+    ddgsrc_rank_on = (train_source == "dms+ddgsrc" and float(cfg.train.ddgsrc_rank_weight) > 0.0)
+    if ddgsrc_rank_on:
+        if not (distribution_mode and dist_centers is not None):
+            raise ValueError("train_source=dms+ddgsrc ranking needs the distribution head "
+                             "(label_mode=distribution) with bin centers")
+        _dsl, _dsh, _dsc = cfg.data.dist_lo, cfg.data.dist_hi, dist_centers
+        ddgsrc_pred_ddg_fn = lambda logits: expected_ddg_from_logits(logits, _dsl, _dsh, centers=_dsc)
+        print(f"[train] DDGSRC WITHIN-COMPLEX RANK LOSS ON (weight={cfg.train.ddgsrc_rank_weight}, "
+              f"tau={cfg.train.ddgsrc_rank_tau}, gap={cfg.train.ddgsrc_rank_gap}, "
+              f"min_var={cfg.train.ddgsrc_rank_min_variants}): ranking-kind DB cells", flush=True)
     if binmode and cfg.model.n_classes != 2:
         raise ValueError("data.label_mode=bin0 requires model.n_classes=2")
     if dms_thresh_mode and cfg.model.n_classes != 3:
@@ -523,7 +534,7 @@ def main() -> int:
     if cont_mode:
         print(f"[train] {label_mode} TRAIN label source = {label_source} ({train_cache_dir})",
               flush=True)
-    cache_map = esm_source_map = None      # set only for label_source=foldx+gp (union of caches)
+    cache_map = esm_source_map = src_route_map = None  # set for foldx+gp / dms+ddgsrc unions (else None)
     if train_source == "skempi":
         if cont_mode:
             # continuous-ΔΔG, DMS-leak-free SKEMPI train set (graphs_reg cache + metaval manifest)
@@ -586,6 +597,62 @@ def main() -> int:
               f"in-fold DMS + {len(sk_train_cids)} leak-free SKEMPI "
               f"({'AB/AG' if cfg.train.meta_val_skempi_abag else 'all-PPI'}) = "
               f"{len(train_cids)} graphs", flush=True)
+    elif train_source == "dms+ddgsrc":
+        # Single-mut fine-tune on REAL ΔΔG: in-fold DMS (mmseqs antigen-cluster CV, held-out fold
+        # EXCLUDED) UNION the integrated-DB (ddg_sources) SINGLES. DMS split = existing mmseqs
+        # DMS_ANTIGEN_CLUSTER_JSON (UNCHANGED -> comparable). DB is train-only; a DB cid is dropped for
+        # THIS fold iff it leaks a held-out DMS antigen (iAlign+seqid ialign_dms_exclude if built, else
+        # the mmseqs ddgsrc_dms_exclude bootstrap). Each cid routes to its own graph cache (cache_map) +
+        # IF/mpnn namespace (src_route_map). ddg-kind DB cells -> CE (mask); ranking-kind -> within-
+        # complex ranking (rank_mask). No ESM.
+        if not cont_mode:
+            raise ValueError("train_source=dms+ddgsrc requires a continuous-ΔΔG label_mode "
+                             "(distribution or reg)")
+        if cfg.train.cv_folds <= 0:
+            raise ValueError("train_source=dms+ddgsrc requires cv_folds>0 (DMS is leak-free OOF only)")
+        if not (C.DMS_REG_GRAPH_CACHE.exists() and C.DDGSRC_REG_GRAPH_CACHE.exists()):
+            raise FileNotFoundError("train_source=dms+ddgsrc needs BOTH continuous-ΔΔG caches "
+                                    f"{C.DMS_REG_GRAPH_CACHE} (build_dms_reg_labels) and "
+                                    f"{C.DDGSRC_REG_GRAPH_CACHE} (build_ddgsrc_reg_labels)")
+        from itertools import zip_longest
+        all_dms = sorted(p.stem for p in C.DMS_REG_GRAPH_CACHE.glob("*.pt"))
+        _dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
+        folds = group_kfold_by_cluster({c: _dac.get(c, f"local:{c}") for c in all_dms},
+                                       cfg.train.cv_folds)
+        kf = cfg.train.cv_fold % cfg.train.cv_folds
+        dms_train_cids = [c for c in all_dms if folds[c] != kf]
+        held_dms = [c for c in all_dms if folds[c] == kf]
+        # held-out DMS antigen NAMES (leak map is name-keyed, same as build_ddgsrc_dms_exclude)
+        _ab_by_cid = {cid: ab for ab, cid in C.dms_antibody_cids().items()}
+        held_names = {C.DMS_TARGET.get(_ab_by_cid.get(c, ""), _ab_by_cid.get(c, c)) for c in held_dms}
+        # DB augmented SINGLES: drop cids leaking a held-out antigen (iAlign+seqid if built, else mmseqs)
+        all_db = sorted(p.stem for p in C.DDGSRC_REG_GRAPH_CACHE.glob("*.pt"))
+        leak_path = (C.IALIGN_DMS_EXCLUDE_JSON if C.IALIGN_DMS_EXCLUDE_JSON.exists()
+                     else C.DDGSRC_DMS_EXCLUDE_JSON)
+        leak = json.loads(leak_path.read_text()).get("leak", {}) if leak_path.exists() else {}
+        db_train_cids = [c for c in all_db if not (set(leak.get(c, [])) & held_names)]
+        n_db_excl = len(all_db) - len(db_train_cids)
+        cache_map = {c: C.DMS_REG_GRAPH_CACHE for c in dms_train_cids}
+        cache_map.update({c: C.DDGSRC_REG_GRAPH_CACHE for c in db_train_cids})
+        src_route_map = {c: "sabdab" for c in dms_train_cids}
+        src_route_map.update({c: "ddgsrc" for c in db_train_cids})
+        # optional FoldX replay (anti-forgetting): add a fraction of SAbDab FoldX saturation graphs
+        fx_sel: list = []
+        if float(cfg.train.foldx_replay_frac) > 0.0 and C.REG_GRAPH_CACHE.exists():
+            fx = sorted(p.stem for p in C.REG_GRAPH_CACHE.glob("*.pt"))
+            k_fx = int(len(fx) * float(cfg.train.foldx_replay_frac))
+            if k_fx:
+                fx_sel = [str(c) for c in np.random.default_rng(cfg.train.seed)
+                          .choice(fx, size=k_fx, replace=False)]
+                cache_map.update({c: C.REG_GRAPH_CACHE for c in fx_sel})
+                src_route_map.update({c: "sabdab" for c in fx_sel})
+        train_cids = [c for tup in zip_longest(dms_train_cids, db_train_cids, fx_sel)
+                      for c in tup if c]
+        train_cache_dir = C.DMS_REG_GRAPH_CACHE     # default; cache_map overrides per cid
+        print(f"[train] TRAIN source = DMS+ddgsrc single-mut FT ({label_mode}, CV "
+              f"{cfg.train.cv_folds}-fold, held-out fold {kf} EXCLUDED): {len(dms_train_cids)} in-fold "
+              f"DMS + {len(db_train_cids)} DB singles (dropped {n_db_excl} leaking; {leak_path.name}) "
+              f"+ {len(fx_sel)} FoldX replay = {len(train_cids)} graphs", flush=True)
     else:
         train_cids = list(split["train"])
         if label_source == "foldx+gp":
@@ -703,6 +770,7 @@ def main() -> int:
                       with_torsion=with_torsion, with_mpnn=with_mpnn,
                       with_if=with_if, if_unbound=if_unbound,
                       cache_map=cache_map, esm_source_map=esm_source_map,  # foldx+gp union (else None)
+                      src_route_map=src_route_map,  # dms+ddgsrc: route IF/mpnn per cid (else None)
                       mix_cache=mix_cache, mix_prob=mix_prob, mix_seed=mix_seed,  # foldx+baddg (else off)
                       mix_caches=mix_caches,  # foldx+baddg+promptddg 3-source uniform mix (else None)
                       crowd_teachers=crowd_teachers)  # crowd layer: all teachers per cell (else None)
@@ -1447,6 +1515,18 @@ def main() -> int:
                         thresh=cfg.train.stab_rank_thresh, margin=cfg.train.stab_rank_margin,
                         neg_cap=cfg.train.stab_rank_neg_cap)
                     return srl if _prev is None else _prev(logits, bb) + srl
+            if ddgsrc_rank_on:                          # DDGSRC within-complex ranking (composes with above)
+                _prev_aux_ds = aux_loss_fn
+                def aux_loss_fn(logits, bb, _prev=_prev_aux_ds):
+                    if "rank_mask" not in bb:
+                        return _prev(logits, bb) if _prev is not None else logits.sum() * 0.0
+                    rl = cfg.train.ddgsrc_rank_weight * masked_within_complex_rank_loss(
+                        ddgsrc_pred_ddg_fn(logits), bb["y"], bb["rank_mask"], bb.get("binding"),
+                        bb["batch"], tau=cfg.train.ddgsrc_rank_tau, gap=cfg.train.ddgsrc_rank_gap,
+                        gap_cap=cfg.train.ddgsrc_rank_gap_cap,
+                        nonbinder_cap=cfg.train.ddgsrc_rank_nonbinder_cap,
+                        min_variants=cfg.train.ddgsrc_rank_min_variants)
+                    return rl if _prev is None else _prev(logits, bb) + rl
             wstats = None
             out = None
             if use_metalearn:

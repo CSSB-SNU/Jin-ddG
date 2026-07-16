@@ -60,6 +60,11 @@ REG_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_reg.json"
 REG_GRAPH_CACHE = CACHE_DIR / "graphs_reg"          # FoldX train graphs, y = CONTINUOUS ΔΔG
 #   (float, baked once from the saturation TSV so reg training loads it directly -- no
 #   per-__getitem__ ΔΔG lookup / per-worker saturation reload).
+# ddgsrc single-mut fine-tune cache (train_source=dms+ddgsrc): DB ddg_sources SINGLES baked into the
+# graphs_reg schema (structure copied from cache/ddg_sources/graphs, node order preserved). ddg-kind
+# cells -> y/mask (distogram-CE); ranking-kind cells (apparent_kd/enrichment/proxy_ratio) -> rank_mask +
+# binding, y = RT-converted proxy ΔΔG, mask=0 (CE never touches them; a within-complex ranking loss does).
+DDGSRC_REG_GRAPH_CACHE = CACHE_DIR / "ddgsrc_graphs_reg"
 # BA-DDG pseudo-label caches: same nodes/edges/mask as graphs_reg, but y = BA-DDG predicted
 # ΔΔG (instead of FoldX). Lets the best model train on BA-DDG pseudo-labels (data.label_source
 # = baddg) as a controlled FoldX-vs-BA-DDG swap. BADDG_SAT_CSV = the raw per-(cid,node,aa)
@@ -67,6 +72,33 @@ REG_GRAPH_CACHE = CACHE_DIR / "graphs_reg"          # FoldX train graphs, y = CO
 # --rows foldx_reg); BADDG_GRAPH_CACHE = those baked into graphs_reg-schema graphs.
 BADDG_SAT_CSV = CACHE_DIR / "ba_ddg_foldx.csv"
 BADDG_GRAPH_CACHE = CACHE_DIR / "graphs_baddg"
+# Double-mutation FoldX labels for the DoubleMutModel pair head (egnn/double_mut.py,
+# train_double_mut.py). FOLDX_DOUBLE_LABELS_JSONL = the FoldX-scored double-mutant binding ΔΔG
+# over multimut_candidates (bench/foldx_multimut.py -> build_multimut_labels.py, n_mut==2 records;
+# schema {cid, combo_id, n_mut, muts:[{node_idx,aa_idx,wt_idx,mt_aa}], ddg, src:"foldx_multi"}).
+# DOUBLE_MUT_CACHE = those grouped per cid into sparse index tensors {idx_i,idx_j,aa_i,aa_j,wt_i,
+# wt_j,ddg} (data_prep/build_double_mut_cache.py); node_idx indexes the graphs_reg node order, so
+# the pair head gathers cells [i, j, aa_i*20+aa_j] directly.
+FOLDX_DOUBLE_LABELS_JSONL = CACHE_DIR / "foldx_double_labels.jsonl"
+DOUBLE_MUT_CACHE = CACHE_DIR / "double_mut_foldx"
+
+
+def double_mut_path(cid: str) -> "Path":
+    return DOUBLE_MUT_CACHE / f"{cid}.pt"
+
+
+# FoldX TRIPLE (n_mut==3) pseudo-labels: foldx_multi_labels.jsonl holds {cid,combo_id,n_mut,muts:
+# [{node_idx,aa_idx,wt_idx,mt_aa}],ddg,src} with node_idx already in graphs_reg node order (same as
+# the double file). TRIPLE_MUT_CACHE = those grouped per cid into sparse tensors {nodes[T,3],aas[T,3],
+# wts[T,3],ddg[T]} (data_prep/build_foldx_triple_cache.py) for the composed multi-mut training path.
+FOLDX_MULTI_LABELS_JSONL = CACHE_DIR / "foldx_multi_labels.jsonl"
+TRIPLE_MUT_CACHE = CACHE_DIR / "triple_mut_foldx"
+
+
+def triple_mut_path(cid: str) -> "Path":
+    return TRIPLE_MUT_CACHE / f"{cid}.pt"
+
+
 # Prompt-DDG pseudo-label caches: IDENTICAL role to the BA-DDG ones above but the predictor is
 # Prompt-DDG (lirongwu/prompt-ddg, microenvironment-aware prompt model). PROMPTDDG_SAT_CSV = raw
 # per-(cid,node,aa) Prompt-DDG predictions over graphs_reg's FoldX cells (built by
@@ -191,6 +223,16 @@ ANTIGEN40_CLUSTER = FOLDX / "data" / "seqs" / "antigen40_cluster.tsv"  # rep_has
 DG_TRAIN_META_JSON = CACHE_DIR / "dg_train_meta.json"             # {cid: {dg, ag_cluster, ab_cluster}}  FoldX WT dG + clusters
 DG_VAL_AFFINITY_JSON = CACHE_DIR / "dg_val_affinity.json"          # {cid: {kd_M, ag_cluster, ab_cluster}}  experimental Kd + clusters
 DMS_ANTIGEN_CLUSTER_JSON = CACHE_DIR / "dms_antigen_cluster.json"  # {cid: ag_cluster} for DMS complexes
+DDGSRC_DMS_EXCLUDE_JSON = CACHE_DIR / "ddgsrc_dms_exclude.json"    # {leak: {ddg_sources_cid: [DMS antigen names]}} 40% mmseqs DMS-antigen vs ddg_sources-antigen leak map (build_ddgsrc_dms_exclude.py)
+# iAlign+seqid DB->held-out leak map (build_ialign_clusters.py): a DB cid leaks a DMS antigen iff
+# iAlign interface IS-score>=0.3 (ab=1chain, ag=1chain) AND antigen seq-id>=40% (epitope-aware). SAME
+# schema as DDGSRC_DMS_EXCLUDE_JSON so the trainer swaps in one line. DMS split stays mmseqs (unchanged).
+IALIGN_HOME = Path("/home/psh/tools/ialign")                      # iAlign install (Perl driver + IS-align)
+IFACE_PDB_CACHE = CACHE_DIR / "iface_pdb"                         # <cid>.pdb merged 2-chain (ab='A', ag='B')
+IALIGN_SCORES_TSV = CACHE_DIR / "ialign_scores.tsv"              # cached pairwise IS-scores (DB x DMS)
+IALIGN_DMS_EXCLUDE_JSON = CACHE_DIR / "ialign_dms_exclude.json"   # {leak: {ddg_sources_cid: [DMS names]}}
+IS_SCORE_THRESHOLD = 0.3
+ANTIGEN_SEQID_MIN = 0.4
 
 # --------------------------------------------------------------------------- #
 # Atom-level graph (hierarchical GatorAffinity-style tower). Atom node feature =
@@ -464,6 +506,27 @@ DIST_BIN_SCHEMES = {
                   0.5783, 0.8594, 1.2036, 1.5790, 2.0849, 2.7734, 8.0000],
         "centers": [-1.3392, -0.3901, -0.1962, -0.0981, -0.0313, 0.0443, 0.1586, 0.2957, 0.4738,
                     0.7119, 1.0248, 1.3830, 1.8268, 2.4077, 3.7751],
+    },
+    # dnu15: DOUBLE-mutation bin scheme (analysis/build_dnu15.py). Equal-FREQUENCY within each side of
+    # 0 (hard edge) over the probe DMS double-mutant ΔΔG: 5 bins <0 + 10 bins >=0 (#>=0 = 2x #<0).
+    # Used by the DoubleMutModel's DOUBLE head only (the single head keeps nu15). Better-calibrated /
+    # balanced bins for the wider, destab-skewed double distribution; 2 bins have center<-0.5.
+    "dnu15": {
+        "edges": [-6.0000, -0.7097, -0.4694, -0.2430, -0.1060, 0.0000, 0.1736, 0.3279, 0.5039,
+                  0.7024, 0.9370, 1.1666, 1.4697, 1.8544, 2.3535, 8.0000],
+        "centers": [-1.5116, -0.5972, -0.3613, -0.1698, -0.0537, 0.0878, 0.2542, 0.4181, 0.6019,
+                    0.8232, 1.0465, 1.3106, 1.6550, 2.0746, 2.9530],
+    },
+    # mnu20: MULTI-mutation bin scheme (analysis/build_mnu20.py) for the attention set-head. Equal-
+    # FREQUENCY within each side of 0 (hard edge) over ALL DMS multi (n>=2) ΔΔG: 8 bins <0 (stab,
+    # emphasized) + 12 bins >=0 (destab). Outer edges [-8,12] capture the multi tails (range -5..+6.5).
+    "mnu20": {
+        "edges": [-8.0000, -1.1792, -0.8028, -0.5841, -0.4250, -0.3001, -0.1802, -0.0862, 0.0000,
+                  0.1561, 0.3058, 0.4612, 0.6165, 0.7878, 0.9750, 1.1867, 1.4388, 1.7476, 2.1467,
+                  2.7429, 12.0000],
+        "centers": [-1.8457, -0.9705, -0.6858, -0.5033, -0.3605, -0.2379, -0.1315, -0.0413, 0.0773,
+                    0.2325, 0.3823, 0.5384, 0.7014, 0.8809, 1.0781, 1.3070, 1.5847, 1.9379, 2.4225,
+                    3.3983],
     },
 }
 
@@ -846,6 +909,15 @@ class TrainCfg:
     stab_rank_thresh: float = -0.5      # stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
     stab_rank_margin: float = 0.1       # margin in the softplus(margin-(s_pos-s_neg)) pairwise term
     stab_rank_neg_cap: int = 20         # hardest-negatives per complex (highest tail-mass non-stabilizers)
+    # --- ddgsrc single-mut fine-tune (train_source=dms+ddgsrc): DB augmented SINGLES. ddg-kind cells ->
+    # distogram-CE (mask); ranking-kind cells -> within-complex RankNet on expected ΔΔG (rank_mask).
+    ddgsrc_rank_weight: float = 1.0     # λ scaling the within-complex ranking term (ranking-kind cells)
+    ddgsrc_rank_tau: float = 1.0        # RankNet temperature
+    ddgsrc_rank_gap: float = 0.25       # min |Δy| for a pair to count (drops near-ties / censored)
+    ddgsrc_rank_gap_cap: float = 2.0    # per-pair weight = min(|Δy|, gap_cap)
+    ddgsrc_rank_nonbinder_cap: int = 128  # subsample non-binders per complex before pairing
+    ddgsrc_rank_min_variants: int = 2   # skip complexes with < this many ranking cells
+    foldx_replay_frac: float = 0.0      # optional FoldX replay fraction (anti-forgetting); 0 = off
     stab_subsample_thresh: float = -0.85
     # --- auxiliary LISTWISE (ListMLE) ranking loss: per-complex ΔΔG-order learning. Counters the
     # absolute-fit Huber/CE loss mis-ranking the rare STABILIZING tail. Requires a continuous-ΔΔG
@@ -1090,7 +1162,7 @@ class Config:
 
 _ENUMS = {
     "data.mutation_mode": {"ala", "all"},
-    "data.train_source": {"foldx", "skempi", "dms", "dms+skempi"},
+    "data.train_source": {"foldx", "skempi", "dms", "dms+skempi", "dms+ddgsrc"},
     "data.test_source": {"dms", "sbe"},
     "data.label_mode": {"ord3", "bin0", "ord3dms", "reg", "distribution"},
     "data.bin_scheme": {"uniform", "nu24", "nu15"},

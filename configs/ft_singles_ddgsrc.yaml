@@ -1,0 +1,67 @@
+# Single-mutation FINE-TUNE of the gp+SAbDab FoldX nu15 warm-start on REAL ΔΔG (DMS + integrated DB
+# ddg_sources SINGLES). Goal: improve single-mut ΔΔG prediction (DMS held-out avg per-ab Spearman) by
+# adding real single-mutation signal on top of the pseudo-label pretrain. epistasis head is deferred.
+#
+#   * ddg-kind DB cells (+ all DMS) -> distogram-CE (absolute ΔΔG).
+#   * ranking-kind DB cells (apparent_kd/enrichment/proxy_ratio) -> within-complex RankNet (order only).
+#   * DMS held-out split = EXISTING mmseqs antigen-cluster CV (DMS_ANTIGEN_CLUSTER_JSON) -> comparable.
+#   * DB is TRAIN-ONLY, per-fold leak-filtered vs held-out DMS antigens (iAlign+seqid ialign_dms_exclude
+#     if built, else mmseqs ddgsrc_dms_exclude bootstrap).
+# Architecture is byte-identical to the warm-start (gpnu15_ce ep1) so train.init_ckpt loads STRICT.
+#
+#   for f in 0 1 2 3 4; do
+#     sbatch --array=0-4 -o runs/ft_singles_ddgsrc_%a.log scripts/ft_singles_ddgsrc.sbatch
+#   done   (fixed-epoch OOF: aggregate e*, prune to ep{e*}.pt across folds)
+data:
+  mutation_mode: all
+  label_mode: distribution
+  bin_scheme: nu15
+  train_source: dms+ddgsrc
+  dist_lo: -4.0
+  dist_hi: 8.0
+  test_source: dms
+
+model:
+  dim: 128
+  layers: 4
+  edge_dim: 2
+  update_coords: false
+  dropout: 0.1
+  n_targets: 20
+  n_classes: 15
+  target_aware_head: false
+  use_atom_graph: false
+  use_esm: false
+  use_if: true
+  if_unbound: true
+
+train:
+  epochs: 40
+  lr: 5.0e-5                 # LOW LR = primary anti-forgetting on the small real-label set
+  weight_decay: 1.0e-4
+  batch_size: 32
+  loss: distribution_ce
+  gamma: 0.0
+  alpha: false
+  alpha_power: 0.5
+  select_metric: spearman
+  select_on: test           # held-out DMS fold, avg per-ab Spearman
+  patience: 1000
+  save_epoch_ckpts: true    # fixed-epoch OOF: aggregate e*, prune to ep{e*}.pt across folds
+  num_workers: 4
+  seed: 0
+  max_graphs: 0
+  init_ckpt: /home/psh/MetaLearning/runs/data_aug/gpnu15_ce_20260708_141527/ep1.pt
+  use_metalearn: false      # plain supervised (user directive)
+  cv_folds: 5
+  cv_fold: 0
+  ddgsrc_rank_weight: 1.0   # within-complex ranking term for ranking-kind DB cells
+  foldx_replay_frac: 0.0    # anti-forgetting FoldX replay fraction (0 = off; rely on low LR)
+
+eval:
+  split: both
+
+wandb:
+  enabled: false
+  project: egnn-ddg-dms
+  mode: online

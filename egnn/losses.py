@@ -627,3 +627,83 @@ def masked_stab_rank_loss(logits: torch.Tensor, y_cont: torch.Tensor, mask: torc
     if not terms:
         return logits.sum() * 0.0
     return torch.stack(terms).mean()
+
+
+def within_complex_rank_loss(pred: torch.Tensor, y: torch.Tensor,
+                             binding: torch.Tensor | None = None, *, tau: float = 1.0,
+                             gap: float = 0.25, weight_by_gap: bool = True, gap_cap: float = 2.0,
+                             nonbinder_cap: int | None = 128) -> torch.Tensor:
+    """WITHIN-COMPLEX pairwise RankNet-logistic ranking loss on the COMPOSED ΔΔG of ONE complex's
+    variants (used for PROXY label_kinds apparent_kd/enrichment/proxy_ratio, whose absolute ΔΔG scale
+    is assay-specific/compressed but whose within-complex ORDER is meaningful).
+
+    For all pairs (i,j): Δp=pred_i-pred_j, Δy=y_i-y_j (y>0 = weaker binding). Keep pairs with
+    |Δy| >= gap (drops near-tie noise AND censored non-binder ties). Per-pair convex discordance
+    surrogate softplus(-sign(Δy)*Δp/tau) (want pred to follow the y order); weighted by min(|Δy|,gap_cap)
+    if weight_by_gap; weighted MEAN over kept pairs -> O(1) per complex regardless of variant count.
+    Minimizing it maximizes concordant pairs = Kendall τ (monotone in Spearman = the eval metric).
+    Under the frozen backbone the additive Σs cancels in every Δp, so gradient reaches ε ONLY on
+    mis-ordered / small-margin pairs (exactly the epistatic pairs the pairwise head models).
+
+    binding [q] 0/1 (0 = censored non-binder at floor/cap): non-binder↔non-binder pairs (Δy=0) drop
+    via the gap filter; binder↔non-binder pairs are KEPT (their sign is valid). If nonbinder_cap is set,
+    non-binders are subsampled to that many before pairing (keep all binders) so they don't swamp the
+    within-binder order on dense landscapes. Returns a scalar; pred.sum()*0 (grad-connected zero) if no
+    kept pair (matches the module's masked-loss convention)."""
+    q = int(pred.numel())
+    if q < 2:
+        return pred.sum() * 0.0
+    if binding is not None and nonbinder_cap is not None:
+        nb = binding == 0
+        if int(nb.sum()) > nonbinder_cap:
+            nb_idx = torch.nonzero(nb, as_tuple=False).flatten()
+            perm = torch.randperm(nb_idx.numel(), device=pred.device)[:nonbinder_cap]
+            keep_mask = ~nb
+            keep_mask[nb_idx[perm]] = True
+            pred = pred[keep_mask]; y = y[keep_mask]
+            q = int(pred.numel())
+            if q < 2:
+                return pred.sum() * 0.0
+    iu, ju = torch.triu_indices(q, q, offset=1, device=pred.device)
+    dp = pred[iu] - pred[ju]
+    dy = y[iu] - y[ju]
+    keep = dy.abs() >= gap
+    if int(keep.sum()) == 0:
+        return pred.sum() * 0.0
+    dp = dp[keep]; dy = dy[keep]
+    per = F.softplus(-torch.sign(dy) * dp / tau)                # [P] logistic discordance surrogate
+    if weight_by_gap:
+        w = dy.abs().clamp(max=gap_cap)
+        return (w * per).sum() / w.sum().clamp_min(1e-6)
+    return per.mean()
+
+
+def masked_within_complex_rank_loss(pred_ddg: torch.Tensor, y: torch.Tensor, rank_mask: torch.Tensor,
+                                    binding: torch.Tensor | None, batch_ids: torch.Tensor, *,
+                                    tau: float = 1.0, gap: float = 0.25, gap_cap: float = 2.0,
+                                    nonbinder_cap: int | None = 128, min_variants: int = 2) -> torch.Tensor:
+    """Per-COMPLEX within_complex_rank_loss over the ranking-kind cells of a flat batch (ddgsrc single
+    fine-tune). Mirrors masked_stab_rank_loss's per-graph batch_ids grouping. `pred_ddg`/`y`/`rank_mask`/
+    `binding` are [N,T] (pred_ddg = expected ΔΔG from the distribution head), `batch_ids` [N]. For each
+    graph g, gather cells with rank_mask==1 (>= min_variants) and apply within_complex_rank_loss on the
+    predicted vs label ΔΔG order; mean over contributing complexes. pred_ddg.sum()*0 (grad-connected
+    zero) if none contributes (matches the module's masked-loss convention)."""
+    N, T = pred_ddg.shape
+    if batch_ids.numel() == 0:
+        return pred_ddg.sum() * 0.0
+    p = pred_ddg.reshape(-1)
+    yv = y.reshape(-1)
+    rm = rank_mask.reshape(-1).bool()
+    bd = binding.reshape(-1) if binding is not None else None
+    gid = batch_ids.view(N, 1).expand(N, T).reshape(-1)
+    terms: list[torch.Tensor] = []
+    for g in range(int(batch_ids.max().item()) + 1):
+        sel = rm & (gid == g)
+        if int(sel.sum()) < min_variants:
+            continue
+        terms.append(within_complex_rank_loss(
+            p[sel], yv[sel], (bd[sel] if bd is not None else None),
+            tau=tau, gap=gap, weight_by_gap=True, gap_cap=gap_cap, nonbinder_cap=nonbinder_cap))
+    if not terms:
+        return pred_ddg.sum() * 0.0
+    return torch.stack(terms).mean()

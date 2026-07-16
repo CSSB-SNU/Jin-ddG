@@ -15,6 +15,7 @@ import torch
 from torch.utils.data import Dataset
 
 import config as C
+import data_prep.ddg_sources as D    # src_*_path: route IF/mpnn to the ddg_sources namespace
 
 
 def attach_atoms(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
@@ -109,7 +110,7 @@ def attach_ab_plm(d: dict, cid: str, model: str, dms: bool, required: bool = Fal
     return d
 
 
-def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
+def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False, path=None) -> dict:
     """Merge the FULL-complex ProteinMPNN encoder inputs (built by data_prep/build_mpnn_struct.py)
     into a residue-graph dict IN PLACE, as PER-GRAPH (not flattened/padded) tensors:
       mpnn_X[L,4,3] (N/CA/C/O), mpnn_residue_idx[L], mpnn_chain_enc[L], mpnn_mask[L],
@@ -117,8 +118,9 @@ def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
       seq_map[(node_chain, node_label_seq)].
     `dms` is accepted for signature symmetry: the struct cache is graph-order-agnostic
     (node_to_full is recomputed from THIS graph's node_chain/node_label_seq), so one cache
-    serves both train and DMS-eval graph node sets."""
-    p = C.mpnn_struct_path(cid)
+    serves both train and DMS-eval graph node sets. `path` overrides the cache location
+    (default C.mpnn_struct_path(cid)) so a separate namespace (e.g. ddg_sources) can be read."""
+    p = path if path is not None else C.mpnn_struct_path(cid)
     if not p.exists():
         if required:
             raise FileNotFoundError(
@@ -160,15 +162,16 @@ def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
 
 
 def attach_if(d: dict, cid: str, dms: bool, required: bool = False,
-              want_unbound: bool = True) -> dict:
+              want_unbound: bool = True, path=None) -> dict:
     """Merge ProteinMPNN inverse-folding per-residue log-probs (data_prep/build_if_logits.py)
     into a residue-graph dict IN PLACE, gathered to GRAPH-NODE order like esm_feat:
       if_bound[N,20]    log P(aa | full-complex structure)  (partner context included)
       if_unbound[N,20]  log P(aa | chain-alone structure)   (optional; want_unbound)
     Column j == log P(AA_ORDER[j]) (ProteinMPNN's first 20 letters == config.AA_ORDER). Nodes
     absent from the structure seq_map keep a zero row (their labels are masked elsewhere, same
-    as attach_mpnn). One cache serves both train and DMS-eval graph node sets."""
-    p = C.if_logits_path(cid)
+    as attach_mpnn). One cache serves both train and DMS-eval graph node sets. `path` overrides
+    the cache location (default C.if_logits_path(cid)) for a separate namespace (e.g. ddg_sources)."""
+    p = path if path is not None else C.if_logits_path(cid)
     if not p.exists():
         if required:
             raise FileNotFoundError(
@@ -214,7 +217,8 @@ class GraphDataset(Dataset):
                  cache_map: "dict | None" = None,
                  esm_source_map: "dict | None" = None,
                  mix_cache: "Path | None" = None, mix_prob: float = 0.0, mix_seed: int = 0,
-                 mix_caches: "list | None" = None, crowd_teachers: "list | None" = None):
+                 mix_caches: "list | None" = None, crowd_teachers: "list | None" = None,
+                 src_route_map: "dict | None" = None):
         # cache_map (cid -> graph dir) overrides the single cache_dir, so a UNION of graph
         # sources (e.g. SAbDab graphs_reg + general_protein graphs_reg) can be loaded; cids are
         # disjoint. esm_source_map (cid -> attach_esm source) routes ESM per cid for the union.
@@ -264,6 +268,7 @@ class GraphDataset(Dataset):
         self.if_unbound = if_unbound    # also attach chain-alone (unbound) log-probs
         self.source = source            # "foldx" | "skempi" -> which ESM node cache
         self.esm_source_map = esm_source_map   # cid -> source (union); None -> use self.source
+        self.src_route_map = src_route_map     # cid -> "ddgsrc" routes IF/mpnn to the ddg_sources namespace
         self.reg_target = reg_target    # regression: replace class y with continuous ΔΔG
 
     def __len__(self) -> int:
@@ -329,13 +334,16 @@ class GraphDataset(Dataset):
             attach_ab_plm(d, d["cid"], self.ab_plm_model, dms=False, required=True)
         if self.with_torsion:
             attach_torsion(d, d["cid"], dms=False, required=True)
+        route = self.src_route_map.get(d["cid"]) if self.src_route_map else None
         if self.with_mpnn:
-            attach_mpnn(d, d["cid"], dms=False, required=True)
+            mp = D.src_mpnn_path(d["cid"]) if route == "ddgsrc" else None
+            attach_mpnn(d, d["cid"], dms=False, required=True, path=mp)
         if self.with_if:
             src = (self.esm_source_map.get(d["cid"], self.source)
                    if self.esm_source_map else self.source)
+            ip = D.src_if_path(d["cid"]) if route == "ddgsrc" else None
             attach_if(d, d["cid"], dms=(src == "dms"), required=True,
-                      want_unbound=self.if_unbound)
+                      want_unbound=self.if_unbound, path=ip)
         return d
 
 
@@ -352,7 +360,9 @@ def collate(items: list[dict]) -> dict:
     has_if = len(items) > 0 and all("if_bound" in d for d in items)
     has_if_unbound = has_if and all("if_unbound" in d for d in items)
     has_multi = len(items) > 0 and all("y_multi" in d for d in items)   # crowd layer per-teacher labels
+    has_rank = len(items) > 0 and any("rank_mask" in d for d in items)  # ddgsrc within-complex ranking cells
     y_multi, mask_multi = [], []
+    rmask, bind = [], []
     a_pos, a_elem, a_eis, a_eas, a2r, a_batch = [], [], [], [], [], []
     esm = []
     ab_feat, ab_mask = [], []
@@ -393,6 +403,9 @@ def collate(items: list[dict]) -> dict:
                 if_u.append(d["if_unbound"])
         if has_multi:
             y_multi.append(d["y_multi"]); mask_multi.append(d["mask_multi"])
+        if has_rank:                                 # items without ranking cells -> zero rank_mask / binder
+            rmask.append(d["rank_mask"] if "rank_mask" in d else torch.zeros((n, C.N_TARGETS)))
+            bind.append(d["binding"] if "binding" in d else torch.ones((n, C.N_TARGETS)))
         if has_mpnn:
             m_X.append(d["mpnn_X"]); m_ridx.append(d["mpnn_residue_idx"])
             m_cenc.append(d["mpnn_chain_enc"]); m_mask.append(d["mpnn_mask"])
@@ -415,6 +428,9 @@ def collate(items: list[dict]) -> dict:
     if has_multi:                                    # [Ntot, K, 20] per-teacher labels/masks (crowd)
         out["y_multi"] = torch.cat(y_multi, dim=0).float()
         out["mask_multi"] = torch.cat(mask_multi, dim=0).float()
+    if has_rank:                                     # ddgsrc: within-complex ranking cells + binding [Ntot,20]
+        out["rank_mask"] = torch.cat(rmask, dim=0).float()
+        out["binding"] = torch.cat(bind, dim=0).float()
     if has_atoms:
         out.update(
             atom_pos=torch.cat(a_pos).float() if a_pos
@@ -459,7 +475,8 @@ _TENSOR_KEYS = ("aa_idx", "side", "pos", "y", "mask", "edge_index",
                 "edge_attr", "batch",
                 "atom_pos", "atom_elem", "atom_edge_index", "atom_edge_attr",
                 "atom_to_residue", "atom_batch", "esm_feat", "ab_feat", "ab_mask",
-                "tors_feat", "if_bound", "if_unbound", "y_multi", "mask_multi")
+                "tors_feat", "if_bound", "if_unbound", "y_multi", "mask_multi",
+                "rank_mask", "binding")
 # ProteinMPNN encoder inputs are PER-GRAPH lists of tensors (see collate) -> moved element-wise.
 _LIST_TENSOR_KEYS = ("mpnn_X", "mpnn_residue_idx", "mpnn_chain_enc", "mpnn_mask",
                      "mpnn_node_to_full")
