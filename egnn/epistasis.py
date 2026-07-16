@@ -179,6 +179,76 @@ class EpistasisSetHead(nn.Module):
         return self.out(v).squeeze(-1)                                             # [B]
 
 
+class MultiSetHead(nn.Module):
+    """Predicts a multi-mutant's ΔΔG DISTRIBUTION (n_bins distogram) in ONE attention-pool forward over
+    the SET of {mutated nodes} ∪ {their 1-hop graph neighbours} — n-invariant, NO pairwise-sum
+    accumulation. Per-token feature: frozen EGNN embedding h ⊕ WT-AA ⊕ (mt-AA: mutated node=mt, neighbour
+    =WT) ⊕ IF logits ⊕ side ⊕ mutated-flag. L distance-biased self-attention layers → masked mean-pool
+    (+ n_mut, mean-dist) → MLP → n_bins logits.
+
+    SINGLE-ADDITION ANCHOR (additive_anchor=True): a Gaussian bias centred on the additive scalar
+    A = Σ_m E[single_m] is added to the logits over the bin CENTERS; with the last layer zero-init the
+    predicted distribution starts EXACTLY at the additive baseline (E≈A), and the attention head learns
+    only the epistatic correction on top."""
+
+    def __init__(self, d_in: int = 128, d_aa: int = 32, d_h: int = 128, n_layers: int = 2,
+                 n_heads: int = 4, rbf_k: int = 16, rbf_max: float = 22.0, dropout: float = 0.1,
+                 n_if: int = 4, d_side: int = 8, d_flag: int = 8, n_bins: int = 20, centers=None,
+                 anchor_tau: float = 1.0, additive_anchor: bool = True):
+        super().__init__()
+        self.aa_embed = nn.Embedding(21, d_aa)
+        self.side_embed = nn.Embedding(2, d_side)             # antibody(0)/antigen(1)
+        self.flag_embed = nn.Embedding(2, d_flag)             # neighbour(0)/mutated(1)
+        self.n_if = n_if
+        self.h_norm = nn.LayerNorm(d_in)
+        self.node_mlp = nn.Sequential(
+            nn.Linear(d_in + 2 * d_aa + n_if + d_side + d_flag, d_h), nn.SiLU(),
+            nn.LayerNorm(d_h), nn.Linear(d_h, d_h), nn.SiLU())
+        self.register_buffer("rbf_centers", torch.linspace(0.0, rbf_max, rbf_k))
+        self.rbf_width = rbf_max / rbf_k
+        self.rbf_max = rbf_max
+        self.dist_bias = nn.Linear(rbf_k + 1, n_heads)
+        self.layers = nn.ModuleList([_SetAttnLayer(d_h, n_heads, dropout) for _ in range(n_layers)])
+        self.n_bins = int(n_bins)
+        self.out = nn.Sequential(
+            nn.LayerNorm(d_h + 2),
+            nn.Linear(d_h + 2, d_h), nn.SiLU(), nn.Dropout(dropout),
+            nn.Linear(d_h, d_h // 2), nn.SiLU(), nn.Linear(d_h // 2, self.n_bins))
+        self.additive_anchor = bool(additive_anchor)
+        self.anchor_tau = float(anchor_tau)
+        cen = [float(c) for c in centers] if centers is not None else [0.0] * self.n_bins
+        self.register_buffer("bin_centers", torch.tensor(cen, dtype=torch.float32))
+        if self.additive_anchor:                              # start at the additive baseline
+            nn.init.zeros_(self.out[-1].weight); nn.init.zeros_(self.out[-1].bias)
+
+    def _rbf(self, d):
+        z = (d.unsqueeze(-1) - self.rbf_centers) / self.rbf_width
+        return torch.exp(-z * z)
+
+    def forward(self, h, wt, mt, if_feat, side, mutated, dist, isedge, mask, add):
+        """h[B,K,D]; wt/mt/side/mutated[B,K](long); if_feat[B,K,n_if]; dist/isedge[B,K,K]; mask[B,K]
+        (1=real token); add[B] = Σ_m E[single_m] (additive scalar). Returns logits [B, n_bins]."""
+        x = torch.cat([self.h_norm(h), self.aa_embed(wt), self.aa_embed(mt), if_feat,
+                       self.side_embed(side), self.flag_embed(mutated)], dim=-1)
+        u = self.node_mlp(x)                                                       # [B,K,d_h]
+        bias = self.dist_bias(torch.cat([self._rbf(dist), isedge.unsqueeze(-1)], dim=-1))
+        bias = bias.permute(0, 3, 1, 2)                                            # [B,heads,K,K]
+        key_pad = mask < 0.5
+        for layer in self.layers:
+            u = layer(u, bias, key_pad)
+        m = mask.unsqueeze(-1)
+        mean = (u * m).sum(1) / m.sum(1).clamp(min=1.0)                            # [B,d_h]
+        nmut = (mutated.float() * mask).sum(1)                                     # [B] # mutated nodes
+        pm = mask.unsqueeze(1) * mask.unsqueeze(2)
+        pm = pm * (1.0 - torch.eye(mask.shape[1], device=mask.device))
+        dmean = (dist * pm).sum((1, 2)) / pm.sum((1, 2)).clamp(min=1.0)            # [B] mean pairwise dist
+        logits = self.out(torch.cat([mean, torch.stack([nmut, dmean], dim=-1)], dim=-1))  # [B,n_bins]
+        if self.additive_anchor:                                                   # Gaussian anchor on A
+            cen = self.bin_centers.view(1, -1)
+            logits = logits + (-((cen - add.unsqueeze(-1)) ** 2) / (2.0 * self.anchor_tau ** 2))
+        return logits
+
+
 def build_pairs(muts: list[dict]):
     """All unordered pairs (a<b) of a variant's mutated nodes -> index lists."""
     k = len(muts)

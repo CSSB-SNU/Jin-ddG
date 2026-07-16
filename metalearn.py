@@ -338,6 +338,257 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, al
     return float(l_hat.detach()), w_mean, w_frac_zero
 
 
+def joint_reweight_step(model, b, single_eff_mask, val, val_single_mask, single_loss_fn,
+                        double_ce_fn, opt, cfg, alpha, lam_multi: float, aux_fn=None,
+                        clip: float = 5.0, val_alpha="train"):
+    """FULL-JOINT L2RW step for the DoubleMutModel (egnn/double_mut.py): one meta-reweighting
+    step whose per-cell weights span BOTH the FoldX single-mut cells AND the FoldX double-mut
+    pair-cells, so the virtual (meta) step moves and reweights the EGNN backbone, single head,
+    AND pair head together -- gradient flows to all three tracks in both the lookahead and the
+    real update (no freezing).
+
+    Contract (train batch `b` and meta-val batch `val` share layout):
+      * model(batch) -> (single_logits [Ntot,20,d], multi_cell_logits [P,d] | None), where the
+        pair track is driven by batch['pair_idx_i'/'pair_idx_j'/'pair_aa_i'/'pair_aa_j'].
+      * single_loss_fn(logits, y, mask, gamma, alpha, reduction) -> per-cell CE (nu15 distogram).
+      * double_ce_fn(multi_logits, batch) -> per-PAIR CE [P] (uses batch['pair_ddg'] target).
+      * aux_fn(single_logits, multi_logits, b) -> scalar: stab-rank aux (single + λ·double), added
+        to the real loss AFTER the meta step (NOT reweighted), exactly like reweight_step's aux.
+
+    base (the vector L2RW weights multiply) = concat(single per-cell CE [Ms], lam_multi * double
+    per-pair CE [Md]). meta-val loss = DMS single CE + lam_multi * DMS double CE under theta_hat.
+    Returns (loss, w_mean, w_frac_zero, n_single, n_double) or None if the batch has nothing."""
+    params = dict(model.named_parameters())
+    gamma = cfg.train.gamma
+    meta_lr = cfg.train.meta_lr
+    if val_alpha == "train":
+        val_alpha = alpha
+
+    # 1) train forward + combined per-unit base loss (single cells (+) double pair-cells)
+    single_f, multi_f, _ = model(b)
+    c_single = single_loss_fn(single_f, b["y"], single_eff_mask, gamma=gamma, alpha=alpha,
+                              reduction="none")                              # [Ms]
+    parts = [c_single] if c_single.numel() else []
+    n_single = int(c_single.numel())
+    n_double = 0
+    if multi_f is not None and multi_f.shape[0] > 0:
+        c_double = double_ce_fn(multi_f, b)                                  # [Md] per-pair CE
+        n_double = int(c_double.numel())
+        if n_double:
+            parts.append(lam_multi * c_double)
+    if not parts:
+        return None
+    base = torch.cat(parts, dim=0)                                          # [Ms + Md]
+    eps = torch.zeros(base.numel(), device=base.device, requires_grad=True)
+    l_f = (eps * base).sum()                                                # value 0, carries d/d eps
+
+    # 2) virtual SGD step over ALL trainable params (EGNN + single head + pair head)
+    tr_names = [n for n, p in params.items() if p.requires_grad]
+    grads = torch.autograd.grad(l_f, [params[n] for n in tr_names], create_graph=True,
+                                allow_unused=True)
+    gmap = dict(zip(tr_names, grads))
+    theta_hat = {n: (p - meta_lr * gmap[n] if gmap.get(n) is not None else p)
+                 for n, p in params.items()}
+
+    # 3) clean DMS meta-val (single (+) double) under the virtual params (dropout off)
+    was_training = model.training
+    model.eval()
+    try:
+        single_v, multi_v, _ = functional_call(model, theta_hat, (val,))
+        l_val = single_loss_fn(single_v, val["y"], val_single_mask, gamma=gamma, alpha=val_alpha)
+        if multi_v is not None and multi_v.shape[0] > 0:
+            l_val = l_val + lam_multi * double_ce_fn(multi_v, val).mean()
+    finally:
+        if was_training:
+            model.train()
+
+    # 4) meta-gradient w.r.t. eps -> per-unit weights (Ren2018 clamp+L1, or softmax mode)
+    grad_eps = torch.autograd.grad(l_val, eps, retain_graph=True)[0]        # [Ms+Md]
+    if getattr(cfg.train, "meta_weight_mode", "l2rw") == "softmax":
+        g = -grad_eps
+        g = (g - g.mean()) / (g.std() + 1e-8)
+        w = torch.softmax(g / max(float(cfg.train.meta_temp), 1e-6), dim=0)
+    else:
+        w_tilde = (-grad_eps).clamp(min=0.0)
+        denom = w_tilde.sum()
+        w = (w_tilde / denom) if float(denom) > 0.0 else w_tilde
+
+    # 5) real reweighted update (reuse the train forward graph) + aux stab-rank (NOT reweighted)
+    l_hat = (w.detach() * base).sum()
+    if aux_fn is not None:
+        l_hat = l_hat + aux_fn(single_f, multi_f, b)
+    if not torch.isfinite(l_hat):
+        raise RuntimeError(f"non-finite joint reweighted loss ({float(l_hat)}); "
+                           f"cids {b['cids'][:8]}")
+    opt.zero_grad()
+    l_hat.backward()
+    clip_grad_norm_(model.parameters(), clip)
+    opt.step()
+    return (float(l_hat.detach()), float(w.mean()), float((w == 0).float().mean()),
+            n_single, n_double)
+
+
+def joint_multi_reweight_step(model, b, single_eff_mask, val, val_single_mask, single_loss_fn,
+                              double_ce_fn, multi_ce_fn, opt, cfg, alpha, lam_double, lam_multi,
+                              aux_fn=None, clip: float = 5.0, val_alpha="train"):
+    """FULL-JOINT L2RW for the DoubleMutModel EXTENDED with the composed TRIPLE/MULTI path. The
+    per-example weights span single cells + double pair-cells + composed multi-mut combos, so the
+    virtual (meta) step reweights and moves EGNN + single + pair heads together. base = FoldX
+    (single CE, lam_double·double CE, lam_multi·composed-multi CE); meta-val = DMS (single CE +
+    lam_double·double CE + lam_multi·composed-multi CE) under theta_hat. aux (stab-rank single +
+    double + multi) is added to the real loss AFTER the meta step (NOT reweighted).
+
+      base multi CE = multi_ce_fn(combo_logits, b)  (per-combo CE on combo_ddg, dnu15 edges)
+      model(b) -> (single_logits, multi_cell_logits|None, multi_composed_logits|None)
+
+    Returns (loss, w_mean, w_frac_zero, n_single, n_double, n_multi) or None if nothing to train."""
+    params = dict(model.named_parameters())
+    gamma = cfg.train.gamma
+    meta_lr = cfg.train.meta_lr
+    if val_alpha == "train":
+        val_alpha = alpha
+
+    # 1) train forward + combined per-unit base loss (single (+) double (+) composed-multi)
+    single_f, multi_f, combo_f = model(b)
+    c_single = single_loss_fn(single_f, b["y"], single_eff_mask, gamma=gamma, alpha=alpha,
+                              reduction="none")                              # [Ms]
+    parts = [c_single] if c_single.numel() else []
+    n_single = int(c_single.numel()); n_double = n_multi = 0
+    if multi_f is not None and multi_f.shape[0] > 0:
+        c_double = double_ce_fn(multi_f, b)                                  # [Md]
+        n_double = int(c_double.numel())
+        if n_double:
+            parts.append(lam_double * c_double)
+    if combo_f is not None and combo_f.shape[0] > 0:
+        c_multi = multi_ce_fn(combo_f, b)                                    # [Mt] per-combo composed CE
+        n_multi = int(c_multi.numel())
+        if n_multi:
+            parts.append(lam_multi * c_multi)
+    if not parts:
+        return None
+    base = torch.cat(parts, dim=0)                                          # [Ms + Md + Mt]
+    eps = torch.zeros(base.numel(), device=base.device, requires_grad=True)
+    l_f = (eps * base).sum()
+
+    # 2) virtual SGD step over ALL trainable params
+    tr_names = [n for n, p in params.items() if p.requires_grad]
+    grads = torch.autograd.grad(l_f, [params[n] for n in tr_names], create_graph=True,
+                                allow_unused=True)
+    gmap = dict(zip(tr_names, grads))
+    theta_hat = {n: (p - meta_lr * gmap[n] if gmap.get(n) is not None else p)
+                 for n, p in params.items()}
+
+    # 3) clean DMS meta-val (single (+) double (+) composed-multi) under the virtual params
+    was_training = model.training
+    model.eval()
+    try:
+        single_v, multi_v, combo_v = functional_call(model, theta_hat, (val,))
+        l_val = single_loss_fn(single_v, val["y"], val_single_mask, gamma=gamma, alpha=val_alpha)
+        if multi_v is not None and multi_v.shape[0] > 0:
+            l_val = l_val + lam_double * double_ce_fn(multi_v, val).mean()
+        if combo_v is not None and combo_v.shape[0] > 0:
+            l_val = l_val + lam_multi * multi_ce_fn(combo_v, val).mean()
+    finally:
+        if was_training:
+            model.train()
+
+    # 4) meta-gradient w.r.t. eps -> per-unit weights
+    grad_eps = torch.autograd.grad(l_val, eps, retain_graph=True)[0]        # [Ms+Md+Mt]
+    if getattr(cfg.train, "meta_weight_mode", "l2rw") == "softmax":
+        g = -grad_eps
+        g = (g - g.mean()) / (g.std() + 1e-8)
+        w = torch.softmax(g / max(float(cfg.train.meta_temp), 1e-6), dim=0)
+    else:
+        w_tilde = (-grad_eps).clamp(min=0.0)
+        denom = w_tilde.sum()
+        w = (w_tilde / denom) if float(denom) > 0.0 else w_tilde
+
+    # 5) real reweighted update + aux stab-rank (single + double + multi; NOT reweighted)
+    l_hat = (w.detach() * base).sum()
+    if aux_fn is not None:
+        l_hat = l_hat + aux_fn(single_f, multi_f, combo_f, b)
+    if not torch.isfinite(l_hat):
+        raise RuntimeError(f"non-finite joint-multi reweighted loss ({float(l_hat)}); "
+                           f"cids {b['cids'][:8]}")
+    opt.zero_grad()
+    l_hat.backward()
+    clip_grad_norm_(model.parameters(), clip)
+    opt.step()
+    return (float(l_hat.detach()), float(w.mean()), float((w == 0).float().mean()),
+            n_single, n_double, n_multi)
+
+
+def pair_reweight_step(model, b, val, double_ce_fn, opt, cfg, aux_fn=None, clip: float = 5.0):
+    """DOUBLE-ONLY L2RW step for the DoubleMutModel when the default (EGNN backbone + single head)
+    is FROZEN and ONLY the pair (epistasis) head trains. All single-side losses are OFF: the base
+    the L2RW weights multiply is just the per-pair FoldX double CE, and the meta-val is DMS double
+    CE (single CE + single stab-rank are not computed at all). The virtual step differentiates only
+    the trainable pair params (the frozen backbone/single stay fixed in theta_hat), so this reweights
+    WHICH FoldX double cells to trust by their DMS-double meta-val alignment.
+
+    Contract: model(batch) -> (single_logits, multi_cell_logits [P,d] | None); double_ce_fn(multi,
+    batch) -> per-pair CE [P]; aux_fn(multi_logits, b) -> scalar double stab-rank aux, added to the
+    real loss AFTER the meta step (NOT reweighted). If the meta-val batch has no double pairs the
+    reweighting degenerates to a uniform mean double CE (+aux).
+    Returns (loss, w_mean, w_frac_zero, n_double) or None if the train batch has no double pairs."""
+    params = dict(model.named_parameters())
+    meta_lr = cfg.train.meta_lr
+
+    # 1) train forward -> per-pair double CE base (single head output ignored)
+    _, multi_f, _ = model(b)
+    if multi_f is None or multi_f.shape[0] == 0:
+        return None
+    base = double_ce_fn(multi_f, b)                                        # [Md] per-pair CE
+    if base.numel() == 0:
+        return None
+    n_double = int(base.numel())
+
+    has_meta = ("pair_idx_i" in val and val["pair_idx_i"].numel() > 0)
+    if has_meta:
+        eps = torch.zeros(base.numel(), device=base.device, requires_grad=True)
+        l_f = (eps * base).sum()                                           # value 0, carries d/d eps
+        # 2) virtual SGD step over trainable (pair) params only; frozen params unchanged in theta_hat
+        tr_names = [n for n, p in params.items() if p.requires_grad]
+        grads = torch.autograd.grad(l_f, [params[n] for n in tr_names], create_graph=True,
+                                    allow_unused=True)
+        gmap = dict(zip(tr_names, grads))
+        theta_hat = {n: (p - meta_lr * gmap[n] if gmap.get(n) is not None else p)
+                     for n, p in params.items()}
+        # 3) clean DMS double meta-val under the virtual params (dropout off)
+        was_training = model.training
+        model.eval()
+        try:
+            _, multi_v, _ = functional_call(model, theta_hat, (val,))
+            l_val = double_ce_fn(multi_v, val).mean()
+        finally:
+            if was_training:
+                model.train()
+        # 4) meta-gradient w.r.t. eps -> per-pair weights (Ren2018 clamp+L1, or softmax mode)
+        grad_eps = torch.autograd.grad(l_val, eps, retain_graph=True)[0]    # [Md]
+        if getattr(cfg.train, "meta_weight_mode", "l2rw") == "softmax":
+            g = -grad_eps
+            g = (g - g.mean()) / (g.std() + 1e-8)
+            w = torch.softmax(g / max(float(cfg.train.meta_temp), 1e-6), dim=0)
+        else:
+            w_tilde = (-grad_eps).clamp(min=0.0)
+            denom = w_tilde.sum()
+            w = (w_tilde / denom) if float(denom) > 0.0 else w_tilde
+    else:
+        w = torch.full_like(base, 1.0 / base.numel())                      # no double meta-val -> uniform
+
+    # 5) real reweighted update (reuse the train forward graph) + double stab-rank aux (NOT reweighted)
+    l_hat = (w.detach() * base).sum()
+    if aux_fn is not None:
+        l_hat = l_hat + aux_fn(multi_f, b)
+    if not torch.isfinite(l_hat):
+        raise RuntimeError(f"non-finite pair reweighted loss ({float(l_hat)}); cids {b['cids'][:8]}")
+    opt.zero_grad()
+    l_hat.backward()
+    clip_grad_norm_(model.parameters(), clip)
+    opt.step()
+    return (float(l_hat.detach()), float(w.mean()), float((w == 0).float().mean()), n_double)
+
+
 # ============================================================================================
 # IEG (Zhang et al. CVPR 2020, "Distilling Effective Supervision from Severe Label Noise")
 # ============================================================================================
