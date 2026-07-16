@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Train PairformerEpi: a pairwise-epistasis-residual head over a FROZEN additive EGNN backbone,
+SUPERVISED directly on experimental DMS multiple mutations.
+
+    ΔΔG(M) = Σ_i s(i,a_i) + Σ_{i<j} g(d_ij)·ε(i,a_i;j,a_j)          (s = frozen EGNN, ε = Pairformer)
+
+Loss = magnitude-reweighted Huber on the COMPOSED variant ΔΔG vs the experimental DMS ΔΔG, over
+ALL |M|>=2 (double n=2 AND n>=3). NO single loss (single ΔΔG is the frozen EGNN's job). Per-complex:
+the EGNN + Pairformer forward run exactly once per complex per step; every variant's loss gathers
+from the cached (s, z).
+
+Leak-free protocol (epistasis_cv_bb_folds.json, k=4 backbone-aligned folds):
+  * held-out fold = folds[fold]['test_cids'] (the DMS antibodies of the held-out antigen clusters)
+    -> the eval probe. TRAIN = DMS multi of the NON-held-out antibodies.
+  * frozen backbone = the FOLD-MATCHED l2rwsr_l3 checkpoint (--init-ckpt) whose training/meta-val did
+    NOT see the held-out fold's antigens.
+
+    srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=48G -t 12:00:00 \
+      pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+      python -u train_pairformer_epi.py --fold 0 \
+        --init-ckpt ckpt/l2rwsr_l3_cv_f0_*/ep5.pt --run-name pfepi_f0 \
+        > runs/pfepi_f0.log 2>&1
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import random
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from scipy.stats import spearmanr
+
+sys.path.insert(0, "/home/psh/MetaLearning")
+import config as C
+from collections import defaultdict
+from dataset import attach_if, attach_mpnn, collate, to_device
+from egnn.losses import masked_distribution_ce_loss, within_complex_rank_loss
+from egnn.pairformer_epi import PairformerEpi, N_AA
+from eval_double_mut import attach_geom, build_combo_arrays, load_dms_double, load_dms_multi
+from eval_pairformer_epi import evaluate, load_complex
+
+RUNS = C.RUNS_DIR
+FOLDS_JSON = C.CACHE_DIR / "epistasis_cv_bb_folds.json"
+# label_kind -> loss family. ddg = real ΔΔG (magnitude Huber); the proxies keep only within-complex
+# ORDER (assay-specific/compressed absolute scale) -> per-complex ranking loss.
+HUBER_KINDS = {"ddg"}
+RANK_KINDS = {"apparent_kd", "enrichment", "proxy_ratio", "specificity"}
+GAP_BY_KIND = {"apparent_kd": 0.25, "enrichment": 0.3, "proxy_ratio": 0.5, "specificity": 0.5}
+
+
+def gather_variants(cid: str, L: int):
+    """All experimental variants of a cid as (nodes[list], aas[list], ddg), doubles + n>=3,
+    validity-checked against the graph node count L. Uses eval_double_mut's DMS loaders."""
+    out = []
+    for r in load_dms_double().get(cid, []):
+        _ab, i, j, ai, aj, ddg = r
+        if 0 <= i < L and 0 <= j < L and 0 <= ai < N_AA and 0 <= aj < N_AA:
+            out.append(([i, j], [ai, aj], ddg))
+    for r in load_dms_multi().get(cid, []):
+        _ab, nodes, aas, ddg = r
+        if all(0 <= n < L for n in nodes) and all(0 <= a < N_AA for a in aas):
+            out.append((list(nodes), list(aas), ddg))
+    return out
+
+
+_REG_SINGLES = None
+
+
+def dms_single_by_cid():
+    """{cid: [(node_idx, aa_idx, ddg)]} experimental SINGLE-mutation DMS ΔΔG, from the chain-aware,
+    identity-verified reg labels (dms_labels_reg.json). Node/aa indices share the dms-graph node
+    order used by load_complex/gather_variants, so s[node,aa] gathers the matching prediction."""
+    global _REG_SINGLES
+    if _REG_SINGLES is None:
+        d = json.loads(C.REG_DMS_LABELS_JSON.read_text())
+        labs = d["labels"] if isinstance(d, dict) else d
+        m = defaultdict(list)
+        for r in labs:
+            m[r["cid"]].append((int(r["node_idx"]), int(r["aa_idx"]), float(r["ddg"])))
+        _REG_SINGLES = m
+    return _REG_SINGLES
+
+
+def leakfree_single_cids(test_cids):
+    """single-bearing DMS cids whose ANTIGEN CLUSTER is not shared with any held-out test_cid
+    (cluster granularity, cache/dms_antigen_cluster.json -- the same key group_kfold_by_cluster used,
+    so Trastuzumab/Pertuzumab count as distinct clusters). test_cids empty (=no-split overfit) => ALL
+    single-bearing cids. A cid is used iff it has a known cluster, that cluster isn't held out, and it
+    is not itself a held-out test cid."""
+    clu = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
+    singles = dms_single_by_cid()
+    held = {clu[c] for c in test_cids if c in clu}
+    return [cid for cid in singles
+            if cid in clu and clu[cid] not in held and cid not in set(test_cids)]
+
+
+def load_skempi_multi():
+    """cid -> [(nodes, aas, ddg_exp)] for SKEMPI multi (src=skempi_multi, n>=2; general PPI + ab-ag)."""
+    d = json.loads((C.CACHE_DIR / "epistasis_labels.json").read_text())
+    out = defaultdict(list)
+    for r in d.get("train_val", []) + d.get("eval", []):
+        if r.get("src") != "skempi_multi" or int(r["n_mut"]) < 2:
+            continue
+        nodes = [int(m["node_idx"]) for m in r["muts"]]
+        aas = [int(m["aa_idx"]) for m in r["muts"]]
+        out[r["cid"]].append((nodes, aas, float(r["ddg_exp"])))
+    return out
+
+
+def _stratify_by_n(variants, cap, rng):
+    """Sample `cap` variants spread as evenly as possible across the distinct n_mut orders present
+    (remainder to LOWER orders first), then uniformly within each order. Prevents a complex dominated
+    by one order (e.g. adali_landscape ~ all n=5-6) from swamping its own low-order (n=2,3) signal in
+    a single step. Returns <= cap variants."""
+    by_n = defaultdict(list)
+    for v in variants:
+        by_n[len(v[0])].append(v)
+    ns = sorted(by_n)
+    q, r = divmod(cap, len(ns))
+    out = []
+    for i, n in enumerate(ns):
+        quota = q + (1 if i < r else 0)
+        grp = by_n[n]
+        out += grp if len(grp) <= quota else rng.sample(grp, quota)
+    return out
+
+
+def load_skempi_complex(cid: str, device):
+    """SKEMPI graph (skempi_graph_path) + if/mpnn/geom -> (d_cpu, b_dev, cb_dev) or None."""
+    p = C.skempi_graph_path(cid)
+    if not p.exists():
+        return None
+    d = torch.load(p, map_location="cpu", weights_only=False)
+    attach_mpnn(d, cid, dms=False, required=True)
+    attach_if(d, cid, dms=False, required=True, want_unbound=True)
+    attach_geom(d)
+    b = to_device(collate([d]), device)
+    cb = d["cb_pos"].to(device).float()
+    return d, b, cb
+
+
+def load_ddg_sources_multi(kinds, drop_nonbinders=True, max_load=0, rng=None):
+    """bare cid -> {'kind': label_kind, 'variants': [(nodes, aas, ddg_exp, binding)]} for the
+    ddg_sources abag+ppi MULTI subset (n_mut>=2), EXCLUDING src=skempi (handled by --use-skempi to
+    avoid double-count). Asserts ONE label_kind per cid. For HUBER_KINDS, censored non-binders
+    (binding==0, lower-bound ddg) are dropped when drop_nonbinders; for proxy kinds they are kept
+    (binder/non-binder order is informative). max_load caps variants/complex (dense apparent_kd/enrichment)."""
+    import data_prep.ddg_sources as D
+    raw = json.loads(D.DDG_LABELS_JSON.read_text())
+    recs = raw["records"] if isinstance(raw, dict) and "records" in raw else raw
+    out, seen_kind = {}, {}
+    for r in recs:
+        if r.get("interaction") not in ("abag", "ppi") or int(r["n_mut"]) < 2:
+            continue
+        if r.get("src") == "skempi":
+            continue
+        lk = r.get("label_kind", "ddg")
+        if lk not in kinds:
+            continue
+        b = int(r.get("binding", 1))
+        if drop_nonbinders and lk in HUBER_KINDS and b == 0:
+            continue
+        cid = r["cid"]
+        if cid in seen_kind and seen_kind[cid] != lk:
+            raise ValueError(f"{cid}: mixed label_kind {seen_kind[cid]} vs {lk}")
+        seen_kind[cid] = lk
+        nodes = [int(m["node_idx"]) for m in r["muts"]]
+        aas = [int(m["aa_idx"]) for m in r["muts"]]
+        out.setdefault(cid, {"kind": lk, "variants": []})["variants"].append(
+            (nodes, aas, float(r["ddg_exp"]), b))
+    if max_load:
+        for cid, e in out.items():
+            if len(e["variants"]) > max_load:
+                e["variants"] = rng.sample(e["variants"], max_load)
+    return out
+
+
+def load_ddg_sources_complex(cid, device):
+    """ddg_sources src graph + mpnn/if(bound+unbound)/geom from D.src_* paths -> (d,b,cb) or None.
+    Mirrors load_skempi_complex but reads the ddg_sources namespace via attach_*(path=...)."""
+    import data_prep.ddg_sources as D
+    p = D.src_graph_path(cid)
+    if not p.exists():
+        return None
+    d = torch.load(p, map_location="cpu", weights_only=False)
+    attach_mpnn(d, cid, dms=False, required=True, path=D.src_mpnn_path(cid))
+    attach_if(d, cid, dms=False, required=True, want_unbound=True, path=D.src_if_path(cid))
+    attach_geom(d)
+    b = to_device(collate([d]), device)
+    cb = d["cb_pos"].to(device).float()
+    return d, b, cb
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fold", type=int, default=0, help="held-out CV fold (0..k-1); ignored if --no-split")
+    ap.add_argument("--no-split", type=int, default=0,
+                    help="1 = OVERFITTING check: train on ALL DMS multi and eval on the SAME ALL DMS "
+                         "(no held-out). Leakage intended -- measures fitting capacity, not generalization.")
+    ap.add_argument("--folds", default=str(FOLDS_JSON))
+    ap.add_argument("--init-ckpt", required=True,
+                    help="FOLD-MATCHED l2rwsr_l3 ckpt (glob ok); frozen EGNN backbone + single head")
+    ap.add_argument("--run-name", default=None)
+    ap.add_argument("--epochs", type=int, default=120)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--weight-decay", type=float, default=1e-2)
+    ap.add_argument("--grad-accum", type=int, default=1, help="complexes per optimizer step")
+    ap.add_argument("--max-var", type=int, default=2048, help="variants sampled per complex per step")
+    ap.add_argument("--stratify-nmut", type=int, default=1,
+                    help="1 = sample a complex's max_var variants EVENLY across its n_mut orders "
+                         "(handles the adali_landscape n=5-6 skew); 0 = uniform sampling")
+    ap.add_argument("--dms-repeat", type=int, default=1,
+                    help="repeat each DMS complex this many times per epoch (oversample) so DMS is not "
+                         "diluted by the ~116 SKEMPI complexes; ~16 balances DMS vs SKEMPI update counts.")
+    ap.add_argument("--use-skempi", type=int, default=0,
+                    help="1 = add SKEMPI multi (general PPI + ab-ag) to training, excluding SKEMPI "
+                         "complexes whose antigen overlaps this fold's held-out DMS antigens (leak-safe).")
+    # ---- ddg_sources aug (abag + general-PPI combinatorial, leak-safe per fold; label-kind losses) ----
+    ap.add_argument("--use-ddgsrc", type=int, default=0,
+                    help="1 = add the ddg_sources abag+ppi MULTI subset (excl src=skempi), dropping any "
+                         "complex whose antigen leaks this fold's held-out DMS antigens (ddgsrc-exclude).")
+    ap.add_argument("--ddgsrc-exclude", default=str(C.DDGSRC_DMS_EXCLUDE_JSON),
+                    help="leak map {ddg_cid: [DMS antigen names]} from build_ddgsrc_dms_exclude.py.")
+    ap.add_argument("--ddgsrc-kinds", default="ddg,apparent_kd,enrichment",
+                    help="comma list of label_kinds to include (ddg->Huber; others->within-complex rank).")
+    ap.add_argument("--rank-weight-proxy", type=float, default=1.0,
+                    help="weight of the within-complex ranking loss (PRIMARY loss for RANK_KINDS complexes).")
+    ap.add_argument("--ddgsrc-drop-nonbinders", type=int, default=1,
+                    help="1 = drop binding==0 (censored lower-bound) variants for ddg-kind ddg_sources complexes.")
+    ap.add_argument("--ddgsrc-max-load", type=int, default=0,
+                    help="cap variants LOADED per ddg_sources complex (0=all; bounds dense apparent_kd/enrichment).")
+    ap.add_argument("--ddgsrc-repeat", type=int, default=1, help="oversample ddg_sources complexes/epoch.")
+    ap.add_argument("--rank-gap", type=float, default=0.25,
+                    help="default target-gap δ for the within-complex rank loss (per-kind override via GAP_BY_KIND).")
+    ap.add_argument("--rank-tau", type=float, default=1.0, help="logistic temperature on Δpred in the rank loss.")
+    ap.add_argument("--rank-gap-cap", type=float, default=2.0, help="cap on the |Δy| pair weight in the rank loss.")
+    ap.add_argument("--nonbinder-cap", type=int, default=128,
+                    help="max non-binders kept per complex before pairing (avoid binder/non-binder swamp).")
+    ap.add_argument("--rank-max-var", type=int, default=512,
+                    help="variants subsampled per RANK_KINDS complex per step (separate from --max-var).")
+    ap.add_argument("--max-l", type=int, default=400,
+                    help="skip complexes with > max_l nodes (Pairformer triangle-attn is O(L^3); a few "
+                         "SKEMPI complexes are huge, e.g. 1KBH L=2012, and would OOM).")
+    ap.add_argument("--unfreeze-egnn", type=int, default=0,
+                    help="1 = train the EGNN single track jointly: the double-track (pairwise/composed) "
+                         "gradient flows into the EGNN via h and s, instead of a frozen backbone. Add "
+                         "--single-loss-weight so the single track keeps learning single mutations.")
+    ap.add_argument("--egnn-lr", type=float, default=1e-4,
+                    help="lr for the (pretrained) EGNN backbone when --unfreeze-egnn (smaller than "
+                         "--lr so the SOTA single model is fine-tuned, not overwritten).")
+    ap.add_argument("--single-loss-weight", type=float, default=0.0,
+                    help=">0 = add a nu15 distribution-CE single-mutation loss on the single head logits "
+                         "(target = experimental DMS single ΔΔG, dms_labels_reg.json, hard-binned on the "
+                         "nu15 edges), so the unfrozen single track keeps predicting the single ΔΔG "
+                         "distribution while the pairwise head learns epistasis. Needs --unfreeze-egnn.")
+    ap.add_argument("--epi-reweight", type=float, default=1.0,
+                    help="Huber weight = 1 + w·|ddg - Σs| (mean-normalised); upweights epistatic "
+                         "variants to fight the ε≈0 collapse. 0 = plain Huber.")
+    ap.add_argument("--huber-beta", type=float, default=1.0)
+    # model hyperparams
+    ap.add_argument("--d-single", type=int, default=384)
+    ap.add_argument("--d-pair", type=int, default=128)
+    ap.add_argument("--n-block", type=int, default=4)
+    ap.add_argument("--relpos-k", type=int, default=32)
+    ap.add_argument("--rbf-k", type=int, default=16)
+    ap.add_argument("--rbf-max", type=float, default=22.0)
+    ap.add_argument("--p-drop", type=float, default=0.1)
+    ap.add_argument("--single-to-pair", type=int, default=1)
+    ap.add_argument("--use-gate", type=int, default=1)
+    ap.add_argument("--gate-thresh", type=float, default=10.0)
+    ap.add_argument("--eps-init-scale", type=float, default=0.1,
+                    help="scale of the ε-head last layer init. <1 => ε starts near-additive (a "
+                         "strong stable init since additive is a good baseline, esp. for n>=3 where "
+                         "Σ over C(k,2) pairs amplifies per-pair noise). NEVER 0 (blocks gradient).")
+    ap.add_argument("--use-pair-rep", type=int, default=1,
+                    help="0 = ε from AA+distance only (no Pairformer z_ij) -- a maximally-transferable "
+                         "ε=g(d)·MLP(aa embeds); tests whether the high-capacity z_ij is the overfit source.")
+    ap.add_argument("--rank-weight", type=float, default=0.0,
+                    help=">0 = add a WITHIN-antibody pairwise-ranking aux loss on the composed ΔΔG "
+                         "(softplus(-sign(Δtgt)·Δpred)). Since Σs is frozen this optimizes ε to reorder "
+                         "a complex's variants = the eval metric, ignoring the monotone global component.")
+    ap.add_argument("--rank-min-n", type=int, default=2,
+                    help="only include variants with n_mut>=this in the ranking aux loss.")
+    ap.add_argument("--eps-l2", type=float, default=0.0,
+                    help=">0 = L2 shrinkage penalty on the per-pair gated ε magnitude, so ε stays additive "
+                         "except where strongly supported (transferable pair corrections survive).")
+    ap.add_argument("--moment-head", type=int, default=0,
+                    help="1 = add a per-variant correction MLP on the single-effect MULTISET moments "
+                         "[Σs,mean,std,max,min,n] -- a structure-free UNIVERSAL non-monotone reorder term. "
+                         "Test with --use-pair-rep 0 to isolate it from the pairwise ε.")
+    ap.add_argument("--bin-scheme", default="nu15")
+    ap.add_argument("--n-bins", type=int, default=15)
+    ap.add_argument("--dist-lo", type=float, default=-4.0)
+    ap.add_argument("--dist-hi", type=float, default=8.0)
+    ap.add_argument("--val-every", type=int, default=1)
+    ap.add_argument("--save-epoch-ckpts", action="store_true")
+    ap.add_argument("--seed", type=int, default=2022)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+    torch.manual_seed(a.seed); np.random.seed(a.seed)
+    rng = random.Random(a.seed)
+    dev = a.device
+    run_name = a.run_name or f"pfepi_f{a.fold}"
+
+    # ---- fold / leak-free cid partition ----
+    folds = json.loads(Path(a.folds).read_text())
+    fold = folds["folds"][a.fold % folds["k"]]
+    dms_cids = sorted(set(load_dms_double()) | set(load_dms_multi()))
+    if a.no_split:
+        test_cids = set()                                    # nothing held out (overfitting check)
+        train_cids = dms_cids
+        print(f"[pfepi] NO-SPLIT overfitting check: train==eval on ALL {len(dms_cids)} DMS complexes "
+              f"(no held-out)", flush=True)
+    else:
+        if not (0 <= a.fold < folds["k"]):
+            raise ValueError(f"--fold {a.fold} out of range 0..{folds['k']-1}")
+        test_cids = set(fold["test_cids"])
+        train_cids = [c for c in dms_cids if c not in test_cids]
+        print(f"[pfepi] fold {a.fold}/{folds['k']}  held-out antigens={fold.get('test_antigens')}  "
+              f"test_cids={sorted(test_cids)}  train complexes={len(train_cids)}", flush=True)
+
+    # ---- bins (nu15 single centers + edges for the single distribution-CE loss) + model warm-start ----
+    edges, centers = C.dist_bins(a.bin_scheme, a.dist_lo, a.dist_hi, a.n_bins)
+    ck_path = sorted(glob.glob(a.init_ckpt))[-1] if "*" in a.init_ckpt else a.init_ckpt
+    ck = torch.load(ck_path, map_location="cpu", weights_only=False)
+    model = PairformerEpi(
+        egnn_kwargs=ck["model_kwargs"], centers=centers, n_bins=a.n_bins,
+        d_single=a.d_single, d_pair=a.d_pair, n_block=a.n_block, p_drop=a.p_drop,
+        relpos_k=a.relpos_k, rbf_k=a.rbf_k, rbf_max=a.rbf_max,
+        single_to_pair=bool(a.single_to_pair), use_gate=bool(a.use_gate),
+        gate_thresh=a.gate_thresh, eps_init_scale=a.eps_init_scale,
+        use_pair_rep=bool(a.use_pair_rep), moment_head=bool(a.moment_head)).to(dev)
+    missing, unexpected = model.egnn.load_state_dict(ck["model_state"], strict=False)
+    if a.unfreeze_egnn:                      # joint training: double-track grad flows into single track
+        for p in model.egnn.parameters():
+            p.requires_grad_(True)
+        egnn_params = [p for p in model.egnn.parameters()]
+        other = [p for n, p in model.named_parameters() if not n.startswith("egnn.")]
+        opt = torch.optim.AdamW([{"params": other, "lr": a.lr},
+                                 {"params": egnn_params, "lr": a.egnn_lr}],
+                                weight_decay=a.weight_decay)
+        print(f"[pfepi] UNFREEZE EGNN: single track trainable (egnn_lr={a.egnn_lr}); pairwise/composed "
+              f"gradient flows into the EGNN via h & s. single_loss_weight={a.single_loss_weight}", flush=True)
+    else:
+        for p in model.egnn.parameters():    # freeze the additive backbone (EGNN + single head)
+            p.requires_grad_(False)
+        opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad],
+                                lr=a.lr, weight_decay=a.weight_decay)
+    n_par = sum(p.numel() for p in model.parameters())
+    n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    print(f"[pfepi] warm-start egnn from {ck_path} (missing={len(missing)} unexpected={len(unexpected)}); "
+          f"params={n_par/1e6:.2f}M trainable={n_tr/1e6:.2f}M", flush=True)
+
+    # ---- preload multi (double + n>=3) training complexes + their variants once ----
+    cache = {}
+    kind_of = {}                              # cache-key -> label_kind (default "ddg"); routes step_loss
+    for cid in train_cids:
+        try:
+            got = load_complex(cid, dev)
+        except Exception as e:  # noqa: BLE001
+            print(f"[skip-load] {cid}: {e}", flush=True); got = None
+        if got is None:
+            continue
+        d, b, cb = got
+        L = int(b["num_nodes"])
+        if L > a.max_l:
+            print(f"[skip-large] {cid}: L={L} > max_l={a.max_l}", flush=True); continue
+        variants = gather_variants(cid, L)
+        if variants:
+            cache[cid] = (d, b, cb, variants)
+
+    # ---- single-mutation set: ALL DMS complexes whose antigen CLUSTER is leak-free vs the held-out
+    #      fold (cluster granularity). Needs an UNFROZEN single track (s is detached otherwise, so the
+    #      single loss could not train it). single-only complexes (no n>=2 variants) are loaded too and
+    #      trained by the single loss alone. ----
+    single_cache = {}                         # cid -> (nodes[T], aas[T], ddg[T]) DMS single labels
+    do_single = a.single_loss_weight > 0 and a.unfreeze_egnn
+    if a.single_loss_weight > 0 and not a.unfreeze_egnn:
+        print("[pfepi] WARN: --single-loss-weight>0 ignored without --unfreeze-egnn (s is detached)", flush=True)
+    if do_single:
+        singles_by_cid = dms_single_by_cid()
+        lf = leakfree_single_cids(test_cids)
+        n_single_lab = n_so = 0
+        for cid in lf:
+            if cid not in cache:              # single-only complex: load graph, no multi variants
+                try:
+                    got = load_complex(cid, dev)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[skip-load-single] {cid}: {e}", flush=True); got = None
+                if got is None:
+                    continue
+                d, b, cb = got
+                if int(b["num_nodes"]) > a.max_l:
+                    print(f"[skip-large-single] {cid}: L>{a.max_l}", flush=True); continue
+                cache[cid] = (d, b, cb, [])   # empty variants -> single loss only
+                n_so += 1
+            L = int(cache[cid][1]["num_nodes"])
+            sg = [(n, aa, g) for (n, aa, g) in singles_by_cid.get(cid, [])
+                  if 0 <= n < L and 0 <= aa < N_AA]
+            if sg:
+                single_cache[cid] = (
+                    torch.tensor([x[0] for x in sg], device=dev, dtype=torch.long),
+                    torch.tensor([x[1] for x in sg], device=dev, dtype=torch.long),
+                    torch.tensor([x[2] for x in sg], device=dev, dtype=torch.float32))
+                n_single_lab += len(sg)
+        print(f"[pfepi] single loss ON (w={a.single_loss_weight}): {len(single_cache)} leak-free "
+              f"complexes ({n_so} single-only) with {n_single_lab} DMS single labels "
+              f"(held-out clusters excluded)", flush=True)
+    if a.use_skempi:
+        sk = load_skempi_multi()
+        excl = {x.upper() for x in fold.get("skempi_train_exclude_pdbs", [])}
+        n_sk_c = n_sk_v = 0
+        for cid in sorted(sk):
+            if cid.split("_")[0].upper() in excl:
+                continue
+            try:
+                got = load_skempi_complex(cid, dev)
+            except Exception:  # noqa: BLE001
+                got = None
+            if got is None:
+                continue
+            d, b, cb = got
+            L = int(b["num_nodes"])
+            if L > a.max_l:
+                print(f"[skip-large] SKEMPI {cid}: L={L} > max_l={a.max_l}", flush=True); continue
+            variants = [(ns, ax, g) for (ns, ax, g) in sk[cid]
+                        if all(0 <= n < L for n in ns) and all(0 <= x < N_AA for x in ax)]
+            if variants:
+                cache[f"SK:{cid}"] = (d, b, cb, variants); n_sk_c += 1; n_sk_v += len(variants)
+        print(f"[pfepi] + SKEMPI: {n_sk_c} complexes, {n_sk_v} variants "
+              f"(excluded {len(excl)} leaky PDB(s) for this fold)", flush=True)
+    if a.use_ddgsrc:
+        ds = load_ddg_sources_multi({x.strip() for x in a.ddgsrc_kinds.split(",") if x.strip()},
+                                    drop_nonbinders=bool(a.ddgsrc_drop_nonbinders),
+                                    max_load=a.ddgsrc_max_load, rng=rng)
+        exp = Path(a.ddgsrc_exclude)
+        leak = json.loads(exp.read_text()).get("leak", {}) if exp.exists() else {}
+        if not exp.exists():
+            print(f"[pfepi] WARN: ddgsrc-exclude {exp} missing -> NO leak filtering (run "
+                  f"build_ddgsrc_dms_exclude.py first!)", flush=True)
+        held = set() if a.no_split else set(fold.get("test_antigens", []))
+        n_c = n_v = n_excl = 0
+        by_kind = defaultdict(int)
+        for cid in sorted(ds):
+            if held & set(leak.get(cid, [])):
+                n_excl += 1; continue
+            try:
+                got = load_ddg_sources_complex(cid, dev)
+            except Exception as e:  # noqa: BLE001
+                print(f"[skip-load] DDGSRC {cid}: {e}", flush=True); got = None
+            if got is None:
+                continue
+            d, b, cb = got
+            L = int(b["num_nodes"])
+            if L > a.max_l:
+                print(f"[skip-large] DDGSRC {cid}: L={L} > max_l={a.max_l}", flush=True); continue
+            lk = ds[cid]["kind"]
+            variants = [(ns, ax, g, bd) for (ns, ax, g, bd) in ds[cid]["variants"]
+                        if all(0 <= n < L for n in ns) and all(0 <= x < N_AA for x in ax)]
+            if lk in RANK_KINDS and len(variants) < 3:       # need >=3 variants to form a ranking
+                continue
+            if variants:
+                cache[f"DS:{cid}"] = (d, b, cb, variants); kind_of[f"DS:{cid}"] = lk
+                n_c += 1; n_v += len(variants); by_kind[lk] += 1
+        print(f"[pfepi] + DDGSRC: {n_c} complexes ({dict(by_kind)}), {n_v} variants "
+              f"(excluded {n_excl} leaky for held antigens {sorted(held)})", flush=True)
+    sk_keys = [k for k in cache if str(k).startswith("SK:")]
+    ds_keys = [k for k in cache if str(k).startswith("DS:")]
+    multi_keys = [k for k in cache if not str(k).startswith(("SK:", "DS:")) and cache[k][3]]
+    so_keys = [k for k in cache if not str(k).startswith(("SK:", "DS:")) and not cache[k][3]]  # single-only
+    use_cids = (multi_keys * max(1, a.dms_repeat) + so_keys + sk_keys
+                + ds_keys * max(1, a.ddgsrc_repeat))       # oversample DMS multi vs SKEMPI/DDGSRC
+    n_var = sum(len(cache[k][3]) for k in cache)
+    print(f"[pfepi] complexes: {len(multi_keys)} DMS-multi (x{max(1,a.dms_repeat)}) + {len(so_keys)} "
+          f"single-only + {len(sk_keys)} SKEMPI + {len(ds_keys)} DDGSRC (x{max(1,a.ddgsrc_repeat)}) "
+          f"=> {len(use_cids)} update-steps/epoch | total variants(n>=2)={n_var}", flush=True)
+    if not use_cids:
+        raise RuntimeError("no usable training complexes for this fold")
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    run_dir = RUNS / f"{run_name}_{ts}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(json.dumps({**vars(a), "init_ckpt_resolved": ck_path}, indent=1))
+    history = []; best = -1e9; best_ep = -1
+
+    @torch.no_grad()
+    def eval_singles():
+        """avg (per-complex) & pooled Spearman of s[node,aa] vs DMS single ΔΔG over single_cache cids.
+        NOTE: single_cache = the leak-free TRAINING complexes, so this is a TRAIN-set single ρ (a
+        fitting monitor), NOT held-out generalization. Held-out single ρ is measured separately in
+        analysis/oof_pairformer_epi.py --with-single (on the fold's test_cids). NaN if single loss off."""
+        if not single_cache:
+            return float("nan"), float("nan")
+        model.eval(); per, pp, pe = [], [], []
+        for cid in single_cache:
+            d, b, cb, _ = cache[cid]
+            _, s = model.encode_single(b, grad=False)
+            sn, sa, sgt = single_cache[cid]
+            pr = s[sn, sa].cpu().numpy(); ex = sgt.cpu().numpy()
+            pp += pr.tolist(); pe += ex.tolist()
+            if len(pr) > 2:
+                r = spearmanr(pr, ex).correlation
+                if r == r:
+                    per.append(r)
+        avg = float(np.mean(per)) if per else float("nan")
+        pooled = float(spearmanr(pp, pe).correlation) if len(pp) > 2 else float("nan")
+        return avg, pooled
+
+    def step_loss(cid):
+        d, b, cb, variants = cache[cid]
+        model.egnn.eval()                                   # deterministic backbone (no dropout/BN drift)
+        h, s, lg = model.encode_single(b, grad=bool(a.unfreeze_egnn), return_logits=True)
+        loss = s.sum() * 0.0                                # grad-carrying zero base (variants may be empty)
+        if variants:                                        # multi/double composed loss (skip single-only)
+            lk = kind_of.get(cid, "ddg")                    # label_kind routes the loss family
+            cap = a.rank_max_var if lk in RANK_KINDS else a.max_var
+            z = model.pair_reps(h, d, b["aa_idx"], b["side"], dev)
+            if a.stratify_nmut and len(variants) > cap:
+                vs = _stratify_by_n(variants, cap, rng)
+            else:
+                vs = variants if len(variants) <= cap else rng.sample(variants, cap)
+            combos = [(v[0], v[1]) for v in vs]             # (nodes, aas); v may be 3- or 4-tuple
+            tgt = torch.tensor([v[2] for v in vs], device=dev, dtype=torch.float32)
+            nmut = torch.tensor([len(v[0]) for v in vs], device=dev)
+            bind = torch.tensor([int(v[3]) if len(v) > 3 else 1 for v in vs], device=dev)
+            arr, _ = build_combo_arrays(combos, 0, dev)
+            pred, eps_raw = model.composed_ddg(s, z, b["aa_idx"], cb, arr, return_eps=True)   # [Q],[P]
+            if lk in RANK_KINDS:
+                # PROXY (apparent_kd/enrichment/proxy_ratio): absolute scale untrustworthy -> the PRIMARY
+                # loss is within-complex ranking on the composed ΔΔG (Σs frozen -> grad flows only to ε).
+                keep = nmut >= a.rank_min_n
+                if int(keep.sum()) >= 3:
+                    loss = loss + a.rank_weight_proxy * within_complex_rank_loss(
+                        pred[keep], tgt[keep], bind[keep], tau=a.rank_tau,
+                        gap=GAP_BY_KIND.get(lk, a.rank_gap), gap_cap=a.rank_gap_cap,
+                        nonbinder_cap=a.nonbinder_cap)
+            else:
+                # ddg (real ΔΔG): magnitude-reweighted Huber, upweight by epistasis size |ddg - Σs|
+                sv = s[arr["combo_single_node"], arr["combo_single_aa"]]
+                add = s.new_zeros(int(arr["n_combo"])).index_add(0, arr["combo_single_gid"], sv).detach()
+                w = 1.0 + a.epi_reweight * (tgt - add).abs()
+                w = w / w.mean().clamp_min(1e-6)
+                loss = loss + (w * F.smooth_l1_loss(pred, tgt, beta=a.huber_beta, reduction="none")).mean()
+                if a.rank_weight > 0:                        # optional within-antibody rank AUX (DMS/ddg)
+                    keep = nmut >= a.rank_min_n
+                    if int(keep.sum()) >= 3:
+                        loss = loss + a.rank_weight * within_complex_rank_loss(
+                            pred[keep], tgt[keep], bind[keep], tau=a.rank_tau,
+                            gap=a.rank_gap, gap_cap=a.rank_gap_cap, nonbinder_cap=a.nonbinder_cap)
+            # ε-magnitude shrinkage (keep only strongly-supported, transferable pair corrections)
+            if a.eps_l2 > 0 and eps_raw.numel():
+                loss = loss + a.eps_l2 * eps_raw.pow(2).mean()
+        # single-mutation loss: nu15 distribution-CE on the single head logits (the single track keeps
+        # predicting the full ΔΔG DISTRIBUTION, as l2rwsr_l3 was trained; target = exp single ΔΔG
+        # hard-binned on the nu15 edges), NOT a Huber on the decoded mean.
+        if a.single_loss_weight > 0 and cid in single_cache:
+            sn, sa, sgt = single_cache[cid]
+            site_logits = lg[sn, sa]                                # [T, n_bins] nu15 distogram logits
+            m = torch.ones(site_logits.shape[0], device=dev)
+            single_ce = masked_distribution_ce_loss(site_logits, sgt, m, edges=edges)
+            loss = loss + a.single_loss_weight * single_ce
+        return loss
+
+    for ep in range(a.epochs):
+        model.train()
+        random.Random(a.seed + ep).shuffle(use_cids)
+        t0 = time.time(); sum_l = 0.0; nb = 0
+        opt.zero_grad()
+        for i, cid in enumerate(use_cids):
+            loss = step_loss(cid)
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"non-finite loss at {cid}: {float(loss)}")
+            (loss / a.grad_accum).backward()
+            sum_l += float(loss.detach()); nb += 1
+            if (i + 1) % a.grad_accum == 0 or (i + 1) == len(use_cids):
+                torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+                opt.step(); opt.zero_grad()
+        dt = time.time() - t0
+        rec = {"epoch": ep, "loss": sum_l / max(nb, 1)}
+        line = f"[ep {ep:03d}] loss {rec['loss']:.4f} ({dt:.0f}s)"
+        if ep % a.val_every == 0 or ep == a.epochs - 1:
+            res = evaluate(model, dev, only_cids=(None if a.no_split else test_cids), verbose=False, multi=True)
+            rec.update(res)
+            scores = [res[k] for k in ("double_avg", "multi_avg") if res.get(k) == res.get(k)]
+            score = float(np.mean(scores)) if scores else float("-inf")
+            rec["score"] = score
+            line += (f" | held-out double ρ {res['double_avg']:.4f} (add {res['double_add_avg']:.4f}) "
+                     f"multi ρ {res['multi_avg']:.4f} (add {res['multi_add_avg']:.4f}) score {score:.4f}")
+            if a.single_loss_weight > 0:
+                s_avg, s_pooled = eval_singles()
+                rec["single_avg"] = s_avg; rec["single_pooled"] = s_pooled
+                line += f" | TRAIN single ρ avg {s_avg:.4f} pooled {s_pooled:.4f}"
+            if score > best:
+                best = score; best_ep = ep
+                torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
+                            "fold": a.fold, "epoch": ep, "eval": res}, run_dir / "best.pt")
+                line += "  *BEST*"
+        if a.save_epoch_ckpts:
+            torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
+                        "fold": a.fold, "epoch": ep}, run_dir / f"ep{ep}.pt")
+        print(line, flush=True)
+        history.append(rec); (run_dir / "history.json").write_text(json.dumps(history, indent=1))
+
+    print(f"[pfepi] done. best score {best:.4f} @ ep{best_ep} -> {run_dir/'best.pt'}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
