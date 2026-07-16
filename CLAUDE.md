@@ -29,6 +29,27 @@ AFTER reweighting) preserves/raises EF. vs no-ML baseline: bulk avg-ρ significa
 p=2.4e-6), EF not hurt (McNemar ns). Evaluated in `figures/stabrank/` (ef_curves_l2rw_byEF,
 spearman_violin, paired vs FT+sr, vs no-ML); judge bulk by AVERAGE per-antibody Spearman.
 
+**MULTIPLE-mutation head DEFAULT (STANDING, user 2026-07-13) = `PairformerEpi` (`egnn/pairformer_epi.py`):**
+pairwise-epistasis RESIDUAL on the FROZEN single default above. For a variant M={(i,a_i)},
+`ΔΔG(M) = Σ_i s(i,a_i) + Σ_{i<j} g(d_ij)·ε(i,a_i;j,a_j)`: `s` = frozen `l2rwsr_l3` single conditional
+mean (nu15); `ε` = team-gm Pairformer pair-rep `z_ij` → **scalar** head `MLP([z_ij, e(WT_i),e(a),e(WT_j),e(b)])`
+(NOT a distogram — avoids central-bin collapse), symmetrised, × a learned **soft Cβ-distance gate** `g(d)`
+(sigmoid soft-cutoff, τ≈10Å; strong-decay init → capacity on contacting pairs). Pairformer single track =
+[EGNN embedding ‖ WT 1hot ‖ side 1hot], pair init = relpos + N/CA/C RBF, single→pair OuterProduct +
+pair→single AttnPairBias per block; the full `[L,L,400]` is NEVER materialised (only queried pairs).
+Trained PER-COMPLEX (EGNN+Pairformer forward ONCE/complex), DMS-supervised on ALL `|M|≥2` (double n=2 +
+n≥3) with magnitude-reweighted Huber; leak-free antigen-cluster **4-fold** (`cache/epistasis_cv_bb_folds.json`),
+frozen backbone fold-matched `ckpt/l2rwsr_l3_cv_f{f}_*/ep5.pt` (VERIFIED same group_kfold split as the
+epistasis folds). `train_pairformer_epi.py` / `eval_pairformer_epi.py` / `analysis/oof_pairformer_epi.py`
+(shared + per-fold best epoch); `analysis/epi_order_decomposition.py` = model-free ceiling. Ported
+`egnn/_teamgm_import.py`+`egnn/pairformer_epistasis.py` from branch `epistasis-pairformer`; added pixi deps
+einops/pydantic/jaxtyping/beartype/wandb. **Result (leak-free OOF, avg per-ab Spearman):** double TIES
+additive Σs (~0.42, ns); n≥3 multi 0.302 vs 0.280 (shared e*, ns) / 0.334 vs 0.280 (per-fold), big per-antibody
+wins where additive is blind (ABC101 0.02→0.24, ABC108 0.05→0.20). GOTCHA: never zero-init the ε-head last
+layer (sole ε path → blocks all upstream gradient; use `eps_init_scale=0.1`). SUPERSEDES the OPM
+`DoubleMutModel` (`egnn/double_mut.py`) and the set-head (`train_multiset.py`) as the default
+multi-mutation predictor. Figures in `figures/pfepi_oof/`; see memory `pairformer-epi-residual-result`.
+
 **Prior default (SUPERSEDED 2026-07-09) = `fbpp_ifbu_noesm`: no-ESM + IF(bound+unbound), 4-mixed, no-meta.**
 Distogram head with no ESM2 and IF(b+u), trained single-stage on the 4-mixed pseudo-label set
 (`data.label_source=foldx+baddg+promptddg+p1pred`, `train.use_metalearn=false`; `scripts/sbatch_fbpp_ifbu_noesm.sh`,
