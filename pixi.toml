@@ -24,6 +24,15 @@ tqdm = "*"
 pyyaml = "*"             # YAML run configs
 matplotlib = "*"         # correlation / result plots
 easydict = ">=1.13,<2"
+# team-gm Pairformer import-time deps (pure-python). Heavy/fragile ones
+# (lightning, cuequivariance_torch) are NOT installed -- only imported at module
+# top-level and never called under implementation=PYTORCH, so
+# egnn/_teamgm_import.py injects lightweight sys.modules stubs instead.
+einops = "*"             # team-gm layers (rearrange)
+pydantic = "*"           # Pairformer.Config BaseModel
+jaxtyping = "*"          # team_gm.typecheck shape annotations
+beartype = "*"           # team_gm.typecheck runtime checker
+wandb = "*"              # experiment tracking
 
 [tasks]
 # All of these must be launched THROUGH SLURM, e.g.:
