@@ -28,14 +28,17 @@ import config as C
 LABELS = {"foldx": "FoldX", "proteinmpnn": "ProteinMPNN", "rde_linear": "RDE-linear",
           "ba_cycle": "BA-cycle", "rde_network": "RDE-network", "ba_ddg": "BA-ddG",
           "prompt_ddg": "Prompt-DDG", "cath_ddg": "CATH-ddG", "usp_ddg": "USP-ddG",
-          "abrank": "AbRank", "esm_reg": "ours"}
+          "cath_ddg_cv": "CATH-ddG(CV)", "usp_ddg_cv": "USP-ddG(CV)",
+          "ba_ddg_cath": "BA-ddG(CATH)", "abrank": "AbRank", "esm_reg": "ours"}
 PLOT_ORDER = ["foldx", "proteinmpnn", "rde_linear", "ba_cycle", "rde_network", "ba_ddg",
-              "prompt_ddg", "cath_ddg", "usp_ddg", "abrank", "esm_reg"]
+              "ba_ddg_cath", "prompt_ddg", "cath_ddg", "cath_ddg_cv", "usp_ddg", "usp_ddg_cv",
+              "abrank", "esm_reg"]
 # baselines: soft, distinguishable (ColorBrewer Set3-ish); ours: bold accent that pops
 COLORS = {"foldx": "#9db0c8", "proteinmpnn": "#fdb462", "rde_linear": "#8dd3c7",
           "ba_cycle": "#bebada", "rde_network": "#d9b38c", "ba_ddg": "#fb8072",
           "prompt_ddg": "#b3de69", "cath_ddg": "#80b1d3", "usp_ddg": "#ffed6f",
-          "abrank": "#bc80bd", "esm_reg": "#2c7fb8"}
+          "cath_ddg_cv": "#4a95c2", "usp_ddg_cv": "#d2b048",
+          "ba_ddg_cath": "#fccde5", "abrank": "#bc80bd", "esm_reg": "#2c7fb8"}
 
 
 def model_cols(df):
@@ -82,30 +85,38 @@ def violin_plot(per_model_rhos, path, min_muts, pooled_rhos=None, target_word="D
         x = rng.normal(i + 1, 0.05, size=len(vals))
         ax.scatter(x, vals, s=40 if ours else 30, color=colors[i],
                    edgecolor="black", linewidth=0.5, zorder=3)
-        pooled = pooled_rhos.get(m, float(np.mean(vals)))     # black line = pooled Spearman
+        pooled = pooled_rhos.get(m, float(np.mean(vals)))     # solid black line = POOLED Spearman
         ax.hlines(pooled, i + 1 - 0.42, i + 1 + 0.42, color="black", lw=2.4 if ours else 1.8,
                   zorder=4)
+        avg = float(np.mean(vals)) if len(vals) else float("nan")   # diamond = AVG per-target Spearman
+        ax.plot(i + 1, avg, marker="D", ms=9 if ours else 7, mfc="white", mec="black",
+                mew=1.8 if ours else 1.3, zorder=6)
     ax.axhline(0, color="gray", lw=0.8, ls="--")
     ax.set_xlim(0.5, n + 0.5)
     ax.set_xticks([])
-    ax.set_ylabel(f"per-{target_word} Spearman (points); black line = pooled", fontsize=11)
-    ax.set_title(f"Ranking correlation by model — pooled Spearman in table below "
-                 f"(points: per-{target_word} dist., min {min_muts} mut/{target_word})", fontsize=11)
-    # --- table below the plot: pooled Spearman per model (single row) ---
+    ax.set_ylabel(f"per-{target_word} Spearman (points)\nblack line = pooled ρ · ◇ = avg per-{target_word} ρ",
+                  fontsize=10)
+    ax.set_title(f"Ranking correlation by model — pooled ρ (line) & avg per-{target_word} ρ (◇); "
+                 f"both in table below (min {min_muts} mut/{target_word})", fontsize=11)
+    # --- table below the plot: BOTH pooled and avg per-target Spearman per model ---
     tax.axis("off")
     cols = [f"{LABELS.get(m, m)}  (n={len(per_model_rhos[m])})" for m in models]
     pooled_row = [f"{pooled_rhos.get(m, float('nan')):+.3f}" for m in models]
-    tbl = tax.table(cellText=[pooled_row], rowLabels=["pooled ρ"], colLabels=cols,
-                    cellLoc="center", rowLoc="center", loc="center", bbox=[0.0, 0.0, 1.0, 1.0])
+    avg_row = [f"{np.mean(per_model_rhos[m]):+.3f}" if per_model_rhos.get(m) else "  n/a"
+               for m in models]
+    tbl = tax.table(cellText=[pooled_row, avg_row], rowLabels=["pooled ρ", "avg per-ab ρ"],
+                    colLabels=cols, cellLoc="center", rowLoc="center", loc="center",
+                    bbox=[0.0, 0.0, 1.0, 1.0])
     tbl.auto_set_font_size(False); tbl.set_fontsize(9)
     for (rr, cc), cell in tbl.get_celld().items():
-        cell.set_height(0.5)                              # taller rows -> labels clear the borders
+        cell.set_height(0.34)                             # 3 rows (header + pooled + avg)
         if rr == 0 and cc >= 0:                           # header row: smaller font (model + n fits)
             cell.set_text_props(fontsize=8)
-    for j, m in enumerate(models):                        # color header + bold ours
+    for j, m in enumerate(models):                        # color header + bold ours (both value rows)
         tbl[0, j].set_facecolor(colors[j]); tbl[0, j].set_alpha(0.45)
         if m == "esm_reg":
             tbl[1, j].set_text_props(fontweight="bold")
+            tbl[2, j].set_text_props(fontweight="bold")
     fig.tight_layout()
     from pathlib import Path
     Path(path).parent.mkdir(parents=True, exist_ok=True)

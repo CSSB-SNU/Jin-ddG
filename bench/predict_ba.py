@@ -60,7 +60,12 @@ from ddg_predictor import DDGPredictor                        # noqa: E402
 from trainer import CrossValidation, recursive_to             # noqa: E402
 
 CONFIG = {"ba_cycle": REPO / "config" / "inference_ba-cycle_skempi.json",
-          "ba_ddg": REPO / "config" / "inference_ba-ddg_skempi.json"}
+          "ba_ddg": REPO / "config" / "inference_ba-ddg_skempi.json",
+          # BA-DDG re-trained on CATH-ddG's CATH-superfamily hold-out split (num_cvfolds=1,
+          # single model). Leak profile = cath_ddg (same held-out CATH-test antibodies).
+          "ba_ddg_cath": REPO / "config" / "inference_ba-ddg_cath.json"}
+# mode -> leak_matrix.json key
+_LEAK_KEY = {"ba_ddg": "ba_ddg", "ba_ddg_cath": "cath_ddg"}
 TFM = get_transform([{"type": "select_atom", "resolution": "backbone+CB"}])
 
 
@@ -180,12 +185,15 @@ def score_chunk(cv, folds, collate, entries, device):
                 + score_chunk(cv, folds, collate, entries[mid:], device))
 
 
-def leak_folds(cid, leak_json, nfolds):
+def leak_folds(cid, leak_json, nfolds, mode="ba_ddg"):
     if not leak_json:
         return list(range(nfolds)), False
-    info = leak_json.get("ba_ddg", {}).get(_leak_key(cid))
+    info = leak_json.get(_LEAK_KEY.get(mode, "ba_ddg"), {}).get(_leak_key(cid))
     if info is None:
         return list(range(nfolds)), False
+    if mode == "ba_ddg_cath":
+        # CATH-split ensemble: no per-fold CV to pick; always use the single model, carry leak flag
+        return list(range(nfolds)), bool(info.get("leak", False))
     if info.get("safe_folds"):
         return info["safe_folds"], False
     return list(range(nfolds)), True
@@ -339,7 +347,7 @@ def _run_epistasis(a):
         ab, ag = ab_ag_chains(cid)                       # authoritative ab/ag from complex JSON
         model = PDBParser(QUIET=True).get_structure(cid, str(resolve_pdb(cid)))[0]
         data, seq_map = parse_biopython_structure(model, antibody_chain_id=ab, antigen_chain_id=ag)
-        folds, is_leak = leak_folds(cid, leak_json, nfolds)   # safe_folds only (leak-minimised)
+        folds, is_leak = leak_folds(cid, leak_json, nfolds, a.mode)   # safe_folds only (leak-minimised)
         cid_rows = []
         for i in range(0, len(combos), a.batch):
             chunk = combos[i:i + a.batch]
@@ -374,7 +382,7 @@ def _run_epistasis(a):
 @torch.no_grad()
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["ba_cycle", "ba_ddg"])
+    ap.add_argument("--mode", required=True, choices=["ba_cycle", "ba_ddg", "ba_ddg_cath"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--leak-json", default="bench/leakage/leak_matrix.json")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -433,7 +441,7 @@ def main() -> int:
     else:
         df = pred_rows() if a.pred else build_rows()
     leak_json = None
-    if a.mode == "ba_ddg" and not foldx and not allnode and Path(a.leak_json).exists():  # foldx/allnode ignore leakage
+    if a.mode in ("ba_ddg", "ba_ddg_cath") and not foldx and not allnode and Path(a.leak_json).exists():  # foldx/allnode ignore leakage
         leak_json = json.loads(Path(a.leak_json).read_text())
     cv, nfolds = load_cv(a.mode, a.device)
     collate = MPNNPaddingCollate()
@@ -474,7 +482,7 @@ def main() -> int:
                                             allnode_cache=allnode_cache)
             print(f"[{a.mode}] {cid}: parsed structure, scoring {len(grp)} muts...", flush=True)
             folds, is_leak = (list(range(nfolds)), False) if a.mode == "ba_cycle" \
-                else leak_folds(cid, leak_json, nfolds)
+                else leak_folds(cid, leak_json, nfolds, a.mode)
             if a.mode == "ba_cycle":
                 folds = [0]                          # all CV slots identical (mpnn-only)
             ckpt = f"{a.mode}[folds={'+'.join(map(str, folds))}]"
