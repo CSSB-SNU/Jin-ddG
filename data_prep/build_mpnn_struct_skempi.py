@@ -113,8 +113,14 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--check", action="store_true", help="only run the graph<->struct alignment check")
+    ap.add_argument("--cids", default="",
+                    help="comma-separated cids to build (default: SKEMPI metaval manifest). Use to "
+                         "extend the struct cache to eval-only complexes not in the leak-free pool.")
     a = ap.parse_args()
-    cids = [l.strip() for l in C.SKEMPI_METAVAL_MANIFEST.read_text().splitlines() if l.strip()]
+    if a.cids:
+        cids = [c for c in a.cids.split(",") if c]
+    else:
+        cids = [l.strip() for l in C.SKEMPI_METAVAL_MANIFEST.read_text().splitlines() if l.strip()]
     outdir = C.MPNN_STRUCT_CACHE
     outdir.mkdir(parents=True, exist_ok=True)
     n_ok = n_skip = 0
