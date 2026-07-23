@@ -91,6 +91,24 @@ def attach_torsion(d: dict, cid: str, dms: bool, required: bool = False) -> dict
     return d
 
 
+def attach_bpf(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
+    """Merge per-node BIOPHYSICAL features (build_bpf_node_feats.py) into a residue-graph dict
+    IN PLACE as `bpf_feat[N, 16]` (SASA/contacts/SSE/packing/physchem, fixed channel order =
+    config.BPF_CHANNELS), aligned to node order. The model slices the active columns per bpf_groups."""
+    p = C.bpf_node_dms_path(cid) if dms else C.bpf_node_path(cid)
+    if not p.exists():
+        if required:
+            raise FileNotFoundError(
+                f"bpf node features missing for {cid} (dms={dms}): {p}; "
+                f"run data_prep/build_bpf_node_feats.py")
+        return d
+    a = torch.load(p, map_location="cpu", weights_only=False)
+    assert int(a["bpf_feat"].shape[0]) == int(d["num_nodes"]), (
+        f"{cid}: bpf feat rows {a['bpf_feat'].shape[0]} != num_nodes {d['num_nodes']} (dms={dms})")
+    d["bpf_feat"] = a["bpf_feat"]
+    return d
+
+
 def attach_ab_plm(d: dict, cid: str, model: str, dms: bool, required: bool = False) -> dict:
     """Merge per-node antibody-PLM features (build_ab_plm_node_feats.py) IN PLACE as
     `ab_feat[N, D_model]` + `ab_mask[N]` (bool: True on antibody variable-domain nodes,
@@ -194,6 +212,28 @@ def attach_if(d: dict, cid: str, dms: bool, required: bool = False,
     return d
 
 
+def attach_voxel(d: dict, cid: str, dms: bool, required: bool = False,
+                 voxel_ch: int = 5, voxel_d: int = 16) -> dict:
+    """Merge the local-environment voxel grids (data_prep/build_voxel_grids.py) into a residue-graph dict
+    IN PLACE, gathered to GRAPH-NODE order: voxel[N, voxel_ch, D, D, D]. Cache is a dict
+    {(chain, resseq): float16 grid}; one cache serves both train and DMS-eval node sets. Nodes absent from
+    the cache keep a zero grid (their labels are masked elsewhere)."""
+    p = C.CACHE_DIR / "voxel_grids" / f"{cid}.pt"
+    if not p.exists():
+        if required:
+            raise FileNotFoundError(f"voxel grids missing for {cid}: {p}; run data_prep/build_voxel_grids.py")
+        return d
+    grids = torch.load(p, map_location="cpu", weights_only=False)
+    n = int(d["num_nodes"])
+    vox = torch.zeros(n, voxel_ch, voxel_d, voxel_d, voxel_d, dtype=torch.float16)
+    for i in range(n):
+        g = grids.get((d["node_chain"][i], int(d["node_label_seq"][i])))
+        if g is not None:
+            vox[i] = g
+    d["voxel"] = vox
+    return d
+
+
 _SAT_REG: dict | None = None            # lazily-loaded FoldX saturation ΔΔG map (reg targets)
 
 
@@ -211,9 +251,10 @@ class GraphDataset(Dataset):
     def __init__(self, cids: list[str], cache_dir: Path = C.GRAPH_CACHE,
                  with_atoms: bool = False, with_esm: bool = False,
                  with_ab_plm: bool = False, ab_plm_model: str = "",
-                 with_torsion: bool = False, source: str = "foldx",
+                 with_torsion: bool = False, with_bpf: bool = False, source: str = "foldx",
                  reg_target: bool = False, with_mpnn: bool = False,
                  with_if: bool = False, if_unbound: bool = False,
+                 with_voxel: bool = False,
                  cache_map: "dict | None" = None,
                  esm_source_map: "dict | None" = None,
                  mix_cache: "Path | None" = None, mix_prob: float = 0.0, mix_seed: int = 0,
@@ -263,9 +304,11 @@ class GraphDataset(Dataset):
         self.with_ab_plm = with_ab_plm
         self.ab_plm_model = ab_plm_model
         self.with_torsion = with_torsion
+        self.with_bpf = with_bpf        # per-node biophysical features (EGNN.bpf_proj)
         self.with_mpnn = with_mpnn      # ProteinMPNN-encoder backbone: attach full-complex struct
         self.with_if = with_if          # ProteinMPNN inverse-folding log-prob node feature
         self.if_unbound = if_unbound    # also attach chain-alone (unbound) log-probs
+        self.with_voxel = with_voxel    # local-environment voxel grids (voxel 3D-CNN arm)
         self.source = source            # "foldx" | "skempi" -> which ESM node cache
         self.esm_source_map = esm_source_map   # cid -> source (union); None -> use self.source
         self.src_route_map = src_route_map     # cid -> "ddgsrc" routes IF/mpnn to the ddg_sources namespace
@@ -334,6 +377,8 @@ class GraphDataset(Dataset):
             attach_ab_plm(d, d["cid"], self.ab_plm_model, dms=False, required=True)
         if self.with_torsion:
             attach_torsion(d, d["cid"], dms=False, required=True)
+        if self.with_bpf:
+            attach_bpf(d, d["cid"], dms=False, required=True)
         route = self.src_route_map.get(d["cid"]) if self.src_route_map else None
         if self.with_mpnn:
             mp = D.src_mpnn_path(d["cid"]) if route == "ddgsrc" else None
@@ -344,6 +389,8 @@ class GraphDataset(Dataset):
             ip = D.src_if_path(d["cid"]) if route == "ddgsrc" else None
             attach_if(d, d["cid"], dms=(src == "dms"), required=True,
                       want_unbound=self.if_unbound, path=ip)
+        if self.with_voxel:
+            attach_voxel(d, d["cid"], dms=(self.source == "dms"), required=True)
         return d
 
 
@@ -356,9 +403,11 @@ def collate(items: list[dict]) -> dict:
     has_esm = len(items) > 0 and all("esm_feat" in d for d in items)
     has_ab_plm = len(items) > 0 and all("ab_feat" in d for d in items)
     has_torsion = len(items) > 0 and all("tors_feat" in d for d in items)
+    has_bpf = len(items) > 0 and all("bpf_feat" in d for d in items)
     has_mpnn = len(items) > 0 and all("mpnn_X" in d for d in items)
     has_if = len(items) > 0 and all("if_bound" in d for d in items)
     has_if_unbound = has_if and all("if_unbound" in d for d in items)
+    has_voxel = len(items) > 0 and all("voxel" in d for d in items)      # voxel 3D-CNN arm
     has_multi = len(items) > 0 and all("y_multi" in d for d in items)   # crowd layer per-teacher labels
     has_rank = len(items) > 0 and any("rank_mask" in d for d in items)  # ddgsrc within-complex ranking cells
     y_multi, mask_multi = [], []
@@ -367,7 +416,9 @@ def collate(items: list[dict]) -> dict:
     esm = []
     ab_feat, ab_mask = [], []
     tors = []
+    bpf = []
     if_b, if_u = [], []
+    vox = []
     # ProteinMPNN encoder inputs stay PER-GRAPH lists (kNN is intra-structure; node_to_full
     # indexes into each graph's OWN full structure, so no flat offsetting). The model loops
     # graphs in this same order, so gathered features align with the flat node arrays.
@@ -397,10 +448,14 @@ def collate(items: list[dict]) -> dict:
             ab_feat.append(d["ab_feat"]); ab_mask.append(d["ab_mask"])
         if has_torsion:
             tors.append(d["tors_feat"])
+        if has_bpf:
+            bpf.append(d["bpf_feat"])
         if has_if:
             if_b.append(d["if_bound"])
             if has_if_unbound:
                 if_u.append(d["if_unbound"])
+        if has_voxel:
+            vox.append(d["voxel"])
         if has_multi:
             y_multi.append(d["y_multi"]); mask_multi.append(d["mask_multi"])
         if has_rank:                                 # items without ranking cells -> zero rank_mask / binder
@@ -456,12 +511,17 @@ def collate(items: list[dict]) -> dict:
     if has_torsion:
         out["tors_feat"] = (torch.cat(tors).float() if tors
                             else torch.zeros((0, C.TORSION_DIM), dtype=torch.float32))
+    if has_bpf:
+        out["bpf_feat"] = (torch.cat(bpf).float() if bpf
+                           else torch.zeros((0, C.BPF_DIM), dtype=torch.float32))
     if has_if:
         out["if_bound"] = (torch.cat(if_b).float() if if_b
                            else torch.zeros((0, 20), dtype=torch.float32))
         if has_if_unbound:
             out["if_unbound"] = (torch.cat(if_u).float() if if_u
                                  else torch.zeros((0, 20), dtype=torch.float32))
+    if has_voxel:
+        out["voxel"] = torch.cat(vox)             # [Ntot, C, D, D, D] float16
     if has_mpnn:                                  # per-graph lists (NOT concatenated)
         out["mpnn_X"] = m_X
         out["mpnn_residue_idx"] = m_ridx
@@ -475,7 +535,7 @@ _TENSOR_KEYS = ("aa_idx", "side", "pos", "y", "mask", "edge_index",
                 "edge_attr", "batch",
                 "atom_pos", "atom_elem", "atom_edge_index", "atom_edge_attr",
                 "atom_to_residue", "atom_batch", "esm_feat", "ab_feat", "ab_mask",
-                "tors_feat", "if_bound", "if_unbound", "y_multi", "mask_multi",
+                "tors_feat", "bpf_feat", "if_bound", "if_unbound", "voxel", "y_multi", "mask_multi",
                 "rank_mask", "binding")
 # ProteinMPNN encoder inputs are PER-GRAPH lists of tensors (see collate) -> moved element-wise.
 _LIST_TENSOR_KEYS = ("mpnn_X", "mpnn_residue_idx", "mpnn_chain_enc", "mpnn_mask",
@@ -510,7 +570,9 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
                         verbose: bool = True, with_atoms: bool = False,
                         with_esm: bool = False, with_ab_plm: bool = False,
                         ab_plm_model: str = "", with_torsion: bool = False,
+                        with_bpf: bool = False,
                         with_mpnn: bool = False, with_if: bool = False, if_unbound: bool = False,
+                        with_voxel: bool = False,
                         source: str = "dms", reg: bool = False) -> list[dict]:
     """Build DMS-validation graph items whose y/mask carry the DMS-derived labels (so the
     meta-learner can compute a DMS *loss*, not just metrics). reg=True writes y = continuous
@@ -566,10 +628,14 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
             attach_ab_plm(item, cid, ab_plm_model, dms=True, required=True)
         if with_torsion:               # torsion feats needed by EGNN(use_torsion)
             attach_torsion(item, cid, dms=not skempi, required=True)
+        if with_bpf:                   # biophysical feats needed by EGNN(use_bpf)
+            attach_bpf(item, cid, dms=not skempi, required=True)
         if with_mpnn:                  # full-complex struct needed by MPNNDist
             attach_mpnn(item, cid, dms=not skempi, required=True)
         if with_if:                    # IF log-probs needed by EGNN(use_if)
             attach_if(item, cid, dms=not skempi, required=True, want_unbound=if_unbound)
+        if with_voxel:                 # local-environment grids needed by VoxelCNN
+            attach_voxel(item, cid, dms=not skempi, required=True)
         items.append(item)
         n_used_labels += used
         n_complex += 1

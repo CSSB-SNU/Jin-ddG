@@ -29,8 +29,28 @@ AFTER reweighting) preserves/raises EF. vs no-ML baseline: bulk avg-ρ significa
 p=2.4e-6), EF not hurt (McNemar ns). Evaluated in `figures/stabrank/` (ef_curves_l2rw_byEF,
 spearman_violin, paired vs FT+sr, vs no-ML); judge bulk by AVERAGE per-antibody Spearman.
 
-**MULTIPLE-mutation head DEFAULT (STANDING, user 2026-07-13) = `PairformerEpi` (`egnn/pairformer_epi.py`):**
-pairwise-epistasis RESIDUAL on the FROZEN single default above. For a variant M={(i,a_i)},
+**MULTIPLE-mutation head DEFAULT (STANDING, user 2026-07-22) = distributional-ε PairformerEpi ENSEMBLE
+(ε head trained on EACH ensemble backbone) + ENSEMBLE backbone** (`train_pairformer_epi.py --epi-output
+distogram`; eval `analysis/multi_epi_ens_ef.py`). The ε is a RESIDUAL DISTOGRAM (not scalar): `--epi-output
+distogram` trains a per-variant residual distribution (CE on binned `exp−Σŝ`, magnitude-reweighted, UNIFORM
+15-bin over [−6,6]). **ε IS NOW ENSEMBLED (user 2026-07-22): a separate ε head is trained on EACH of the 4
+nu15 ensemble backbones** (`default_nu15`,`d128/256/384_L12`); prediction = conv(4-member ENSEMBLE single
+distograms) ⊛ (MEAN of the 4 members' residual-ε distograms) — i.e. both the singles AND the ε heads are
+ensembled. Head ckpts: default_nu15 ε = `runs/pfepiDIST_f{0-3}_*/ep2.pt`; the 3 new = `runs/pfepiDIST_{d128L12,
+d256L12,d384L12}_f{0-3}_*/ep1.pt` (backbone = each member's fold-f ckpt at its single-ρ epoch; trained by
+`scripts/sbatch_pfepiDIST_ens.sh`). TWO usable scores: (1) **bulk/expectation = composed mean `E[ΔΔG]`** —
+the ε-ensemble was chosen FOR THIS (user prioritizes bulk); (2) **stabilizer ENRICHMENT = composed tail-mass
+`P[ΔΔG(M)<T]`**, gated to n≥3. Leak-free antigen-cluster 4-fold (5-fold single OOF f↔4-fold ε f aligned).
+**WHY ep1 ε-ensemble = new default (vs the prior single-default-ε head):** BULK Spearman up at every epoch
+(MULTI ep1 pooled **0.412** vs 0.387, avg-per-ab **0.322** vs 0.269) + moderate-tail EF T<−0.5 pooled 1.238
+vs 1.211. **TRADE-OFF (honest):** the SHARP stab tail EF T<−1 pooled DROPS (1.117 vs the single-ε 1.445) —
+so for MAXIMUM sharp-stabilizer enrichment the single-default-ε head (prior default, `multi_dist_ens_ef.py`)
+is still better; the ε-ensemble default trades that for bulk. **POOLED cross-antibody variant** = `pfepiADA`
+(rank-only augDB) further lifts POOLED sharp-tail EF at avg/bulk cost. See memory `epi-head-ensemble-result`
++ `within-ab-epistasis-extrapolation-result` (prior single-ε default, failed ε-loss tweaks, augDB notes).
+
+**PRIOR multi-mut head (SUPERSEDED 2026-07-21 by the distributional-ε head above) = scalar-ε `PairformerEpi`
+(`egnn/pairformer_epi.py`):** pairwise-epistasis RESIDUAL on the FROZEN single default above. For a variant M={(i,a_i)},
 `ΔΔG(M) = Σ_i s(i,a_i) + Σ_{i<j} g(d_ij)·ε(i,a_i;j,a_j)`: `s` = frozen `l2rwsr_l3` single conditional
 mean (nu15); `ε` = team-gm Pairformer pair-rep `z_ij` → **scalar** head `MLP([z_ij, e(WT_i),e(a),e(WT_j),e(b)])`
 (NOT a distogram — avoids central-bin collapse), symmetrised, × a learned **soft Cβ-distance gate** `g(d)`

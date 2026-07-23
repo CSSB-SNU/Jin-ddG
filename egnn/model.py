@@ -103,7 +103,7 @@ class EGNNLayer(nn.Module):
             nn.init.zeros_(self.coord_mlp[-1].weight)
             nn.init.zeros_(self.coord_mlp[-1].bias)
 
-    def forward(self, h, x, edge_index, edge_attr):
+    def forward(self, h, x, edge_index, edge_attr, batch=None):
         row, col = edge_index[0], edge_index[1]          # src, dst
         rel = x[row] - x[col]                             # [E,3]
         dist2 = (rel * rel).sum(-1, keepdim=True)         # [E,1]
@@ -143,11 +143,13 @@ class EGNN(nn.Module):
 
     def __init__(self, dim: int = 128, n_layers: int = 4, edge_dim: int = 2,
                  update_coords: bool = True, dropout: float = 0.1,
+                 gnn_type: str = "egnn",
                  n_targets: int = C.N_TARGETS, n_classes: int = C.N_CLASSES,
                  target_aware_head: bool = False,
                  use_esm: bool = False, esm_dim: int = C.ESM_DIM,
                  use_ab_plm: bool = False, ab_plm_dim: int = 0, ab_plm_model: str = "",
                  use_torsion: bool = False, torsion_dim: int = C.TORSION_DIM,
+                 use_bpf: bool = False, bpf_groups: str = "all", bpf_dim: int = C.BPF_DIM,
                  use_if: bool = False, if_unbound: bool = False,
                  use_ifddg: bool = False,
                  use_dg_head: bool = False, dg_pool: str = "attn",
@@ -163,6 +165,8 @@ class EGNN(nn.Module):
         self.target_aware_head = target_aware_head    # reserved; plain head for now
         self.use_esm = use_esm
         self.use_torsion = use_torsion
+        self.use_bpf = use_bpf
+        self.bpf_groups = bpf_groups                  # which BPF channel groups (eval-time metadata)
         self.use_ab_plm = use_ab_plm
         self.use_if = use_if                          # ProteinMPNN inverse-folding log-prob node feat
         self.if_unbound = if_unbound                  # also concat chain-alone (unbound) log-probs
@@ -183,6 +187,16 @@ class EGNN(nn.Module):
             self.ab_proj = nn.Linear(ab_plm_dim, dim)
         if use_torsion:                               # per-node backbone+sidechain torsion feats
             self.tors_proj = nn.Linear(torsion_dim, dim)
+        if use_bpf:                                   # per-node biophysical feats, sliced to bpf_groups
+            cols = C.bpf_select_cols(bpf_groups)      # channel indices into the 16-wide bpf_feat cache
+            # buffer (moves with .to(device), persistent=False -> derived from bpf_groups, not in state_dict)
+            self.register_buffer("bpf_cols", torch.tensor(cols, dtype=torch.long), persistent=False)
+            self.bpf_proj = nn.Linear(len(cols), dim)
+            # zero-init -> the added feature contributes 0 at step 0, so a warm-started model is
+            # IDENTICAL to the baseline at init and learns the bpf residual from there (same trick as
+            # coord_mlp / var_head / LoRA-B here). Gradients still flow (dL/dW = dL/dh . bpf^T != 0).
+            nn.init.zeros_(self.bpf_proj.weight)
+            nn.init.zeros_(self.bpf_proj.bias)
         if use_if:                                    # IF log-probs [N,20] (+[N,20] unbound) -> node
             self.if_proj = nn.Linear(20 * (2 if if_unbound else 1), dim)
         if use_ifddg:                                 # eq.(8) IF-derived ΔΔG [N,20] -> node (own proj)
@@ -190,9 +204,16 @@ class EGNN(nn.Module):
                 raise ValueError("use_ifddg requires use_if and if_unbound (needs bound & unbound logits)")
             self.ddg_proj = nn.Linear(20, dim)
         self.in_norm = nn.LayerNorm(dim)
-        self.layers = nn.ModuleList(
-            EGNNLayer(dim, edge_dim, update_coords=update_coords)
-            for _ in range(n_layers))
+        self.gnn_type = gnn_type
+        if gnn_type == "egnn":
+            self.layers = nn.ModuleList(
+                EGNNLayer(dim, edge_dim, update_coords=update_coords)
+                for _ in range(n_layers))
+        else:                                          # GIN/GCN/GAT: coordinate-invariant (x unchanged)
+            from .gnn_variants import LAYERS
+            if gnn_type not in LAYERS:
+                raise ValueError(f"unknown gnn_type={gnn_type!r} (egnn|{'|'.join(LAYERS)})")
+            self.layers = nn.ModuleList(LAYERS[gnn_type](dim, edge_dim) for _ in range(n_layers))
         self.head = nn.Sequential(
             nn.LayerNorm(dim),
             nn.Linear(dim, dim), nn.SiLU(), nn.Dropout(dropout),
@@ -278,6 +299,8 @@ class EGNN(nn.Module):
             h = h + self.esm_proj(batch["esm_feat"])
         if self.use_torsion:                          # additive torsion-angle node features
             h = h + self.tors_proj(batch["tors_feat"])
+        if self.use_bpf:                              # additive biophysical node features (sliced cols)
+            h = h + self.bpf_proj(batch["bpf_feat"].index_select(1, self.bpf_cols))
         if self.use_if:                               # additive inverse-folding log-prob features
             if_feat = (torch.cat([batch["if_bound"], batch["if_unbound"]], dim=-1)
                        if self.if_unbound else batch["if_bound"])
@@ -298,8 +321,9 @@ class EGNN(nn.Module):
         x = batch["pos"]
         ei = batch["edge_index"]
         ea = batch["edge_attr"]
+        bidx = batch.get("batch")                        # per-node graph id (transformer needs it)
         for layer in self.layers:
-            h, x = layer(h, x, ei, ea)
+            h, x = layer(h, x, ei, ea, batch=bidx)
         return (h, h0) if return_init else h
 
     def _pool_nodes(self, h: torch.Tensor, batch: dict, pool: str,
@@ -486,6 +510,7 @@ _ATOM_ONLY_KWARGS = ("d_atom", "atom_layers", "atom_edge_dim", "att_dim",
                      "atom_pool", "n_elements")
 _ESM_ONLY_KWARGS = ("use_esm", "esm_dim", "use_ab_plm", "ab_plm_dim", "ab_plm_model")
 _TORSION_KWARGS = ("use_torsion", "torsion_dim")    # EGNN-only (plain-EGNN node feature)
+_BPF_KWARGS = ("use_bpf", "bpf_groups", "bpf_dim")  # EGNN-only (plain-EGNN biophysical node feature)
 _DG_ONLY_KWARGS = ("use_dg_head", "dg_pool", "dg_att_dim")   # EGNN-only (graph-level dG head)
 _POOL_RO_KWARGS = ("pool_readout", "pool_readout_pool")     # EGNN-only (pooled readout)
 _ESMONLY_KWARGS = ("esm_dim", "esm_hidden", "esm_layers", "dropout",
@@ -516,8 +541,14 @@ def build_model(model_kwargs: dict) -> nn.Module:
                        dropout=kw.get("dropout", 0.1),
                        n_targets=kw.get("n_targets", C.N_TARGETS),
                        n_classes=kw.get("n_classes", C.N_CLASSES))
+    if kw.pop("use_voxel", False):               # voxel 3D-CNN arm (dense atomic-density conv, per-residue)
+        from .voxel_cnn import VoxelCNN
+        return VoxelCNN(dim=kw.get("dim", 128), voxel_ch=kw.get("voxel_ch", 5),
+                        voxel_d=kw.get("voxel_d", 16), n_targets=kw.get("n_targets", C.N_TARGETS),
+                        n_classes=kw.get("n_classes", C.N_CLASSES), dropout=kw.get("dropout", 0.1),
+                        use_if=kw.get("use_if", False), if_unbound=kw.get("if_unbound", False))
     if kw.pop("use_atom_graph", False):
-        for k in _ESM_ONLY_KWARGS + _DG_ONLY_KWARGS + _TORSION_KWARGS + _POOL_RO_KWARGS:  # HierEGNN takes none
+        for k in _ESM_ONLY_KWARGS + _DG_ONLY_KWARGS + _TORSION_KWARGS + _BPF_KWARGS + _POOL_RO_KWARGS:  # HierEGNN takes none
             kw.pop(k, None)
         for k in ("lws", "use_ifddg", "use_sgn_head", "use_lora",       # HierEGNN doesn't accept these
                   "lora_rank", "lora_alpha", "lora_dropout", "lora_targets",

@@ -629,6 +629,66 @@ def masked_stab_rank_loss(logits: torch.Tensor, y_cont: torch.Tensor, mask: torc
     return torch.stack(terms).mean()
 
 
+def composed_tailmass_rank_loss(res_logits: torch.Tensor, A: torch.Tensor, y_cont: torch.Tensor,
+                                thresholds, margin: float = 0.1, neg_cap: int = 20) -> torch.Tensor:
+    """PER-COMPLEX pairwise-margin on the COMPOSED multi-mut tail-mass, for the distogram-ε head.
+
+    The composed stab tail-mass of variant q at threshold T is a DIFFERENTIABLE linear functional of the
+    residual-ε softmax:  m[q,t] = P[ΔΔG(M)<T_t] = Σ_k softmax(res_logits[q])_k · A[q,k,t],  where
+    A[q,k,t] = F_base^q(T_t − c_k) is the (frozen, no-grad) CDF of the single-mutant convolution evaluated
+    at T minus each residual-bin center c_k. This is EXACTLY the statistic analysis/multi_dist_eps_ef.py
+    ranks held-out variants by -> training it closes the train(residual-CE)/eval(tail-mass-rank) mismatch.
+
+    Loss = mean over thresholds (with both classes present) of the masked_stab_rank_loss margin form:
+    push m of TRUE strong-stabilizers (y_cont<T) above non-stabilizers; the neg_cap HARDEST negatives
+    (highest m -- would displace true stabilizers from the top-p%) are used. Gradient flows ONLY through
+    res_logits (A detached). res_logits [Q,d], A [Q,d,Tn], y_cont [Q], thresholds len Tn.
+    """
+    if res_logits.numel() == 0:
+        return res_logits.sum() * 0.0
+    p = F.softmax(res_logits, dim=-1)                              # [Q,d]
+    m = torch.einsum("qd,qdt->qt", p, A.detach())                 # [Q,Tn] composed tail-mass
+    terms: list[torch.Tensor] = []
+    for t, T in enumerate(thresholds):
+        pos = y_cont < T
+        if int(pos.sum()) == 0 or int((~pos).sum()) == 0:
+            continue
+        mt = m[:, t]
+        s_pos = mt[pos]
+        s_neg = mt[~pos]
+        if s_neg.numel() > neg_cap:                               # hardest negatives (highest tail-mass)
+            s_neg = torch.topk(s_neg, neg_cap).values
+        terms.append(F.softplus(margin - (s_pos.unsqueeze(1) - s_neg.unsqueeze(0))).mean())
+    if not terms:
+        return res_logits.sum() * 0.0
+    return torch.stack(terms).mean()
+
+
+def within_position_pair_loss(logits: torch.Tensor, y_cont: torch.Tensor, mask: torch.Tensor,
+                              centers, lo: float = -4.0, hi: float = 8.0,
+                              beta: float = 1.0) -> torch.Tensor:
+    """WITHIN-POSITION pairwise-difference loss on the dense saturation grid (Stability-Oracle-style
+    "Thermodynamic Permutations"). For each residue, match the predicted expected-ΔΔG DIFFERENCE between
+    every ordered pair of MEASURED target AAs to the FoldX target difference, via Huber. Directly teaches
+    the within-position 20-AA ORDERING -- exactly the quantity the avg-per-antibody-Spearman metric scores
+    -- exploiting FoldX's UNIQUE dense per-position (all-20-AA) saturation (verified density lever). Every
+    (a,b) AND (b,a) pair is included, so the pair set is balanced (counters FoldX's destab skew -> EF-safe).
+    logits [N,T,d], y_cont/mask [N,T] (continuous ΔΔG + FoldX mask), centers len d. Scalar mean Huber over
+    measured within-row pairs (0 if none)."""
+    N, T, d = logits.shape
+    E = expected_ddg_from_logits(logits, lo=lo, hi=hi, centers=centers)   # [N,T] predicted expected ΔΔG
+    Ediff = E.unsqueeze(2) - E.unsqueeze(1)                               # [N,T,T] predicted a-b
+    ydiff = y_cont.unsqueeze(2) - y_cont.unsqueeze(1)                     # [N,T,T] target a-b
+    pm = mask.unsqueeze(2) * mask.unsqueeze(1)                            # [N,T,T] both measured
+    eye = torch.eye(T, device=mask.device, dtype=pm.dtype)
+    pm = pm * (1.0 - eye)                                                 # drop the a==b diagonal
+    denom = pm.sum()
+    if float(denom) < 1.0:
+        return logits.sum() * 0.0
+    huber = F.smooth_l1_loss(Ediff, ydiff, reduction="none", beta=beta)  # [N,T,T]
+    return (huber * pm).sum() / denom
+
+
 def within_complex_rank_loss(pred: torch.Tensor, y: torch.Tensor,
                              binding: torch.Tensor | None = None, *, tau: float = 1.0,
                              gap: float = 0.25, weight_by_gap: bool = True, gap_cap: float = 2.0,

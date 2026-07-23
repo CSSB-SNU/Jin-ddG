@@ -90,8 +90,10 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
     want_ab_plm = hasattr(model, "ab_proj")          # EGNN(use_ab_plm) -> needs ab_feat/ab_mask
     want_torsion = hasattr(model, "tors_proj")       # EGNN(use_torsion) -> needs tors_feat
+    want_bpf = hasattr(model, "bpf_proj")            # EGNN(use_bpf) -> needs bpf_feat
     want_mpnn = hasattr(model, "mpnn")               # MPNNDist -> needs full-complex struct
     want_if = hasattr(model, "if_proj")              # EGNN(use_if) -> needs IF log-probs
+    want_voxel = getattr(model, "is_voxel", False)   # VoxelCNN -> needs local-environment grids
     y_true, y_pred, probs = [], [], []               # classification (+ binned, for reg)
     reg_pred, reg_true = [], []                       # continuous (reg only)
     cls_score, cls_ddg = [], []                       # ord3: P[destab]-P[stab] vs continuous ΔΔG
@@ -122,11 +124,17 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         if want_torsion:
             from dataset import attach_torsion
             attach_torsion(d, cid, dms=not skempi, required=True)
+        if want_bpf:
+            from dataset import attach_bpf
+            attach_bpf(d, cid, dms=not skempi, required=True)
         if want_mpnn:
             attach_mpnn(d, cid, dms=not skempi, required=True)
         if want_if:
             attach_if(d, cid, dms=not skempi, required=True,
                       want_unbound=getattr(model, "if_unbound", False))
+        if want_voxel:
+            from dataset import attach_voxel
+            attach_voxel(d, cid, dms=not skempi, required=True)
         batch = to_device(collate([d]), device)
         out = model(batch)
         dist_prob = None

@@ -40,7 +40,8 @@ sys.path.insert(0, "/home/psh/MetaLearning")
 import config as C
 from collections import defaultdict
 from dataset import attach_if, attach_mpnn, collate, to_device
-from egnn.losses import masked_distribution_ce_loss, within_complex_rank_loss
+from egnn.losses import (masked_distribution_ce_loss, within_complex_rank_loss,
+                         composed_tailmass_rank_loss)
 from egnn.pairformer_epi import PairformerEpi, N_AA
 from eval_double_mut import attach_geom, build_combo_arrays, load_dms_double, load_dms_multi
 from eval_pairformer_epi import evaluate, load_complex
@@ -52,6 +53,43 @@ FOLDS_JSON = C.CACHE_DIR / "epistasis_cv_bb_folds.json"
 HUBER_KINDS = {"ddg"}
 RANK_KINDS = {"apparent_kd", "enrichment", "proxy_ratio", "specificity"}
 GAP_BY_KIND = {"apparent_kd": 0.25, "enrichment": 0.3, "proxy_ratio": 0.5, "specificity": 0.5}
+
+# --- composed tail-mass aux: A[q,k,t] = F_base^q(T_t − c_k), the FROZEN single-conv CDF at (T − res_center).
+#     m[q,t] = softmax(res_logits[q]) · A[q,:,t] = P[ΔΔG(M)<T_t]. Frozen backbone -> memoize per variant. ---
+_CTAIL_A_CACHE: dict = {}
+
+
+def _base_cdf(lg_soft, nodes, aas, s_centers, dx=0.2):
+    """CDF of the convolution of the constituent single distograms (frozen). Returns (grid, cdf)."""
+    lo = float(np.min(s_centers))
+    gidx = np.clip(np.round((np.asarray(s_centers) - lo) / dx).astype(int), 0, None)
+    G = int(gidx.max()) + 1
+    conv = None
+    start = 0.0
+    for n, a in zip(nodes, aas):
+        h = np.zeros(G)
+        np.add.at(h, gidx, lg_soft[int(n), int(a)])
+        conv = h if conv is None else np.convolve(conv, h)
+        start += lo
+    conv = conv / max(conv.sum(), 1e-12)
+    grid = start + np.arange(len(conv)) * dx
+    return grid, np.cumsum(conv)
+
+
+def _ctail_A(cid, lg_soft, nodes, aas, s_centers, res_centers, thresholds, dx=0.2):
+    """A[k,t] = P[base_conv < (T_t − res_center_k)] (no-grad, cached per frozen variant)."""
+    key = (cid, tuple(sorted(zip(map(int, nodes), map(int, aas)))))
+    hit = _CTAIL_A_CACHE.get(key)
+    if hit is not None:
+        return hit
+    grid, cdf = _base_cdf(lg_soft, nodes, aas, s_centers, dx)
+    rc = np.asarray(res_centers, float)
+    A = np.zeros((len(rc), len(thresholds)), np.float32)
+    for t, T in enumerate(thresholds):
+        idx = np.searchsorted(grid, T - rc, side="left") - 1
+        A[:, t] = np.where(idx < 0, 0.0, cdf[np.clip(idx, 0, len(cdf) - 1)])
+    _CTAIL_A_CACHE[key] = A
+    return A
 
 
 def gather_variants(cid: str, L: int):
@@ -113,6 +151,22 @@ def load_skempi_multi():
     return out
 
 
+def load_skempi_aug_multi(path):
+    """cid -> [(nodes, aas, ddg_exp)] for the Prompt-DDG SKEMPI_v2_aug MULTI labels
+    (built by data_prep/build_skempi_aug_labels.py; src=skempi_aug, n>=2). Node/aa indices already
+    map onto the SKEMPI graph nodes, so the loader mirrors load_skempi_multi -- same schema, different
+    file. ddg_exp is a Prompt-DDG PSEUDO-label (distillation target), not experimental."""
+    d = json.loads(Path(path).read_text())
+    out = defaultdict(list)
+    for r in d.get("labels", []):
+        if int(r["n_mut"]) < 2:
+            continue
+        nodes = [int(m["node_idx"]) for m in r["muts"]]
+        aas = [int(m["aa_idx"]) for m in r["muts"]]
+        out[r["cid"]].append((nodes, aas, float(r["ddg_exp"])))
+    return out
+
+
 def _stratify_by_n(variants, cap, rng):
     """Sample `cap` variants spread as evenly as possible across the distinct n_mut orders present
     (remainder to LOWER orders first), then uniformly within each order. Prevents a complex dominated
@@ -145,10 +199,13 @@ def load_skempi_complex(cid: str, device):
     return d, b, cb
 
 
-def load_ddg_sources_multi(kinds, drop_nonbinders=True, max_load=0, rng=None):
+def load_ddg_sources_multi(kinds, drop_nonbinders=True, max_load=0, rng=None, include_skempi=False,
+                           interactions=("abag", "ppi")):
     """bare cid -> {'kind': label_kind, 'variants': [(nodes, aas, ddg_exp, binding)]} for the
-    ddg_sources abag+ppi MULTI subset (n_mut>=2), EXCLUDING src=skempi (handled by --use-skempi to
-    avoid double-count). Asserts ONE label_kind per cid. For HUBER_KINDS, censored non-binders
+    ddg_sources MULTI subset (n_mut>=2) whose interaction is in `interactions`. By default EXCLUDES
+    src=skempi (handled by --use-skempi in the supervised trainer to avoid double-count); pass
+    include_skempi=True to KEEP the DB's skempi records (the meta trainer includes ALL DBs and has no
+    separate SKEMPI path). Asserts ONE label_kind per cid. For HUBER_KINDS, censored non-binders
     (binding==0, lower-bound ddg) are dropped when drop_nonbinders; for proxy kinds they are kept
     (binder/non-binder order is informative). max_load caps variants/complex (dense apparent_kd/enrichment)."""
     import data_prep.ddg_sources as D
@@ -156,9 +213,9 @@ def load_ddg_sources_multi(kinds, drop_nonbinders=True, max_load=0, rng=None):
     recs = raw["records"] if isinstance(raw, dict) and "records" in raw else raw
     out, seen_kind = {}, {}
     for r in recs:
-        if r.get("interaction") not in ("abag", "ppi") or int(r["n_mut"]) < 2:
+        if r.get("interaction") not in interactions or int(r["n_mut"]) < 2:
             continue
-        if r.get("src") == "skempi":
+        if r.get("src") == "skempi" and not include_skempi:
             continue
         lk = r.get("label_kind", "ddg")
         if lk not in kinds:
@@ -221,12 +278,25 @@ def main() -> None:
     ap.add_argument("--use-skempi", type=int, default=0,
                     help="1 = add SKEMPI multi (general PPI + ab-ag) to training, excluding SKEMPI "
                          "complexes whose antigen overlaps this fold's held-out DMS antigens (leak-safe).")
+    # ---- Prompt-DDG SKEMPI_v2_aug distillation (build_skempi_aug_labels.py) ----
+    ap.add_argument("--use-skempi-aug", type=int, default=0,
+                    help="1 = train on the Prompt-DDG SKEMPI_v2_aug MULTI labels (skempi_aug_path). "
+                         "Reuses the SKEMPI graph/if/mpnn caches; DMS-homologous PDBs already excluded "
+                         "at build time.")
+    ap.add_argument("--skempi-aug-path", default=str(C.CACHE_DIR / "skempi_aug_labels.json"),
+                    help="path to the aug MULTI label cache (data_prep/build_skempi_aug_labels.py).")
+    ap.add_argument("--skempi-aug-only", type=int, default=0,
+                    help="1 = train ONLY on SKEMPI-aug (skip DMS train complexes) and eval on ALL 9 DMS "
+                         "(validation==eval, no CV). The SKEMPI-aug distillation experiment.")
     # ---- ddg_sources aug (abag + general-PPI combinatorial, leak-safe per fold; label-kind losses) ----
     ap.add_argument("--use-ddgsrc", type=int, default=0,
                     help="1 = add the ddg_sources abag+ppi MULTI subset (excl src=skempi), dropping any "
                          "complex whose antigen leaks this fold's held-out DMS antigens (ddgsrc-exclude).")
     ap.add_argument("--ddgsrc-exclude", default=str(C.DDGSRC_DMS_EXCLUDE_JSON),
                     help="leak map {ddg_cid: [DMS antigen names]} from build_ddgsrc_dms_exclude.py.")
+    ap.add_argument("--ddgsrc-interactions", default="abag,ppi",
+                    help="which ddg_sources interaction classes to use (e.g. 'abag' = antibody-antigen only, "
+                         "domain-closest to DMS; default both abag+ppi).")
     ap.add_argument("--ddgsrc-kinds", default="ddg,apparent_kd,enrichment",
                     help="comma list of label_kinds to include (ddg->Huber; others->within-complex rank).")
     ap.add_argument("--rank-weight-proxy", type=float, default=1.0,
@@ -259,10 +329,31 @@ def main() -> None:
                          "(target = experimental DMS single ΔΔG, dms_labels_reg.json, hard-binned on the "
                          "nu15 edges), so the unfrozen single track keeps predicting the single ΔΔG "
                          "distribution while the pairwise head learns epistasis. Needs --unfreeze-egnn.")
+    ap.add_argument("--ens-singles", default="",
+                    help="path to a torch-saved {cid: ndarray[N,20]} of OOF ENSEMBLE single expected-ΔΔG "
+                         "(analysis/dump_ensemble_singles.py). If set, it REPLACES the frozen backbone's "
+                         "single conditional-mean s as the ADDITIVE BASE in composed_ddg AND in the "
+                         "epi-reweight residual -> ε learns r=ΔΔG-Σŝ_ensemble (aligned with the ensemble "
+                         "stack deployment). ε path (via h/z) is unchanged.")
     ap.add_argument("--epi-reweight", type=float, default=1.0,
                     help="Huber weight = 1 + w·|ddg - Σs| (mean-normalised); upweights epistatic "
                          "variants to fight the ε≈0 collapse. 0 = plain Huber.")
     ap.add_argument("--huber-beta", type=float, default=1.0)
+    ap.add_argument("--epi-output", default="scalar", choices=["scalar", "distogram"],
+                    help="ε head: 'scalar' Huber (default) or 'distogram' = residual DISTRIBUTION over "
+                         "n_bins residual bins, CE-trained (target = exp − Σŝ, magnitude-reweighted). "
+                         "Enables a COMPOSED distribution -> stabilizer tail-mass EF (user 2026-07-21).")
+    ap.add_argument("--res-lo", type=float, default=-6.0, help="residual-distogram lower edge (distogram mode)")
+    ap.add_argument("--res-hi", type=float, default=6.0, help="residual-distogram upper edge (distogram mode)")
+    # composed tail-mass rank aux (distogram mode): directly optimize the eval statistic P[ΔΔG(M)<T]
+    ap.add_argument("--ctail-rank-weight", type=float, default=0.0,
+                    help="weight of the composed-tail-mass pairwise-margin aux (distogram mode). Pushes the "
+                         "COMPOSED stab tail-mass of true stabilizers above non-stab; closes the "
+                         "train(res-CE)/eval(tail-mass-rank) mismatch. 0 = off (pure res-CE baseline).")
+    ap.add_argument("--ctail-thresh", default="-0.5,-1.0,-2.0", help="stab thresholds T for the tail-mass aux")
+    ap.add_argument("--ctail-margin", type=float, default=0.1)
+    ap.add_argument("--ctail-neg-cap", type=int, default=20)
+    ap.add_argument("--ctail-min-n", type=int, default=3, help="apply the aux only to n_mut>=this (doubles hurt)")
     # model hyperparams
     ap.add_argument("--d-single", type=int, default=384)
     ap.add_argument("--d-pair", type=int, default=128)
@@ -299,6 +390,9 @@ def main() -> None:
     ap.add_argument("--dist-lo", type=float, default=-4.0)
     ap.add_argument("--dist-hi", type=float, default=8.0)
     ap.add_argument("--val-every", type=int, default=1)
+    ap.add_argument("--patience", type=int, default=0,
+                    help="early-stop after this many consecutive EVALS with no improvement in the best "
+                         "score (0 = off, run all epochs). Best ckpt is still the best-scoring epoch.")
     ap.add_argument("--save-epoch-ckpts", action="store_true")
     ap.add_argument("--seed", type=int, default=2022)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -308,11 +402,23 @@ def main() -> None:
     dev = a.device
     run_name = a.run_name or f"pfepi_f{a.fold}"
 
+    # optional: OOF ENSEMBLE singles as the additive base (ε learns the ensemble residual)
+    ens_s_map = None
+    if a.ens_singles:
+        raw = torch.load(a.ens_singles, weights_only=False)
+        ens_s_map = {c: torch.tensor(np.asarray(v), dtype=torch.float32, device=dev) for c, v in raw.items()}
+        print(f"[pfepi] ens-singles additive base ON: {len(ens_s_map)} antibodies from {a.ens_singles}", flush=True)
+
     # ---- fold / leak-free cid partition ----
     folds = json.loads(Path(a.folds).read_text())
     fold = folds["folds"][a.fold % folds["k"]]
     dms_cids = sorted(set(load_dms_double()) | set(load_dms_multi()))
-    if a.no_split:
+    if a.skempi_aug_only:
+        test_cids = set()                                    # eval on ALL DMS (only_cids=None below)
+        train_cids = []                                      # no DMS train complexes
+        print(f"[pfepi] SKEMPI-AUG-ONLY: train on SKEMPI-aug labels only; eval on ALL {len(dms_cids)} "
+              f"DMS complexes (validation==eval, no CV)", flush=True)
+    elif a.no_split:
         test_cids = set()                                    # nothing held out (overfitting check)
         train_cids = dms_cids
         print(f"[pfepi] NO-SPLIT overfitting check: train==eval on ALL {len(dms_cids)} DMS complexes "
@@ -327,6 +433,15 @@ def main() -> None:
 
     # ---- bins (nu15 single centers + edges for the single distribution-CE loss) + model warm-start ----
     edges, centers = C.dist_bins(a.bin_scheme, a.dist_lo, a.dist_hi, a.n_bins)
+    # residual-distogram bins (distogram mode): UNIFORM over [res_lo, res_hi], n_bins bins
+    res_edges = res_centers = res_edges_t = None
+    if a.epi_output == "distogram":
+        _re = np.linspace(a.res_lo, a.res_hi, a.n_bins + 1)
+        res_edges = _re.tolist(); res_centers = (0.5 * (_re[:-1] + _re[1:])).tolist()
+        res_edges_t = torch.tensor(res_edges, dtype=torch.float32, device=dev)
+        print(f"[pfepi] epi_output=DISTOGRAM: residual n_bins={a.n_bins} over [{a.res_lo},{a.res_hi}] "
+              f"(CE-trained, magnitude-reweighted)", flush=True)
+    ctail_thresh = [float(x) for x in a.ctail_thresh.split(",") if x.strip()]
     ck_path = sorted(glob.glob(a.init_ckpt))[-1] if "*" in a.init_ckpt else a.init_ckpt
     ck = torch.load(ck_path, map_location="cpu", weights_only=False)
     model = PairformerEpi(
@@ -335,7 +450,8 @@ def main() -> None:
         relpos_k=a.relpos_k, rbf_k=a.rbf_k, rbf_max=a.rbf_max,
         single_to_pair=bool(a.single_to_pair), use_gate=bool(a.use_gate),
         gate_thresh=a.gate_thresh, eps_init_scale=a.eps_init_scale,
-        use_pair_rep=bool(a.use_pair_rep), moment_head=bool(a.moment_head)).to(dev)
+        use_pair_rep=bool(a.use_pair_rep), moment_head=bool(a.moment_head),
+        epi_output=a.epi_output, res_centers=res_centers, res_edges=res_edges).to(dev)
     missing, unexpected = model.egnn.load_state_dict(ck["model_state"], strict=False)
     if a.unfreeze_egnn:                      # joint training: double-track grad flows into single track
         for p in model.egnn.parameters():
@@ -435,10 +551,31 @@ def main() -> None:
                 cache[f"SK:{cid}"] = (d, b, cb, variants); n_sk_c += 1; n_sk_v += len(variants)
         print(f"[pfepi] + SKEMPI: {n_sk_c} complexes, {n_sk_v} variants "
               f"(excluded {len(excl)} leaky PDB(s) for this fold)", flush=True)
+    if a.use_skempi_aug:
+        sa = load_skempi_aug_multi(a.skempi_aug_path)
+        n_sa_c = n_sa_v = 0
+        for cid in sorted(sa):
+            try:
+                got = load_skempi_complex(cid, dev)
+            except Exception:  # noqa: BLE001
+                got = None
+            if got is None:
+                continue
+            d, b, cb = got
+            L = int(b["num_nodes"])
+            if L > a.max_l:
+                print(f"[skip-large] SKEMPI-AUG {cid}: L={L} > max_l={a.max_l}", flush=True); continue
+            variants = [(ns, ax, g) for (ns, ax, g) in sa[cid]
+                        if all(0 <= n < L for n in ns) and all(0 <= x < N_AA for x in ax)]
+            if variants:
+                cache[f"SA:{cid}"] = (d, b, cb, variants); n_sa_c += 1; n_sa_v += len(variants)
+        print(f"[pfepi] + SKEMPI-AUG: {n_sa_c} complexes, {n_sa_v} variants "
+              f"(from {a.skempi_aug_path})", flush=True)
     if a.use_ddgsrc:
         ds = load_ddg_sources_multi({x.strip() for x in a.ddgsrc_kinds.split(",") if x.strip()},
                                     drop_nonbinders=bool(a.ddgsrc_drop_nonbinders),
-                                    max_load=a.ddgsrc_max_load, rng=rng)
+                                    max_load=a.ddgsrc_max_load, rng=rng,
+                                    interactions=tuple(x.strip() for x in a.ddgsrc_interactions.split(",") if x.strip()))
         exp = Path(a.ddgsrc_exclude)
         leak = json.loads(exp.read_text()).get("leak", {}) if exp.exists() else {}
         if not exp.exists():
@@ -470,16 +607,18 @@ def main() -> None:
                 n_c += 1; n_v += len(variants); by_kind[lk] += 1
         print(f"[pfepi] + DDGSRC: {n_c} complexes ({dict(by_kind)}), {n_v} variants "
               f"(excluded {n_excl} leaky for held antigens {sorted(held)})", flush=True)
+    sa_keys = [k for k in cache if str(k).startswith("SA:")]
     sk_keys = [k for k in cache if str(k).startswith("SK:")]
     ds_keys = [k for k in cache if str(k).startswith("DS:")]
-    multi_keys = [k for k in cache if not str(k).startswith(("SK:", "DS:")) and cache[k][3]]
-    so_keys = [k for k in cache if not str(k).startswith(("SK:", "DS:")) and not cache[k][3]]  # single-only
-    use_cids = (multi_keys * max(1, a.dms_repeat) + so_keys + sk_keys
-                + ds_keys * max(1, a.ddgsrc_repeat))       # oversample DMS multi vs SKEMPI/DDGSRC
+    multi_keys = [k for k in cache if not str(k).startswith(("SK:", "DS:", "SA:")) and cache[k][3]]
+    so_keys = [k for k in cache if not str(k).startswith(("SK:", "DS:", "SA:")) and not cache[k][3]]  # single-only
+    use_cids = (multi_keys * max(1, a.dms_repeat) + so_keys + sk_keys + sa_keys
+                + ds_keys * max(1, a.ddgsrc_repeat))       # oversample DMS multi vs SKEMPI/DDGSRC/AUG
     n_var = sum(len(cache[k][3]) for k in cache)
     print(f"[pfepi] complexes: {len(multi_keys)} DMS-multi (x{max(1,a.dms_repeat)}) + {len(so_keys)} "
-          f"single-only + {len(sk_keys)} SKEMPI + {len(ds_keys)} DDGSRC (x{max(1,a.ddgsrc_repeat)}) "
-          f"=> {len(use_cids)} update-steps/epoch | total variants(n>=2)={n_var}", flush=True)
+          f"single-only + {len(sk_keys)} SKEMPI + {len(sa_keys)} SKEMPI-AUG + {len(ds_keys)} DDGSRC "
+          f"(x{max(1,a.ddgsrc_repeat)}) => {len(use_cids)} update-steps/epoch | "
+          f"total variants(n>=2)={n_var}", flush=True)
     if not use_cids:
         raise RuntimeError("no usable training complexes for this fold")
 
@@ -487,7 +626,7 @@ def main() -> None:
     run_dir = RUNS / f"{run_name}_{ts}"
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config.json").write_text(json.dumps({**vars(a), "init_ckpt_resolved": ck_path}, indent=1))
-    history = []; best = -1e9; best_ep = -1
+    history = []; best = -1e9; best_ep = -1; bad = 0
 
     @torch.no_grad()
     def eval_singles():
@@ -516,6 +655,8 @@ def main() -> None:
         d, b, cb, variants = cache[cid]
         model.egnn.eval()                                   # deterministic backbone (no dropout/BN drift)
         h, s, lg = model.encode_single(b, grad=bool(a.unfreeze_egnn), return_logits=True)
+        if ens_s_map is not None and cid in ens_s_map and ens_s_map[cid].shape == s.shape:
+            s = ens_s_map[cid]                              # additive base = OOF ensemble singles (ε learns r_ens)
         loss = s.sum() * 0.0                                # grad-carrying zero base (variants may be empty)
         if variants:                                        # multi/double composed loss (skip single-only)
             lk = kind_of.get(cid, "ddg")                    # label_kind routes the loss family
@@ -546,7 +687,31 @@ def main() -> None:
                 add = s.new_zeros(int(arr["n_combo"])).index_add(0, arr["combo_single_gid"], sv).detach()
                 w = 1.0 + a.epi_reweight * (tgt - add).abs()
                 w = w / w.mean().clamp_min(1e-6)
-                loss = loss + (w * F.smooth_l1_loss(pred, tgt, beta=a.huber_beta, reduction="none")).mean()
+                if a.epi_output == "distogram":
+                    # ε = residual DISTRIBUTION: CE on res_logits (=eps_raw [Q,n_bins]) vs binned residual
+                    # (exp − Σŝ), magnitude-reweighted. Enables a composed distribution for tail-mass EF.
+                    res_t = (tgt - add)
+                    ce = masked_distribution_ce_loss(
+                        eps_raw.unsqueeze(1), res_t.unsqueeze(1),
+                        torch.ones_like(res_t).unsqueeze(1), edges=res_edges_t,
+                        reduction="none").reshape(-1)
+                    loss = loss + (w * ce).mean()
+                    # composed tail-mass rank AUX: directly optimize P[ΔΔG(M)<T] ordering (n>=ctail_min_n)
+                    if a.ctail_rank_weight > 0:
+                        n3 = (nmut >= a.ctail_min_n)
+                        if int(n3.sum()) >= 2:
+                            lg_soft = F.softmax(lg, dim=-1).detach().cpu().numpy()   # [L,20,n_bins] frozen
+                            keep = [qi for qi in range(len(vs)) if int(nmut[qi]) >= a.ctail_min_n]
+                            A_np = np.stack([_ctail_A(cid, lg_soft, combos[qi][0], combos[qi][1],
+                                                      model.centers, model.res_centers, ctail_thresh)
+                                             for qi in keep])                        # [Q3, n_bins, Tn]
+                            kidx = torch.tensor(keep, device=dev, dtype=torch.long)
+                            A_t = torch.tensor(A_np, dtype=torch.float32, device=dev)
+                            loss = loss + a.ctail_rank_weight * composed_tailmass_rank_loss(
+                                eps_raw[kidx], A_t, tgt[kidx], ctail_thresh,
+                                margin=a.ctail_margin, neg_cap=a.ctail_neg_cap)
+                else:
+                    loss = loss + (w * F.smooth_l1_loss(pred, tgt, beta=a.huber_beta, reduction="none")).mean()
                 if a.rank_weight > 0:                        # optional within-antibody rank AUX (DMS/ddg)
                     keep = nmut >= a.rank_min_n
                     if int(keep.sum()) >= 3:
@@ -585,7 +750,8 @@ def main() -> None:
         rec = {"epoch": ep, "loss": sum_l / max(nb, 1)}
         line = f"[ep {ep:03d}] loss {rec['loss']:.4f} ({dt:.0f}s)"
         if ep % a.val_every == 0 or ep == a.epochs - 1:
-            res = evaluate(model, dev, only_cids=(None if a.no_split else test_cids), verbose=False, multi=True)
+            res = evaluate(model, dev, only_cids=(None if (a.no_split or a.skempi_aug_only) else test_cids),
+                           verbose=False, multi=True)
             rec.update(res)
             scores = [res[k] for k in ("double_avg", "multi_avg") if res.get(k) == res.get(k)]
             score = float(np.mean(scores)) if scores else float("-inf")
@@ -597,15 +763,21 @@ def main() -> None:
                 rec["single_avg"] = s_avg; rec["single_pooled"] = s_pooled
                 line += f" | TRAIN single ρ avg {s_avg:.4f} pooled {s_pooled:.4f}"
             if score > best:
-                best = score; best_ep = ep
+                best = score; best_ep = ep; bad = 0
                 torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
                             "fold": a.fold, "epoch": ep, "eval": res}, run_dir / "best.pt")
                 line += "  *BEST*"
+            else:
+                bad += 1
         if a.save_epoch_ckpts:
             torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
                         "fold": a.fold, "epoch": ep}, run_dir / f"ep{ep}.pt")
         print(line, flush=True)
         history.append(rec); (run_dir / "history.json").write_text(json.dumps(history, indent=1))
+        if a.patience > 0 and bad >= a.patience:
+            print(f"[pfepi] early-stop at ep{ep}: no score improvement for {bad} evals "
+                  f"(best {best:.4f} @ ep{best_ep})", flush=True)
+            break
 
     print(f"[pfepi] done. best score {best:.4f} @ ep{best_ep} -> {run_dir/'best.pt'}", flush=True)
 

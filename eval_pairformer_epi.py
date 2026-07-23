@@ -143,6 +143,19 @@ def evaluate(model: PairformerEpi, device, only_cids: set | None = None,
 
     d_avg, d_nab = _avg_ab(d_mo_ab); da_avg, _ = _avg_ab(d_ad_ab)
     m_avg, m_nab = _avg_ab(m_mo_ab); ma_avg, _ = _avg_ab(m_ad_ab)
+    # checkpoint-selection metric (STANDING user 2026-07-16): PER-ANTIBODY Spearman over that
+    # antibody's double+multi variants COMBINED, then AVERAGED across antibodies (NOT pooled across
+    # antibodies). Also expose per-antibody rho (model & additive) for logging.
+    a_mo_ab = defaultdict(lambda: ([], [])); a_ad_ab = defaultdict(lambda: ([], []))
+    for ab, (pp, ee) in list(d_mo_ab.items()) + list(m_mo_ab.items()):
+        a_mo_ab[ab][0].extend(pp); a_mo_ab[ab][1].extend(ee)
+    for ab, (pp, ee) in list(d_ad_ab.items()) + list(m_ad_ab.items()):
+        a_ad_ab[ab][0].extend(pp); a_ad_ab[ab][1].extend(ee)
+    a_avg, a_nab = _avg_ab(a_mo_ab); aa_avg, _ = _avg_ab(a_ad_ab)
+    all_ab_rho = {ab: _rho(pp, ee) for ab, (pp, ee) in sorted(a_mo_ab.items()) if len(pp) > 2}
+    all_ab_rho = {ab: r for ab, r in all_ab_rho.items() if r == r}
+    all_ab_add = {ab: _rho(pp, ee) for ab, (pp, ee) in sorted(a_ad_ab.items()) if len(pp) > 2}
+    all_ab_add = {ab: r for ab, r in all_ab_add.items() if r == r}
     res = {
         "double_avg": d_avg, "double_pooled": _rho(d_mo_pool, d_e_pool),
         "double_add_avg": da_avg, "double_add_pooled": _rho(d_ad_pool, d_e_pool),
@@ -150,6 +163,10 @@ def evaluate(model: PairformerEpi, device, only_cids: set | None = None,
         "multi_avg": m_avg, "multi_pooled": _rho(m_mo_pool, m_e_pool),
         "multi_add_avg": ma_avg, "multi_add_pooled": _rho(m_ad_pool, m_e_pool),
         "multi_n": len(m_e_pool), "multi_nab": m_nab, "n_skip_cid": n_skip,
+        # all = double+multi combined WITHIN antibody, averaged over antibodies:
+        "all_avg": a_avg, "all_add_avg": aa_avg, "all_nab": a_nab,
+        "all_pooled": _rho(d_mo_pool + m_mo_pool, d_e_pool + m_e_pool),   # cross-ab pool (reference)
+        "all_ab_rho": all_ab_rho, "all_ab_add": all_ab_add,
     }
     if verbose:
         print(f"[eval] DOUBLE avg ρ {res['double_avg']:.4f} (add {res['double_add_avg']:.4f}) | "
@@ -158,6 +175,10 @@ def evaluate(model: PairformerEpi, device, only_cids: set | None = None,
         print(f"[eval] MULTI  avg ρ {res['multi_avg']:.4f} (add {res['multi_add_avg']:.4f}) | "
               f"pooled {res['multi_pooled']:.4f} (add {res['multi_add_pooled']:.4f}) "
               f"n={res['multi_n']} {m_nab}ab | skipped {n_skip}")
+        print(f"[eval] ALL(d+m within-ab) AVG ρ {res['all_avg']:.4f} (add {res['all_add_avg']:.4f}) "
+              f"{a_nab}ab")
+        for ab in sorted(all_ab_rho):
+            print(f"         {ab:26s} model {all_ab_rho[ab]:+.3f}  add {all_ab_add.get(ab, float('nan')):+.3f}")
     return res
 
 

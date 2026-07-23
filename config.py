@@ -72,6 +72,12 @@ DDGSRC_REG_GRAPH_CACHE = CACHE_DIR / "ddgsrc_graphs_reg"
 # --rows foldx_reg); BADDG_GRAPH_CACHE = those baked into graphs_reg-schema graphs.
 BADDG_SAT_CSV = CACHE_DIR / "ba_ddg_foldx.csv"
 BADDG_GRAPH_CACHE = CACHE_DIR / "graphs_baddg"
+# UNSUPERVISED IF-derived TEACHER caches (graphs_reg schema; same node order + FoldX mask, y replaced with
+# an RT-scaled ProteinMPNN / BA-cycle ΔΔG from the cached bound/unbound IF logits). For the 3-teacher mix
+# (label_source=foldx+proteinmpnn+bacycle): each covers BOTH SAbDab and general_protein cids (data_prep/
+# build_mpnn_bacycle_teachers.py). MPNN ΔΔG=-RT·Δlog P_bound; BA-cycle ΔΔG=-RT·(Δbound-Δunbound).
+MPNN_TEACHER_CACHE = CACHE_DIR / "graphs_mpnn"
+BACYCLE_TEACHER_CACHE = CACHE_DIR / "graphs_bacycle"
 # Double-mutation FoldX labels for the DoubleMutModel pair head (egnn/double_mut.py,
 # train_double_mut.py). FOLDX_DOUBLE_LABELS_JSONL = the FoldX-scored double-mutant binding ΔΔG
 # over multimut_candidates (bench/foldx_multimut.py -> build_multimut_labels.py, n_mut==2 records;
@@ -125,6 +131,16 @@ def modelpred_self_cache(fold) -> "Path":
 # held-out antigen DMS, so using it as a 4-way-mix pseudo-label source is leak-free per fold.
 def p1pred_self_cache(fold) -> "Path":
     return CACHE_DIR / f"graphs_p1pred_f{int(fold)}"
+
+
+# Per-fold LEAK-FREE SELF-DISTILLATION caches from the CURRENT DEFAULT model (l2rwsr_l3, nu15
+# distogram, no-ESM+IF): graphs_selfdistill_f{n} = l2rwsr_l3 fold_n's expected-ΔΔG predictions
+# over the FoldX cells (build_selfdistill_labels.py, teacher=ckpt/l2rwsr_l3_cv_f{n}/ep5). fold_n
+# never saw fold_n's held-out antigen DMS, so training a fresh student on it and evaluating OOF on
+# fold_n is leak-free per fold. Used by data.label_source=selfdistill (REPLACES FoldX; fold-matched
+# per cv_fold) to test whether self-distilling the default's own predictions + L2RW beats FoldX.
+def selfdistill_self_cache(fold) -> "Path":
+    return CACHE_DIR / f"graphs_selfdistill_f{int(fold)}"
 
 
 # Per-fold teacher-CONSENSUS caches (built by data_prep/build_teacher_consensus.py): the 4 teacher
@@ -230,7 +246,12 @@ DDGSRC_DMS_EXCLUDE_JSON = CACHE_DIR / "ddgsrc_dms_exclude.json"    # {leak: {ddg
 IALIGN_HOME = Path("/home/psh/tools/ialign")                      # iAlign install (Perl driver + IS-align)
 IFACE_PDB_CACHE = CACHE_DIR / "iface_pdb"                         # <cid>.pdb merged 2-chain (ab='A', ag='B')
 IALIGN_SCORES_TSV = CACHE_DIR / "ialign_scores.tsv"              # cached pairwise IS-scores (DB x DMS)
-IALIGN_DMS_EXCLUDE_JSON = CACHE_DIR / "ialign_dms_exclude.json"   # {leak: {ddg_sources_cid: [DMS names]}}
+IALIGN_DMS_EXCLUDE_JSON = CACHE_DIR / "ddgsrc_dms_exclude_ialign.json"   # {leak: {ddg_sources_cid: [DMS names]}}
+                                                                 # ACTUAL builder output (build_ddgsrc_dms_exclude_ialign.py);
+                                                                 # epitope-aware seqid>=40% AND IS-score>=0.3. Preferred over
+                                                                 # the mmseqs-only DDGSRC_DMS_EXCLUDE_JSON when present.
+DDGSRC_INTERACTIONS_JSON = CACHE_DIR / "ddgsrc_interactions.json" # {ddg_sources_cid: interaction} (abag/ppi/tcr_pmhc) for the
+                                                                 # data.ddgsrc_interactions=abag_tcr TRAIN filter (build_ddgsrc_reg_labels.py)
 IS_SCORE_THRESHOLD = 0.3
 ANTIGEN_SEQID_MIN = 0.4
 
@@ -268,6 +289,56 @@ TORSION_NODE_CACHE = CACHE_DIR / "torsion_graphs"      # aligned to GRAPH_CACHE 
 TORSION_NODE_DMS_CACHE = CACHE_DIR / "torsion_dms_graphs"  # aligned to DMS_GRAPH_CACHE (eval)
 TORSION_NODE_VERSION = 1
 TORSION_DIM = 14                                       # [sin,cos] x (phi,psi,omega,chi1..chi4)
+
+# Per-node BIOPHYSICAL features (build_bpf_node_feats.py): structure-derived per-residue context,
+# aligned to each residue graph's node order (SAME join contract as torsion/ESM: row j <-> node j).
+# ONE 16-channel cache is baked once (leak-free, no labels); model.bpf_groups slices the active
+# columns per experiment arm. Channels (fixed order = BPF_CHANNELS; each pre-normalised to ~O(1)):
+#   0-2  SASA/burial : rSASA in complex, rSASA isolated-side, dSASA_rel (fraction buried on binding)
+#   3-7  contacts    : cross-side heavy-atom contact counts (total<5A, hbond N/O<3.5A, salt<4A,
+#                      hydrophobic C-C<4.5A) + is_interface flag
+#   8-10 P-SEA SSE   : 3-state secondary-structure one-hot [helix, sheet, coil] (Cα geometry)
+#   11-12 packing    : Cβ neighbour count (<10A), weighted contact number Σ1/d²
+#   13-15 physchem   : WT residue formal charge, Kyte-Doolittle hydropathy, residue volume
+# Two companion caches (train and DMS-eval residue graphs differ per cid), like torsion.
+BPF_NODE_CACHE = CACHE_DIR / "bpf_graphs"              # aligned to GRAPH_CACHE (train)
+BPF_NODE_DMS_CACHE = CACHE_DIR / "bpf_dms_graphs"      # aligned to DMS_GRAPH_CACHE (eval)
+BPF_NODE_VERSION = 1
+BPF_CHANNELS = [
+    "rsasa_complex", "rsasa_unbound", "dsasa_rel",
+    "n_contact_total", "n_contact_hbond", "n_contact_salt", "n_contact_hphob", "is_interface",
+    "sse_helix", "sse_sheet", "sse_coil",
+    "packing_cb", "packing_wcn",
+    "phys_charge", "phys_hydropathy", "phys_volume",
+]
+BPF_DIM = len(BPF_CHANNELS)                            # 16
+# group name -> channel indices. "all"/"geom"/"phys" are the 3-arm split; the finer groups
+# (sasa/contacts/sse/packing) enable optional leave-one-in attribution arms.
+BPF_GROUP_CHANNELS = {
+    "all":      list(range(BPF_DIM)),
+    "geom":     list(range(0, 13)),                   # SASA + contacts + SSE + packing (structural context)
+    "phys":     [13, 14, 15],                         # WT charge/hydropathy/volume (aa-identity physchem)
+    "sasa":     [0, 1, 2],
+    "contacts": [3, 4, 5, 6, 7],
+    "sse":      [8, 9, 10],
+    "packing":  [11, 12],
+}
+
+
+def bpf_select_cols(groups: str) -> list[int]:
+    """Resolve a bpf_groups spec ('all', 'geom', 'phys', or a '+'-joined set like 'sasa+packing')
+    to a sorted unique list of channel indices into BPF_CHANNELS."""
+    cols: set[int] = set()
+    for g in str(groups).split("+"):
+        g = g.strip()
+        if not g:
+            continue
+        if g not in BPF_GROUP_CHANNELS:
+            raise ValueError(f"unknown bpf group '{g}'; known: {sorted(BPF_GROUP_CHANNELS)}")
+        cols.update(BPF_GROUP_CHANNELS[g])
+    if not cols:
+        raise ValueError(f"bpf_groups={groups!r} selected no channels")
+    return sorted(cols)
 
 # --------------------------------------------------------------------------- #
 # SKEMPI v2 fine-tuning. Train graphs are built per chain-resolved #Pdb complex
@@ -528,6 +599,17 @@ DIST_BIN_SCHEMES = {
                     0.2325, 0.3823, 0.5384, 0.7014, 0.8809, 1.0781, 1.3070, 1.5847, 1.9379, 2.4225,
                     3.3983],
     },
+    # rnu15: RESIDUAL bin scheme for the PairformerEpi distogram ε-head (analysis/build_rnu15.py).
+    # Bins the epistasis RESIDUAL r = exp_ΔΔG − Σs (frozen l2rwsr_l3 additive) over the leak-clean DMS
+    # DOUBLE residuals. MASS-WEIGHTED equal-frequency (each bin ~same # of double samples; NOT 5/10 --
+    # residuals are neg-skewed 79%): 12 bins <0 + 3 bins >=0, 0.0 a HARD edge. centers = per-bin MEAN
+    # residual. Used by the epi head's residual distogram CE; composition = Σs + E[residual] (scalar).
+    "rnu15": {
+        "edges": [-6.0000, -2.5454, -2.0190, -1.6728, -1.4228, -1.1685, -0.9452, -0.7736, -0.6134,
+                  -0.4485, -0.2975, -0.1526, 0.0000, 0.2445, 0.7201, 8.0000],
+        "centers": [-3.2737, -2.2477, -1.8428, -1.5492, -1.2852, -1.0420, -0.8621, -0.6937, -0.5333,
+                    -0.3724, -0.2244, -0.0803, 0.1143, 0.4785, 1.3080],
+    },
 }
 
 
@@ -685,6 +767,20 @@ def torsion_node_dms_path(cid: str) -> Path:
     return TORSION_NODE_CACHE / f"{cid}.pt"
 
 
+def bpf_node_path(cid: str) -> Path:
+    """Companion per-node biophysical features aligned to the TRAIN residue graph."""
+    return BPF_NODE_CACHE / f"{cid}.pt"
+
+
+def bpf_node_dms_path(cid: str) -> Path:
+    """Companion per-node biophysical features aligned to the DMS eval residue graph; falls
+    back to the train-aligned cache when dms_graph_path fell back to GRAPH_CACHE."""
+    p = BPF_NODE_DMS_CACHE / f"{cid}.pt"
+    if p.exists():
+        return p
+    return BPF_NODE_CACHE / f"{cid}.pt"
+
+
 def complex_json_path(cid: str) -> Path:
     """Locate a complex's JSON: FoldX-built first, then locally-built extras."""
     p = COMPLEX_DIR / f"{cid}.json"
@@ -756,6 +852,15 @@ class DataCfg:
                                         # SKEMPI v2; "dms" = fine-tune on DMS train-folds under CV;
                                         # "dms+skempi" = DIRECT supervision on real ΔΔG = in-fold DMS
                                         # UNION the leak-free SKEMPI pool (Phase-I). cont mode only)
+    ddgsrc_interactions: str = "all"    # train_source=ddgsrc ONLY: which DB complexes to TRAIN on.
+                                        # "all" = every ddg_sources single-mut complex (incl. SKEMPI PPI);
+                                        # "abag_tcr" = keep ONLY abag + tcr_pmhc interactions (drops general
+                                        # protein-protein PPI; abag/tcr SKEMPI complexes STAY). Filter is by
+                                        # cache/ddgsrc_interactions.json (DDGSRC_INTERACTIONS_JSON).
+    foldx_cache_override: str = ""      # DIAGNOSTIC: if set + label_source=foldx + cont mode, TRAIN FoldX
+                                        # from THIS graph dir instead of REG_GRAPH_CACHE (same graphs, a
+                                        # SPARSIFIED mask -- density controls for the ddgsrc-vs-FoldX gap;
+                                        # build_foldx_sparsified.py). "" = off (normal graphs_reg).
     label_mode: str = "ord3"            # {"ord3","bin0","ord3dms","reg","distribution"} -- ord3 =
                                         # 3-class ordinal band (DDG_LO/DDG_HI); bin0 = binary at ΔΔG=0
                                         # (-> BIN_* caches, needs n_classes=2); ord3dms = 3-class
@@ -802,6 +907,7 @@ class ModelCfg:
     layers: int = 4
     edge_dim: int = 2
     update_coords: bool = True
+    gnn_type: str = "egnn"              # message-passing layer: egnn (E(3)-equivariant) | gin | gcn | gat
     dropout: float = 0.1
     n_targets: int = N_TARGETS          # 20-AA mutation axis
     n_classes: int = N_CLASSES
@@ -820,6 +926,13 @@ class ModelCfg:
     # --- per-node torsion-angle features added to the node init (additive, projected) ---
     use_torsion: bool = False           # True -> add tors_proj(tors_feat[N,14]) to node init
     torsion_dim: int = TORSION_DIM      # sin/cos of phi/psi/omega/chi1..chi4 = 14
+    # --- per-node BIOPHYSICAL features added to the node init (additive, projected; like torsion).
+    #     ONE 16-channel cache (build_bpf_node_feats.py); bpf_groups slices active columns per arm.
+    #     "all"=every channel, "geom"=SASA+contacts+SSE+packing, "phys"=WT charge/hydropathy/volume,
+    #     or a '+'-joined finer set (sasa/contacts/sse/packing) for attribution. ---
+    use_bpf: bool = False               # True -> add bpf_proj(bpf_feat[:, sel_cols]) to node init
+    bpf_groups: str = "all"             # which BPF channel groups to use (config.bpf_select_cols)
+    bpf_dim: int = BPF_DIM              # full cache width (16); the model slices to bpf_groups' cols
     # --- antibody-PLM node features: ab variable-domain nodes use an antibody LM, the
     #     rest (antigen + ab constant domain) use ESM2. Requires use_esm=true. ---
     use_ab_plm: bool = False            # True -> ab_proj(ab_feat) on ab V-dom nodes, esm_proj elsewhere
@@ -863,6 +976,11 @@ class ModelCfg:
     # -RT*((bound-unbound)[aa] - (bound-unbound)[WT]) computed on-the-fly from the if_logits already
     # attached; added ALONGSIDE if_proj (raw logits). Requires use_if=true AND if_unbound=true.
     use_ifddg: bool = False            # True -> add the eq.(8) ΔΔG node feature (EGNN.ddg_proj)
+    # voxel 3D-CNN arm: replace the graph encoder with a per-residue 3D conv over the local atomic-density
+    # grid (data_prep/build_voxel_grids.py). NO residue pooling. May keep use_if (adds if_proj). ---
+    use_voxel: bool = False            # True -> VoxelCNN (build_model); needs cache/voxel_grids
+    voxel_ch: int = 5                  # density channels (C,N,O,S,other)
+    voxel_d: int = 16                  # grid side length
     # LoRA adapters (Hu et al. 2021) on nn.Linear: base weight/bias FROZEN, only low-rank lora_A/B
     # train -> preserves the pretrained representation (catastrophic-forgetting mitigation) when
     # fine-tuning on a small/shifted set (e.g. real DMS+SKEMPI ΔΔG). Injected in build_model; requires
@@ -909,6 +1027,12 @@ class TrainCfg:
     stab_rank_thresh: float = -0.5      # stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
     stab_rank_margin: float = 0.1       # margin in the softplus(margin-(s_pos-s_neg)) pairwise term
     stab_rank_neg_cap: int = 20         # hardest-negatives per complex (highest tail-mass non-stabilizers)
+    # --- WITHIN-POSITION pairwise-difference aux (egnn.losses.within_position_pair_loss): matches the
+    # predicted E[ΔΔG] DIFFERENCE between measured AAs at each residue to the FoldX difference (Huber).
+    # Teaches the within-position 20-AA ranking (= the eval metric) on FoldX's dense saturation grid.
+    # distribution mode only; composes with distribution_ce (main) + stab_rank aux.
+    wpp_weight: float = 0.0             # 0 = off; λ scaling the within-position pairwise-difference term
+    wpp_beta: float = 1.0              # Huber (smooth-L1) transition point (kcal/mol)
     # --- ddgsrc single-mut fine-tune (train_source=dms+ddgsrc): DB augmented SINGLES. ddg-kind cells ->
     # distogram-CE (mask); ranking-kind cells -> within-complex RankNet on expected ΔΔG (rank_mask).
     ddgsrc_rank_weight: float = 1.0     # λ scaling the within-complex ranking term (ranking-kind cells)
@@ -971,6 +1095,10 @@ class TrainCfg:
     max_graphs: int = 0
     init_ckpt: str = ""                 # path to a best.pt: load model_state before training
                                         # (fine-tune); "" = train from scratch
+    init_ckpt_partial: bool = False     # True -> load init_ckpt by NAME (strict=False) and SKIP the
+                                        # model_kwargs-equality check, so a SUPER-SET architecture (e.g.
+                                        # +ESM esm_proj) can warm-start its shared EGNN from a no-ESM
+                                        # pretrain (new params keep their init). For adding a feature axis.
     # --- decoupled phase-2 (Kang et al. 2020 cRT/LWS): freeze the phase-1 representation, retrain
     #     only the classifier (final head Linear, cRT) or only model.lws scale (LWS) with a
     #     class-balanced bin loss, to re-surface the rare stabilizing tail without moving bulk. ---
@@ -1162,19 +1290,23 @@ class Config:
 
 _ENUMS = {
     "data.mutation_mode": {"ala", "all"},
-    "data.train_source": {"foldx", "skempi", "dms", "dms+skempi", "dms+ddgsrc"},
+    "data.train_source": {"foldx", "skempi", "dms", "dms+skempi", "dms+ddgsrc", "ddgsrc"},
+    "data.ddgsrc_interactions": {"all", "abag_tcr"},
     "data.test_source": {"dms", "sbe"},
     "data.label_mode": {"ord3", "bin0", "ord3dms", "reg", "distribution"},
     "data.bin_scheme": {"uniform", "nu24", "nu15"},
-    "data.label_source": {"foldx", "baddg", "promptddg", "modelpred", "modelpred_self", "foldx+gp",
+    "data.label_source": {"foldx", "baddg", "promptddg", "modelpred", "modelpred_self",
+                          "selfdistill", "foldx+gp",
                           "foldx+baddg", "foldx+baddg+promptddg",
                           "foldx+baddg+promptddg+p1pred", "foldx+baddg+promptddg+p1pred+rde",
+                          "foldx+proteinmpnn+bacycle", "foldx+gp+proteinmpnn+bacycle",
                           "mean", "gls"},
     "train.loss": {"emd", "focal", "huber", "distribution_ce", "distribution_emd"},
     "train.ranking_loss_type": {"listmle", "listnet"},
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "auroc_stab", "mean_auroc",
                             "spearman", "enrich"},
     "model.ab_plm_model": {"", "antiberty", "ablang1", "ablang2", "igbert", "igt5"},
+    "model.gnn_type": {"egnn", "gin", "gcn", "gat", "transformer"},
     "train.meta_weight_unit": {"complex", "entry"},
     "train.meta_val_source": {"dms", "skempi", "dms+skempi"},
     "train.meta_weight_mode": {"l2rw", "softmax"},

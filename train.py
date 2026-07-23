@@ -39,7 +39,8 @@ from egnn import (build_model, masked_emd_loss, masked_focal_loss, masked_huber_
                   masked_distribution_emd_loss,
                   expected_ddg_from_logits, masked_sgn_nll_loss,
                   listwise_ranking_loss, listnet_ranking_loss, listnet_ranking_loss_per_complex,
-                  masked_stab_rank_loss, masked_within_complex_rank_loss)
+                  masked_stab_rank_loss, masked_within_complex_rank_loss,
+                  within_position_pair_loss)
 from egnn.losses import (inverse_freq_alpha, effective_number_alpha,
                          soft_bin_target, masked_distribution_ce_target)
 from eval_dms import evaluate, load_dms_labels, print_metrics
@@ -460,11 +461,20 @@ def main() -> int:
               f"thresh={cfg.train.stab_rank_thresh}, margin={cfg.train.stab_rank_margin}, "
               f"neg_cap={cfg.train.stab_rank_neg_cap}): per-complex pairwise margin pushing true "
               f"stabilizers' P[ΔΔG<{cfg.train.stab_rank_thresh}] above hard negatives", flush=True)
-    # DDGSRC within-complex ranking (ranking-kind DB single cells; train_source=dms+ddgsrc).
-    ddgsrc_rank_on = (train_source == "dms+ddgsrc" and float(cfg.train.ddgsrc_rank_weight) > 0.0)
+    # WITHIN-POSITION pairwise-difference aux (within_position_pair_loss): teaches the 20-AA ordering at
+    # each residue on the dense FoldX saturation grid (= the eval metric). distribution mode only.
+    wpp_on = float(cfg.train.wpp_weight) > 0.0
+    if wpp_on:
+        if not (distribution_mode and dist_centers is not None):
+            raise ValueError("train.wpp_weight>0 requires the distribution head (label_mode=distribution)")
+        print(f"[train] WITHIN-POSITION PAIR LOSS ON (weight={cfg.train.wpp_weight}, "
+              f"beta={cfg.train.wpp_beta}): Huber on predicted-vs-FoldX E[ΔΔG] differences between "
+              f"measured AAs at each residue (dense saturation within-position ranking)", flush=True)
+    # DDGSRC within-complex ranking (ranking-kind DB single cells; train_source in {dms+ddgsrc, ddgsrc}).
+    ddgsrc_rank_on = (train_source in ("dms+ddgsrc", "ddgsrc") and float(cfg.train.ddgsrc_rank_weight) > 0.0)
     if ddgsrc_rank_on:
         if not (distribution_mode and dist_centers is not None):
-            raise ValueError("train_source=dms+ddgsrc ranking needs the distribution head "
+            raise ValueError("train_source=dms+ddgsrc/ddgsrc ranking needs the distribution head "
                              "(label_mode=distribution) with bin centers")
         _dsl, _dsh, _dsc = cfg.data.dist_lo, cfg.data.dist_hi, dist_centers
         ddgsrc_pred_ddg_fn = lambda logits: expected_ddg_from_logits(logits, _dsl, _dsh, centers=_dsc)
@@ -516,6 +526,16 @@ def main() -> int:
     if label_source == "modelpred_self":
         # leak-free self-distillation: fold_n trains on best-model fold_n's OWN labels
         reg_cache = C.modelpred_self_cache(cfg.train.cv_fold)
+    elif label_source == "selfdistill":
+        # leak-free SELF-DISTILLATION from the CURRENT DEFAULT (l2rwsr_l3): fold_n trains on the
+        # default fold_n's OWN expected-ΔΔG over the FoldX cells (graphs_selfdistill_f{cv_fold}),
+        # REPLACING the FoldX labels entirely. fold_n's teacher never saw fold_n's held-out DMS, so
+        # OOF on fold_n stays leak-free. Combined with L2RW meta (meta_val_source=dms) as usual.
+        reg_cache = C.selfdistill_self_cache(cfg.train.cv_fold)
+        if not reg_cache.exists():
+            raise FileNotFoundError(
+                f"label_source=selfdistill needs {reg_cache} (run "
+                f"data_prep/build_selfdistill_labels.py --fold {cfg.train.cv_fold}) -- it is PER-FOLD")
     elif label_source in ("mean", "gls"):
         # Stage-0 teacher-CONSENSUS (build_teacher_consensus.py): the 4 teachers scale-aligned and
         # combined per cell into ONE target (mean=equal / gls=reliability-weighted). Per-fold (P1pred
@@ -528,6 +548,16 @@ def main() -> int:
         reg_cache = {"baddg": C.BADDG_GRAPH_CACHE, "promptddg": C.PROMPTDDG_GRAPH_CACHE,
                      "modelpred": C.MODELPRED_GRAPH_CACHE}.get(
             label_source, C.REG_GRAPH_CACHE)
+    # DIAGNOSTIC density control: swap the FoldX train graphs for a mask-SPARSIFIED copy (same nodes/y,
+    # fewer supervised cells) to test whether the ddgsrc<FoldX gap is caused by coverage DENSITY.
+    _fx_override = getattr(cfg.data, "foldx_cache_override", "")
+    if _fx_override and label_source == "foldx" and cont_mode:
+        from pathlib import Path as _Path
+        reg_cache = _Path(_fx_override)
+        if not reg_cache.exists():
+            raise FileNotFoundError(f"data.foldx_cache_override={reg_cache} does not exist "
+                                    "(run data_prep/build_foldx_sparsified.py)")
+        print(f"[train] FoldX cache OVERRIDE (density diagnostic): {reg_cache}", flush=True)
     train_cache_dir = (C.BIN_GRAPH_CACHE if binmode
                        else reg_cache if cont_mode
                        else C.GRAPH_CACHE)
@@ -653,9 +683,80 @@ def main() -> int:
               f"{cfg.train.cv_folds}-fold, held-out fold {kf} EXCLUDED): {len(dms_train_cids)} in-fold "
               f"DMS + {len(db_train_cids)} DB singles (dropped {n_db_excl} leaking; {leak_path.name}) "
               f"+ {len(fx_sel)} FoldX replay = {len(train_cids)} graphs", flush=True)
+    elif train_source == "ddgsrc":
+        # L2RW TRAIN set = the integrated-DB (ddg_sources) EXPERIMENTAL SINGLES ONLY -- NO DMS, NO FoldX
+        # in the training loop. DMS is the L2RW meta-val PROBE (meta_val_source=dms) + the held-out OOF
+        # eval (both built below, independent of train_cids). Leak-free: a DB cid is dropped for THIS
+        # fold iff it leaks a held-out DMS antigen (epitope-aware iAlign IS-score>=0.3 AND seqid>=40% if
+        # ddgsrc_dms_exclude_ialign built, else the mmseqs seqid-only bootstrap). data.ddgsrc_interactions
+        # selects {all | abag_tcr}: 'abag_tcr' keeps ONLY abag + tcr_pmhc complexes (drops general PPI --
+        # but abag/tcr SKEMPI complexes STAY); 'all' keeps every source incl. SKEMPI PPI. ddg-kind DB
+        # cells -> distribution-CE (mask, L2RW-reweighted); ranking-kind (apparent_kd/enrichment/
+        # proxy_ratio) -> within-complex ranking (rank_mask, ddgsrc_rank_weight). No ESM.
+        if not cont_mode:
+            raise ValueError("train_source=ddgsrc requires a continuous-ΔΔG label_mode "
+                             "(distribution or reg)")
+        if cfg.train.cv_folds <= 0:
+            raise ValueError("train_source=ddgsrc requires cv_folds>0 (DMS is the leak-free OOF probe/eval)")
+        if not (C.DDGSRC_REG_GRAPH_CACHE.exists() and C.DMS_REG_GRAPH_CACHE.exists()):
+            raise FileNotFoundError("train_source=ddgsrc needs the DB singles cache "
+                                    f"{C.DDGSRC_REG_GRAPH_CACHE} (build_ddgsrc_reg_labels) and the DMS "
+                                    f"cont cache {C.DMS_REG_GRAPH_CACHE} (build_dms_reg_labels) for the "
+                                    "held-out antigen fold map")
+        # held-out DMS antigen NAMES for THIS fold (SAME antigen-cluster CV as the OOF eval below, so the
+        # train-drop and the eval hold-out agree; identical construction to the dms+ddgsrc branch)
+        all_dms = sorted(p.stem for p in C.DMS_REG_GRAPH_CACHE.glob("*.pt"))
+        _dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
+        folds = group_kfold_by_cluster({c: _dac.get(c, f"local:{c}") for c in all_dms},
+                                       cfg.train.cv_folds)
+        kf = cfg.train.cv_fold % cfg.train.cv_folds
+        held_dms = [c for c in all_dms if folds[c] == kf]
+        _ab_by_cid = {cid: ab for ab, cid in C.dms_antibody_cids().items()}
+        held_names = {C.DMS_TARGET.get(_ab_by_cid.get(c, ""), _ab_by_cid.get(c, c)) for c in held_dms}
+        # DB augmented SINGLES, optional interaction filter (variant B = abag_tcr)
+        all_db = sorted(p.stem for p in C.DDGSRC_REG_GRAPH_CACHE.glob("*.pt"))
+        want = cfg.data.ddgsrc_interactions
+        n_all_db = len(all_db)
+        if want == "abag_tcr":
+            if not C.DDGSRC_INTERACTIONS_JSON.exists():
+                raise FileNotFoundError("data.ddgsrc_interactions=abag_tcr needs "
+                                        f"{C.DDGSRC_INTERACTIONS_JSON} (build_ddgsrc_reg_labels)")
+            inter_map = json.loads(C.DDGSRC_INTERACTIONS_JSON.read_text())
+            all_db = [c for c in all_db if inter_map.get(c) in ("abag", "tcr_pmhc")]
+        # drop cids leaking a held-out antigen (iAlign+seqid if built, else mmseqs bootstrap)
+        leak_path = (C.IALIGN_DMS_EXCLUDE_JSON if C.IALIGN_DMS_EXCLUDE_JSON.exists()
+                     else C.DDGSRC_DMS_EXCLUDE_JSON)
+        leak = json.loads(leak_path.read_text()).get("leak", {}) if leak_path.exists() else {}
+        db_train_cids = [c for c in all_db if not (set(leak.get(c, [])) & held_names)]
+        n_db_excl = len(all_db) - len(db_train_cids)
+        cache_map = {c: C.DDGSRC_REG_GRAPH_CACHE for c in db_train_cids}
+        src_route_map = {c: "ddgsrc" for c in db_train_cids}
+        # optional FoldX UNION (anti-forgetting / joint train): add a fraction of the CANONICAL SAbDab
+        # FoldX saturation train set (split['train'], the same set the l2rwsr_l3 default trains on).
+        # frac=1.0 -> full FoldX ∪ ddgsrc (the joint-training experiment). FoldX are PSEUDO-labels so
+        # no per-fold DMS-leak drop ([[leakage-experimental-only-and-deferred]]); only the ddgsrc
+        # EXPERIMENTAL cids above are leak-filtered. cids route to graphs_reg + "sabdab" IF namespace.
+        fx_sel: list = []
+        if float(cfg.train.foldx_replay_frac) > 0.0 and C.REG_GRAPH_CACHE.exists():
+            fx = [c for c in split["train"] if (C.REG_GRAPH_CACHE / f"{c}.pt").exists()]
+            k_fx = int(len(fx) * float(cfg.train.foldx_replay_frac))
+            if k_fx:
+                fx_sel = [str(c) for c in np.random.default_rng(cfg.train.seed)
+                          .choice(fx, size=k_fx, replace=False)]
+                cache_map.update({c: C.REG_GRAPH_CACHE for c in fx_sel})
+                src_route_map.update({c: "sabdab" for c in fx_sel})
+        # interleave DB singles with FoldX so a shuffle/max_graphs cap spans both sources
+        from itertools import zip_longest
+        train_cids = [c for tup in zip_longest(db_train_cids, fx_sel) for c in tup if c]
+        train_cache_dir = C.DDGSRC_REG_GRAPH_CACHE     # default; cache_map overrides per cid
+        print(f"[train] TRAIN source = ddgsrc DB SINGLES{' + FoldX UNION' if fx_sel else ''} (interactions={want} "
+              f"[{len(all_db)}/{n_all_db} cids], {label_mode}, CV {cfg.train.cv_folds}-fold, held-out "
+              f"DMS fold {kf} EXCLUDED): {len(db_train_cids)} DB singles (dropped {n_db_excl} leaking "
+              f"held-out {sorted(held_names)}; {leak_path.name}) + {len(fx_sel)} FoldX replay "
+              f"= {len(train_cids)} graphs", flush=True)
     else:
         train_cids = list(split["train"])
-        if label_source == "foldx+gp":
+        if label_source in ("foldx+gp", "foldx+gp+proteinmpnn+bacycle"):
             # UNION: SAbDab + general_protein FoldX pseudo-labels (dedicated caches). cids disjoint;
             # route each cid's graph + ESM to its own cache. Interleave so a train.max_graphs cap
             # (smoke) spans both sources (the loader shuffles anyway). cont_mode -> continuous-ΔΔG
@@ -689,9 +790,11 @@ def main() -> int:
     with_ab_plm = cfg.model.use_ab_plm                   # ab V-dom nodes use the ab-PLM
     ab_plm_model = cfg.model.ab_plm_model
     with_torsion = cfg.model.use_torsion                 # per-node torsion-angle features
+    with_bpf = cfg.model.use_bpf                         # per-node biophysical features
     with_mpnn = cfg.model.use_mpnn                       # MPNNDist: full-complex backbone struct
     with_if = cfg.model.use_if                           # inverse-folding log-prob node feature
     if_unbound = cfg.model.if_unbound                    # also feed chain-alone (unbound) log-probs
+    with_voxel = cfg.model.use_voxel                     # voxel 3D-CNN arm: local atomic-density grids
     # foldx+baddg: per-(epoch,cid) random FoldX-vs-BA-DDG label mix. train_cache_dir stays FoldX
     # (graphs_reg) so ds.paths is one FoldX path per cid (cluster_sample/OOF unaffected); the BA-DDG
     # cache is the alt source the dataset swaps to per epoch for cids that have it.
@@ -744,6 +847,30 @@ def main() -> int:
         print(f"[train] label_source=foldx+baddg+promptddg+p1pred+rde: per-(epoch,cid) UNIFORM mix over "
               f"{{FoldX, BA-ddG, prompt-ddG, P1pred(fold {cfg.train.cv_fold}), RDE-Net}} (seed={mix_seed}); "
               f"base={train_cache_dir} alts={[str(c) for c in mix_caches]}", flush=True)
+    elif label_source == "foldx+proteinmpnn+bacycle":
+        # 3-TEACHER mix (user request): {FoldX saturation, ProteinMPNN IF ΔΔG, BA-cycle ΔΔG}. The 2 alts are
+        # UNSUPERVISED, RT-scaled from the cached bound/unbound IF logits (build_mpnn_bacycle_teachers.py);
+        # SAME node order + FoldX mask, only y replaced. Per (epoch,cid) ONE teacher is drawn UNIFORMLY -> a
+        # complex's cells that epoch come ENTIRELY from the chosen teacher. Structurally-different teachers
+        # complement FoldX where it fails (fx_rho collapse on hard antibodies). NO DMS/SKEMPI in the loss.
+        if not (C.MPNN_TEACHER_CACHE.exists() and C.BACYCLE_TEACHER_CACHE.exists()):
+            raise FileNotFoundError("label_source=foldx+proteinmpnn+bacycle needs graphs_mpnn + graphs_bacycle "
+                                    "(run data_prep.build_mpnn_bacycle_teachers --source sabdab)")
+        mix_caches = [C.MPNN_TEACHER_CACHE, C.BACYCLE_TEACHER_CACHE]
+        mix_seed = cfg.train.seed if cfg.data.mix_seed < 0 else cfg.data.mix_seed
+        print(f"[train] label_source=foldx+proteinmpnn+bacycle: per-(epoch,cid) UNIFORM 3-teacher mix over "
+              f"{{FoldX, ProteinMPNN, BA-cycle}} (seed={mix_seed}); base={train_cache_dir} "
+              f"alts={[str(c) for c in mix_caches]}", flush=True)
+    elif label_source == "foldx+gp+proteinmpnn+bacycle":
+        # SAME 3-teacher mix, but over the SAbDab+general_protein UNION (cache_map set above) -- for the
+        # WARM-START pretrain. base FoldX per cid via cache_map; MPNN/BA-cycle caches cover BOTH datasets.
+        if not (C.MPNN_TEACHER_CACHE.exists() and C.BACYCLE_TEACHER_CACHE.exists()):
+            raise FileNotFoundError("label_source=foldx+gp+proteinmpnn+bacycle needs graphs_mpnn + "
+                                    "graphs_bacycle for SAbDab AND gp (build_mpnn_bacycle_teachers --source both)")
+        mix_caches = [C.MPNN_TEACHER_CACHE, C.BACYCLE_TEACHER_CACHE]
+        mix_seed = cfg.train.seed if cfg.data.mix_seed < 0 else cfg.data.mix_seed
+        print(f"[train] label_source=foldx+gp+proteinmpnn+bacycle: per-(epoch,cid) UNIFORM 3-teacher mix over "
+              f"{{FoldX, ProteinMPNN, BA-cycle}} on the SAbDab+gp UNION (seed={mix_seed})", flush=True)
     # crowd layer: replace per-epoch SWITCHING with simultaneous multi-teacher supervision. The 4
     # teacher caches [base FoldX, BA-ddG, prompt-ddG, P1pred(fold)] are ALL loaded per cid (stacked
     # [N,K,20]); mix_caches switching is disabled. Same 4 sources as the default mix, just consumed
@@ -767,8 +894,8 @@ def main() -> int:
     ds = GraphDataset(train_cids, cache_dir=train_cache_dir, source=train_source,
                       with_atoms=cfg.model.use_atom_graph,
                       with_esm=with_esm, with_ab_plm=with_ab_plm, ab_plm_model=ab_plm_model,
-                      with_torsion=with_torsion, with_mpnn=with_mpnn,
-                      with_if=with_if, if_unbound=if_unbound,
+                      with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
+                      with_if=with_if, if_unbound=if_unbound, with_voxel=with_voxel,
                       cache_map=cache_map, esm_source_map=esm_source_map,  # foldx+gp union (else None)
                       src_route_map=src_route_map,  # dms+ddgsrc: route IF/mpnn per cid (else None)
                       mix_cache=mix_cache, mix_prob=mix_prob, mix_seed=mix_seed,  # foldx+baddg (else off)
@@ -878,6 +1005,10 @@ def main() -> int:
                         n_targets=cfg.model.n_targets, n_classes=cfg.model.n_classes,
                         target_aware_head=cfg.model.target_aware_head,
                         use_atom_graph=cfg.model.use_atom_graph)
+    if cfg.model.gnn_type != "egnn":        # GIN/GCN/GAT layer swap (EGNN default omitted -> clean ckpts)
+        model_kwargs.update(gnn_type=cfg.model.gnn_type)
+    if cfg.model.use_voxel:                 # voxel 3D-CNN arm (build_model -> VoxelCNN); round-trips in ckpt
+        model_kwargs.update(use_voxel=True, voxel_ch=cfg.model.voxel_ch, voxel_d=cfg.model.voxel_d)
     if cfg.model.use_atom_graph:            # atom-tower hyperparams (HierEGNN); round-trips in ckpt
         model_kwargs.update(d_atom=cfg.model.d_atom, atom_layers=cfg.model.atom_layers,
                             atom_edge_dim=cfg.model.atom_edge_dim, att_dim=cfg.model.att_dim,
@@ -886,6 +1017,8 @@ def main() -> int:
         model_kwargs.update(use_esm=True, esm_dim=cfg.model.esm_dim)
     if cfg.model.use_torsion:               # torsion node features (EGNN.tors_proj); round-trips in ckpt
         model_kwargs.update(use_torsion=True, torsion_dim=cfg.model.torsion_dim)
+    if cfg.model.use_bpf:                    # biophysical node features (EGNN.bpf_proj); round-trips in ckpt
+        model_kwargs.update(use_bpf=True, bpf_groups=cfg.model.bpf_groups, bpf_dim=cfg.model.bpf_dim)
     if cfg.model.use_if:                     # inverse-folding log-prob node features (EGNN.if_proj)
         model_kwargs.update(use_if=True, if_unbound=cfg.model.if_unbound)
         if cfg.model.use_ifddg:              # eq.(8) IF ΔΔG feature; round-trips in ckpt model_kwargs
@@ -954,12 +1087,13 @@ def main() -> int:
     if cfg.train.init_ckpt:
         ck = torch.load(cfg.train.init_ckpt, map_location=device, weights_only=False)
         prev_kw = ck.get("model_kwargs", {})
-        if cfg.train.freeze_encoder or cfg.model.use_lora:
-            # decoupled phase-2 OR LoRA: the base ckpt lacks the new params (lws head / lora_A,lora_B),
-            # so load matching weights by NAME (new params keep their init) and skip the strict kwargs
-            # check. For LoRA the base weight/bias load in; missing = only the lora_* adapters.
+        if cfg.train.freeze_encoder or cfg.model.use_lora or cfg.train.init_ckpt_partial:
+            # decoupled phase-2 OR LoRA OR partial (super-set arch, e.g. +ESM esm_proj): the base ckpt
+            # lacks the new params, so load matching weights by NAME (new params keep their init) and skip
+            # the strict kwargs check. For LoRA the base weight/bias load in; missing = only the new params.
             miss, unexp = model.load_state_dict(ck["model_state"], strict=False)
-            _tag = "LoRA base" if cfg.model.use_lora else "decouple"
+            _tag = ("LoRA base" if cfg.model.use_lora
+                    else "partial-warmstart" if cfg.train.init_ckpt_partial else "decouple")
             print(f"[train] {_tag} init from {cfg.train.init_ckpt} (strict=False; "
                   f"missing={len(miss)} unexpected={len(unexp)}; epoch {ck.get('epoch')}, "
                   f"score {ck.get('score')})", flush=True)
@@ -1285,8 +1419,8 @@ def main() -> int:
     if use_metalearn:
         _bd = dict(mode=mode, with_atoms=cfg.model.use_atom_graph, with_esm=with_esm,
                    with_ab_plm=with_ab_plm, ab_plm_model=ab_plm_model,
-                   with_torsion=with_torsion, with_mpnn=with_mpnn,
-                   with_if=with_if, if_unbound=if_unbound,
+                   with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
+                   with_if=with_if, if_unbound=if_unbound, with_voxel=with_voxel,
                    reg=cont_mode)  # reg/distribution: y = continuous ΔΔG
         if meta_source == "dms+skempi":
             # UNION: DMS meta folds (full mask) + SKEMPI leak-free pool (full mask; AB/AG or
@@ -1515,6 +1649,13 @@ def main() -> int:
                         thresh=cfg.train.stab_rank_thresh, margin=cfg.train.stab_rank_margin,
                         neg_cap=cfg.train.stab_rank_neg_cap)
                     return srl if _prev is None else _prev(logits, bb) + srl
+            if wpp_on:                                  # WITHIN-POSITION pairwise-diff aux (composes with above)
+                _prev_aux_wpp = aux_loss_fn
+                def aux_loss_fn(logits, bb, _mask=eff_mask, _prev=_prev_aux_wpp):
+                    wl = cfg.train.wpp_weight * within_position_pair_loss(
+                        logits, bb["y"], _mask, centers=dist_centers,
+                        lo=cfg.data.dist_lo, hi=cfg.data.dist_hi, beta=cfg.train.wpp_beta)
+                    return wl if _prev is None else _prev(logits, bb) + wl
             if ddgsrc_rank_on:                          # DDGSRC within-complex ranking (composes with above)
                 _prev_aux_ds = aux_loss_fn
                 def aux_loss_fn(logits, bb, _prev=_prev_aux_ds):
