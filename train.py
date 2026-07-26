@@ -794,7 +794,6 @@ def main() -> int:
     with_mpnn = cfg.model.use_mpnn                       # MPNNDist: full-complex backbone struct
     with_if = cfg.model.use_if                           # inverse-folding log-prob node feature
     if_unbound = cfg.model.if_unbound                    # also feed chain-alone (unbound) log-probs
-    with_voxel = cfg.model.use_voxel                     # voxel 3D-CNN arm: local atomic-density grids
     # foldx+baddg: per-(epoch,cid) random FoldX-vs-BA-DDG label mix. train_cache_dir stays FoldX
     # (graphs_reg) so ds.paths is one FoldX path per cid (cluster_sample/OOF unaffected); the BA-DDG
     # cache is the alt source the dataset swaps to per epoch for cids that have it.
@@ -895,7 +894,7 @@ def main() -> int:
                       with_atoms=cfg.model.use_atom_graph,
                       with_esm=with_esm, with_ab_plm=with_ab_plm, ab_plm_model=ab_plm_model,
                       with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
-                      with_if=with_if, if_unbound=if_unbound, with_voxel=with_voxel,
+                      with_if=with_if, if_unbound=if_unbound,
                       cache_map=cache_map, esm_source_map=esm_source_map,  # foldx+gp union (else None)
                       src_route_map=src_route_map,  # dms+ddgsrc: route IF/mpnn per cid (else None)
                       mix_cache=mix_cache, mix_prob=mix_prob, mix_seed=mix_seed,  # foldx+baddg (else off)
@@ -1005,10 +1004,6 @@ def main() -> int:
                         n_targets=cfg.model.n_targets, n_classes=cfg.model.n_classes,
                         target_aware_head=cfg.model.target_aware_head,
                         use_atom_graph=cfg.model.use_atom_graph)
-    if cfg.model.gnn_type != "egnn":        # GIN/GCN/GAT layer swap (EGNN default omitted -> clean ckpts)
-        model_kwargs.update(gnn_type=cfg.model.gnn_type)
-    if cfg.model.use_voxel:                 # voxel 3D-CNN arm (build_model -> VoxelCNN); round-trips in ckpt
-        model_kwargs.update(use_voxel=True, voxel_ch=cfg.model.voxel_ch, voxel_d=cfg.model.voxel_d)
     if cfg.model.use_atom_graph:            # atom-tower hyperparams (HierEGNN); round-trips in ckpt
         model_kwargs.update(d_atom=cfg.model.d_atom, atom_layers=cfg.model.atom_layers,
                             atom_edge_dim=cfg.model.atom_edge_dim, att_dim=cfg.model.att_dim,
@@ -1420,7 +1415,7 @@ def main() -> int:
         _bd = dict(mode=mode, with_atoms=cfg.model.use_atom_graph, with_esm=with_esm,
                    with_ab_plm=with_ab_plm, ab_plm_model=ab_plm_model,
                    with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
-                   with_if=with_if, if_unbound=if_unbound, with_voxel=with_voxel,
+                   with_if=with_if, if_unbound=if_unbound,
                    reg=cont_mode)  # reg/distribution: y = continuous ΔΔG
         if meta_source == "dms+skempi":
             # UNION: DMS meta folds (full mask) + SKEMPI leak-free pool (full mask; AB/AG or

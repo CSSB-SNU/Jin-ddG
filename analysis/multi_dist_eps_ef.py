@@ -136,9 +136,23 @@ def main():
                     em.append(r_m); es.append(r_s); ec.append(r_c)
             if em:
                 em, es, ec = map(np.array, (em, es, ec))
-                print(f"  T<{T:+.1f}: mean {em.mean():.3f} | single-tail {es.mean():.3f} | "
+                print(f"  avg-ab T<{T:+.1f}: mean {em.mean():.3f} | single-tail {es.mean():.3f} | "
                       f"composed-tail {ec.mean():.3f}  (ε-dist Δ vs single-tail {ec.mean()-es.mean():+.3f}, "
                       f"vs mean {ec.mean()-em.mean():+.3f}; n_ab={len(em)}, ε-wins {int((ec>es).sum())}/{len(em)})")
+        # POOLED across antibodies (rank the WHOLE variant pool together; robust when #targets is small)
+        Yp = np.array([g for d in pa.values() for g in d["y"]])
+        Mp = np.array([m for d in pa.values() for m in d["mean"]])
+        for T in THRESH:
+            if Yp.size == 0 or (Yp < T).sum() < 1:
+                continue
+            Sp = np.array([v for d in pa.values() for v in d["stail"][T]])
+            Cp = np.array([v for d in pa.values() for v in d["ctail"][T]])
+            rm, rs, rc = ef(-Mp, Yp, T), ef(Sp, Yp, T), ef(Cp, Yp, T)
+            if None in (rm, rs, rc):
+                continue
+            print(f"  POOLED  T<{T:+.1f}: mean {rm:.3f} | single-tail {rs:.3f} | composed-tail {rc:.3f}  "
+                  f"(ε-dist Δ vs single-tail {rc-rs:+.3f}, vs mean {rc-rm:+.3f}; "
+                  f"n={len(Yp)}, n_stab={int((Yp<T).sum())})")
     print("\n[done] composed-distribution (ε-as-distribution) tail-mass EF")
 
 

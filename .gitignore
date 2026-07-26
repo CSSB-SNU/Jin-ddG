@@ -38,6 +38,8 @@ data_proteinbase/
 
 # Scratch / one-off analysis scripts and their outputs (kept on disk, not tracked)
 tmp/
+# presentation scratch (pptx/pymol inputs staged for figures/presentation)
+scratch_pres/
 
 # Directory-cleanup homes (2026-07-02): retired outputs + one-off analysis code moved
 # out of the repo root. All regenerable / reference-only, none tracked.

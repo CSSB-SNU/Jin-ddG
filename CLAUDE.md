@@ -48,6 +48,15 @@ so for MAXIMUM sharp-stabilizer enrichment the single-default-ε head (prior def
 is still better; the ε-ensemble default trades that for bulk. **POOLED cross-antibody variant** = `pfepiADA`
 (rank-only augDB) further lifts POOLED sharp-tail EF at avg/bulk cost. See memory `epi-head-ensemble-result`
 + `within-ab-epistasis-extrapolation-result` (prior single-ε default, failed ε-loss tweaks, augDB notes).
+**9-fold leave-one-antibody-out re-validation (user 2026-07-24):** k=4 gives only 4 held-out points, so the
+same ε-ensemble was retrained LOO (each of the 9 antibodies its own held-out fold, backbone = the single
+5-fold OOF ckpt that held THAT antigen out). Folds `data_prep/build_epistasis_cv_folds_k9.py` →
+`cache/epistasis_cv_bb_folds_k9.json`; heads `scripts/sbatch_pfepiDIST_ens_k9.sh` (4 members × 9 folds);
+shared-e* selection + ckpt prune `scripts/sbatch_pfepiDIST9_oof.sh` → `analysis/oof_pairformer_epi.py`
+→ `figures/pfepi_oof/oof_k9[_{member}].json`. Eval:
+`analysis/multi_epi_ens_ef.py --eps-prefix pfepiDIST9 --folds cache/epistasis_cv_bb_folds_k9.json
+--oof-tag k9 --mode shared`. LOO CONFIRMS the default (shared ep1: bulk pooled **0.420** / avg-per-ab
+**0.319**) and the sharp tail comes back UP (EF T<−1 pooled **1.235** vs 1.117 at k=4).
 
 **PRIOR multi-mut head (SUPERSEDED 2026-07-21 by the distributional-ε head above) = scalar-ε `PairformerEpi`
 (`egnn/pairformer_epi.py`):** pairwise-epistasis RESIDUAL on the FROZEN single default above. For a variant M={(i,a_i)},

@@ -907,7 +907,6 @@ class ModelCfg:
     layers: int = 4
     edge_dim: int = 2
     update_coords: bool = True
-    gnn_type: str = "egnn"              # message-passing layer: egnn (E(3)-equivariant) | gin | gcn | gat
     dropout: float = 0.1
     n_targets: int = N_TARGETS          # 20-AA mutation axis
     n_classes: int = N_CLASSES
@@ -976,11 +975,6 @@ class ModelCfg:
     # -RT*((bound-unbound)[aa] - (bound-unbound)[WT]) computed on-the-fly from the if_logits already
     # attached; added ALONGSIDE if_proj (raw logits). Requires use_if=true AND if_unbound=true.
     use_ifddg: bool = False            # True -> add the eq.(8) ΔΔG node feature (EGNN.ddg_proj)
-    # voxel 3D-CNN arm: replace the graph encoder with a per-residue 3D conv over the local atomic-density
-    # grid (data_prep/build_voxel_grids.py). NO residue pooling. May keep use_if (adds if_proj). ---
-    use_voxel: bool = False            # True -> VoxelCNN (build_model); needs cache/voxel_grids
-    voxel_ch: int = 5                  # density channels (C,N,O,S,other)
-    voxel_d: int = 16                  # grid side length
     # LoRA adapters (Hu et al. 2021) on nn.Linear: base weight/bias FROZEN, only low-rank lora_A/B
     # train -> preserves the pretrained representation (catastrophic-forgetting mitigation) when
     # fine-tuning on a small/shifted set (e.g. real DMS+SKEMPI ΔΔG). Injected in build_model; requires
@@ -1306,7 +1300,6 @@ _ENUMS = {
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "auroc_stab", "mean_auroc",
                             "spearman", "enrich"},
     "model.ab_plm_model": {"", "antiberty", "ablang1", "ablang2", "igbert", "igt5"},
-    "model.gnn_type": {"egnn", "gin", "gcn", "gat", "transformer"},
     "train.meta_weight_unit": {"complex", "entry"},
     "train.meta_val_source": {"dms", "skempi", "dms+skempi"},
     "train.meta_weight_mode": {"l2rw", "softmax"},

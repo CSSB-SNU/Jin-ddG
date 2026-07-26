@@ -60,8 +60,16 @@ class PairformerEpi(nn.Module):
                  use_gate: bool = True, gate_thresh: float = 10.0, gate_scale: float = 1.0,
                  gate_g_min: float = 0.05, eps_init_scale: float = 1.0, use_pair_rep: bool = True,
                  moment_head: bool = False, moment_hidden: int = 32,
-                 epi_output: str = "scalar", res_centers=None, res_edges=None):
+                 epi_output: str = "scalar", res_centers=None, res_edges=None, **legacy):
         super().__init__()
+        # Checkpoints written while a since-removed experimental arm existed carry its kwarg in
+        # model_kwargs. Tolerate such keys ONLY at their no-op value (so the default heads keep
+        # loading); refuse to silently ignore a ckpt that actually asks for the removed behaviour.
+        for _k, _v in legacy.items():
+            if _k == "pair_source" and str(_v) == "dist":      # DCI pair-feature arm (archived 2026-07-26);
+                continue                                      # "dist" == the default distance-map path
+            raise TypeError(f"PairformerEpi: unsupported ckpt kwarg {_k}={_v!r} -- it belongs to an "
+                            f"experimental arm that was removed; see archive/cleanup_20260726/")
         kw = dict(egnn_kwargs)
         kw["n_classes"] = n_bins                              # single head emits the nu15 distribution
         self.egnn = build_model(kw)                           # frozen EGNN backbone + single head

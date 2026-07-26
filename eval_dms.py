@@ -93,7 +93,6 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     want_bpf = hasattr(model, "bpf_proj")            # EGNN(use_bpf) -> needs bpf_feat
     want_mpnn = hasattr(model, "mpnn")               # MPNNDist -> needs full-complex struct
     want_if = hasattr(model, "if_proj")              # EGNN(use_if) -> needs IF log-probs
-    want_voxel = getattr(model, "is_voxel", False)   # VoxelCNN -> needs local-environment grids
     y_true, y_pred, probs = [], [], []               # classification (+ binned, for reg)
     reg_pred, reg_true = [], []                       # continuous (reg only)
     cls_score, cls_ddg = [], []                       # ord3: P[destab]-P[stab] vs continuous ΔΔG
@@ -132,9 +131,6 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         if want_if:
             attach_if(d, cid, dms=not skempi, required=True,
                       want_unbound=getattr(model, "if_unbound", False))
-        if want_voxel:
-            from dataset import attach_voxel
-            attach_voxel(d, cid, dms=not skempi, required=True)
         batch = to_device(collate([d]), device)
         out = model(batch)
         dist_prob = None

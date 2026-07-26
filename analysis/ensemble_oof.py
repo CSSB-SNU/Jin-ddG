@@ -28,38 +28,19 @@ RATIO = 10
 
 # model -> (dir glob under RUNS_DIR or absolute, candidate epochs). If >1 epoch, the one with best
 # POOLED-across-folds avg-ro is fixed for all folds (standing: one epoch all folds).
+# The 4 members are the STANDING default single-mut ENSEMBLE backbone (also the backbone set the
+# default multi-mut ε-ensemble is built on -- analysis/multi_epi_ens_ef.py imports MODELS from here).
+# One FIXED epoch per member for ALL folds (standing rule), so each list holds a single epoch.
 MODELS = {
     "default_nu15": ("ckpt/l2rwsr_l3_cv_f{f}_*", [5]),
-    "nu24":         ("runs/l2rwsr_nu24_cv_f{f}_*", [6]),
-    "d128L12":      ("runs/l2rwsr_d128_L12_cv_f{f}_*", [3, 19]),
-    "d128L8":       ("runs/l2rwsr_d128_L8_cv_f{f}_*", [0, 10]),
-    "d256L4":       ("runs/l2rwsr_d256_L4_cv_f{f}_*", [1, 10]),
-    "d256L8":       ("runs/l2rwsr_d256_L8_cv_f{f}_*", [0, 1]),
-    "d256L12":      ("runs/l2rwsr_d256_L12_cv_f{f}_*", [0, 18]),
-    "d384L4":       ("runs/l2rwsr_d384_L4_cv_f{f}_*", [2, 12]),
-    "d384L8":       ("runs/l2rwsr_d384_L8_cv_f{f}_*", [0, 14]),
-    "d384L12":      ("runs/l2rwsr_d384_L12_cv_f{f}_*", [0, 23]),
-    "wpp05":        ("runs/wpp05_cv_f{f}_*", [5]),
-    "wpp10":        ("runs/wpp10_cv_f{f}_*", [7]),
-    "wppL12":       ("runs/wppL12_cv_f{f}_*", [2]),
-    "lora_sr":      ("runs/lora_sr_cv_f{f}_*", [3]),
-    "esmif":        ("runs/esmif_cv_f{f}_*", [3]),
-    "esmifL12":     ("runs/esmifL12_cv_f{f}_*", [3]),
+    "d128L12":      ("runs/l2rwsr_d128_L12_cv_f{f}_*", [3]),
+    "d256L12":      ("runs/l2rwsr_d256_L12_cv_f{f}_*", [0]),
+    "d384L12":      ("runs/l2rwsr_d384_L12_cv_f{f}_*", [0]),
 }
-# ensembles to evaluate (subsets of MODELS)
+# ensembles to evaluate: the single default alone (reference) vs the default 4-member ensemble
 ENSEMBLES = {
-    "default_only":        ["default_nu15"],
-    "core4(prereg)":       ["default_nu15", "nu24", "d128L12", "d384L12"],
-    "core4+d256L12":       ["default_nu15", "nu24", "d128L12", "d384L12", "d256L12"],
-    "all_depthL12":        ["default_nu15", "nu24", "d128L12", "d256L12", "d384L12"],
-    "core4+allsizes":      ["default_nu15", "nu24", "d128L12", "d128L8", "d256L4", "d256L8", "d256L12", "d384L4", "d384L8", "d384L12"],
-    "core4+esmif":         ["default_nu15", "nu24", "d128L12", "d384L12", "esmif"],
-    "core4+allsizes+esmif":["default_nu15", "nu24", "d128L12", "d128L8", "d256L4", "d256L8", "d256L12", "d384L4", "d384L8", "d384L12", "esmif"],
-    "depthL12+esmif":      ["default_nu15", "nu24", "d128L12", "d256L12", "d384L12", "esmif"],
-    "esmif+nu24+d128L12+d384L12": ["esmif", "nu24", "d128L12", "d384L12"],
-    "esmif+esmifL12+nu24+d128L12+d384L12": ["esmif", "esmifL12", "nu24", "d128L12", "d384L12"],
-    "2esm+nu24+2depth+d256L12": ["esmif", "esmifL12", "nu24", "d128L12", "d384L12", "d256L12"],
-    "FINAL_diverse8": ["esmif", "esmifL12", "nu24", "d128L12", "d256L12", "d384L12", "d256L8", "default_nu15"],
+    "default_only":  ["default_nu15"],
+    "default_ens4":  ["default_nu15", "d128L12", "d256L12", "d384L12"],
 }
 OUT = C.HERE / "figures" / "ensemble_oof"; OUT.mkdir(parents=True, exist_ok=True)
 
@@ -71,8 +52,9 @@ for x in labs:
 
 
 def heldout(f):
-    """held-out DMS cids for fold f, from the nu24 run log (all models share the split)."""
-    rd = sorted(glob.glob(str(C.RUNS_DIR / f"l2rwsr_nu24_cv_f{f}_*")))[-1]
+    """held-out DMS cids for fold f, read off the DEFAULT model's own fold-f train log. Every member
+    shares the same antigen-cluster 5-fold split, so any member's log gives the same list."""
+    rd = sorted(glob.glob(str(C.HERE / f"ckpt/l2rwsr_l3_cv_f{f}_*")))[-1]
     m = re.search(rf"fold {f} = held-out TEST \(\d+\): \[([^\]]*)\]", open(f"{rd}/train.log").read())
     return [c for c in re.findall(r"'([^']+)'", m.group(1)) if c in by_cid]
 

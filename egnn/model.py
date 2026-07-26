@@ -143,7 +143,6 @@ class EGNN(nn.Module):
 
     def __init__(self, dim: int = 128, n_layers: int = 4, edge_dim: int = 2,
                  update_coords: bool = True, dropout: float = 0.1,
-                 gnn_type: str = "egnn",
                  n_targets: int = C.N_TARGETS, n_classes: int = C.N_CLASSES,
                  target_aware_head: bool = False,
                  use_esm: bool = False, esm_dim: int = C.ESM_DIM,
@@ -204,16 +203,9 @@ class EGNN(nn.Module):
                 raise ValueError("use_ifddg requires use_if and if_unbound (needs bound & unbound logits)")
             self.ddg_proj = nn.Linear(20, dim)
         self.in_norm = nn.LayerNorm(dim)
-        self.gnn_type = gnn_type
-        if gnn_type == "egnn":
-            self.layers = nn.ModuleList(
-                EGNNLayer(dim, edge_dim, update_coords=update_coords)
-                for _ in range(n_layers))
-        else:                                          # GIN/GCN/GAT: coordinate-invariant (x unchanged)
-            from .gnn_variants import LAYERS
-            if gnn_type not in LAYERS:
-                raise ValueError(f"unknown gnn_type={gnn_type!r} (egnn|{'|'.join(LAYERS)})")
-            self.layers = nn.ModuleList(LAYERS[gnn_type](dim, edge_dim) for _ in range(n_layers))
+        self.layers = nn.ModuleList(
+            EGNNLayer(dim, edge_dim, update_coords=update_coords)
+            for _ in range(n_layers))
         self.head = nn.Sequential(
             nn.LayerNorm(dim),
             nn.Linear(dim, dim), nn.SiLU(), nn.Dropout(dropout),
@@ -541,12 +533,6 @@ def build_model(model_kwargs: dict) -> nn.Module:
                        dropout=kw.get("dropout", 0.1),
                        n_targets=kw.get("n_targets", C.N_TARGETS),
                        n_classes=kw.get("n_classes", C.N_CLASSES))
-    if kw.pop("use_voxel", False):               # voxel 3D-CNN arm (dense atomic-density conv, per-residue)
-        from .voxel_cnn import VoxelCNN
-        return VoxelCNN(dim=kw.get("dim", 128), voxel_ch=kw.get("voxel_ch", 5),
-                        voxel_d=kw.get("voxel_d", 16), n_targets=kw.get("n_targets", C.N_TARGETS),
-                        n_classes=kw.get("n_classes", C.N_CLASSES), dropout=kw.get("dropout", 0.1),
-                        use_if=kw.get("use_if", False), if_unbound=kw.get("if_unbound", False))
     if kw.pop("use_atom_graph", False):
         for k in _ESM_ONLY_KWARGS + _DG_ONLY_KWARGS + _TORSION_KWARGS + _BPF_KWARGS + _POOL_RO_KWARGS:  # HierEGNN takes none
             kw.pop(k, None)

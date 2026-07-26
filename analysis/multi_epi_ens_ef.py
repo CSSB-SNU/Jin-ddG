@@ -32,14 +32,18 @@ from analysis.ensemble_oof import MODELS, centers_of, heldout
 from analysis.multi_dist_eps_ef import tailmass, ef, THRESH, RATIO, FOLDS, DEV
 
 ENS = ["default_nu15", "d128L12", "d256L12", "d384L12"]
-MEMBER_EP = {"default_nu15": 5, "d128L12": 3, "d256L12": 0, "d384L12": 0}
-# each member's ε-head run glob (default = the original pfepiDIST; the 3 others trained per-member)
-EPS_GLOB = {
-    "default_nu15": "/home/psh/MetaLearning/runs/pfepiDIST_f{f}_*",
-    "d128L12": "/home/psh/MetaLearning/runs/pfepiDIST_d128L12_f{f}_*",
-    "d256L12": "/home/psh/MetaLearning/runs/pfepiDIST_d256L12_f{f}_*",
-    "d384L12": "/home/psh/MetaLearning/runs/pfepiDIST_d384L12_f{f}_*",
-}
+MEMBER_EP = {"default_nu15": 5, "d128L12": 3, "d256L12": 0, "d384L12": 0}  # SINGLE (backbone) OOF epoch
+# each member's ε-head run glob; built in main() from --eps-prefix (pfepiDIST = the k=4 default heads,
+# pfepiDIST9 = the 9-fold leave-one-antibody-out heads).
+EPS_GLOB = {}
+_EP_OF = None          # callable(member, fold) -> ε epoch (from --mode + OOF jsons)
+
+
+def _build_eps_glob(prefix):
+    g = {"default_nu15": str(C.HERE / f"runs/{prefix}_f{{f}}_*")}
+    for mn in ("d128L12", "d256L12", "d384L12"):
+        g[mn] = str(C.HERE / f"runs/{prefix}_{mn}_f{{f}}_*")
+    return g
 
 
 @torch.no_grad()
@@ -93,8 +97,8 @@ def collect(epoch):
                                    "new2_c": defaultdict(list), "new2_cm": []})
            for k in ("double", "multi")}
     for f in range(FOLDS["k"]):
-        # default ε is pruned to its selected ep2 (fixed reference); the NEW per-member heads sweep `epoch`
-        eps = {m: eps_at(m, f, 2 if m == "default_nu15" else epoch) for m in ENS}
+        # per-member ε epoch from the resolver (_EP_OF: shared-e* or per-fold-best, per member)
+        eps = {m: eps_at(m, f, _EP_OF(m, f)) for m in ENS}
         if eps["default_nu15"] is None:
             continue
         for cid in FOLDS["folds"][f]["test_cids"]:
@@ -289,6 +293,73 @@ def plot_per_ab_nmut(per, epoch, score_key="new2_cm", xlabel="predicted composed
     fig.savefig(out, dpi=140); print(f"-> {out}", flush=True)
 
 
+def plot_residual_scatter(per, epoch, out=None):
+    """POOLED scatter over ALL DMS n>=2 variants (double+multi merged): x = single ADDITION Σŝ (default
+    ensemble singles), y = default multi-mut prediction MINUS single addition = ε-ensemble composed-mean
+    residual (new2_cm − add). Colored by n_mut. Shows how the epistasis head moves the prediction off the
+    additive baseline as a function of the additive score."""
+    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+    add, res, nm = [], [], []
+    for kind in ("double", "multi"):
+        for ab, dct in per[kind].items():
+            a = np.array(dct["add"]); cm = np.array(dct["new2_cm"]); n = np.array(dct["n"])
+            add += list(a); res += list(cm - a); nm += list(n)
+    add, res, nm = np.array(add), np.array(res), np.array(nm)
+    if not len(add):
+        print("  [plot] no n>=2 variants for residual scatter", flush=True); return
+    rho = spearmanr(add, res).correlation
+    fig, ax = plt.subplots(figsize=(8.6, 7.0))
+    scpl = ax.scatter(add, res, c=nm, cmap="viridis", s=22, alpha=0.8, linewidths=0,
+                      vmin=int(nm.min()), vmax=int(nm.max()))
+    ax.axhline(0, color="k", lw=0.8, ls="--", alpha=0.7)
+    cb = fig.colorbar(scpl, ax=ax, shrink=0.85, aspect=30, label="# mutations (n_mut)")
+    if int(nm.max()) - int(nm.min()) <= 12:
+        cb.set_ticks(list(range(int(nm.min()), int(nm.max()) + 1)))
+    ax.set_xlabel("single addition prediction  Σŝ  (default ensemble singles)")
+    ax.set_ylabel("multi-mut prediction − single addition\n(ε-ensemble composed E[ΔΔG] − Σŝ)")
+    ax.set_title(f"DMS multiple mutations (n≥2, N={len(add)}) — epistasis residual vs additive baseline\n"
+                 f"ε-HEAD ENSEMBLE default (ep{epoch});  Spearman(Σŝ, residual) = {rho:.3f}", fontsize=12)
+    ax.grid(alpha=0.3)
+    fig.tight_layout(); fig.savefig(out, dpi=150); print(f"-> {out}  (N={len(add)})", flush=True)
+
+
+def plot_resid_vs_resid(per, epoch, out=None, npz_out=None):
+    """POOLED scatter over ALL DMS n>=2 variants (double+multi merged): x = PREDICTED residual
+    (default multi-mut pred − single addition = new2_cm − add), y = ACTUAL residual (experimental ΔΔG −
+    single addition = y − add). Diagonal = perfect epistasis-residual prediction. Colored by n_mut.
+    (axis convention: X=predicted, Y=experimental, per scatter-axis-convention)."""
+    import matplotlib; matplotlib.use("Agg"); import matplotlib.pyplot as plt
+    pred, act, nm = [], [], []
+    for kind in ("double", "multi"):
+        for ab, dct in per[kind].items():
+            a = np.array(dct["add"]); cm = np.array(dct["new2_cm"]); y = np.array(dct["y"]); n = np.array(dct["n"])
+            pred += list(cm - a); act += list(y - a); nm += list(n)
+    pred, act, nm = np.array(pred), np.array(act), np.array(nm)
+    if npz_out is not None:
+        np.savez(npz_out, pred_resid=pred, act_resid=act, n_mut=nm)
+        print(f"-> {npz_out}", flush=True)
+    if not len(pred):
+        print("  [plot] no n>=2 variants for resid-vs-resid scatter", flush=True); return
+    rho = spearmanr(pred, act).correlation
+    from scipy.stats import pearsonr
+    r = pearsonr(pred, act)[0]
+    fig, ax = plt.subplots(figsize=(8.4, 7.6))
+    scpl = ax.scatter(pred, act, c=nm, cmap="viridis", s=18, alpha=0.7, linewidths=0,
+                      vmin=int(nm.min()), vmax=int(nm.max()))
+    lim = [min(pred.min(), act.min()), max(pred.max(), act.max())]
+    ax.plot(lim, lim, "k--", lw=0.8, alpha=0.7, label="y = x (perfect)")
+    ax.axhline(0, color="0.5", lw=0.6, ls=":"); ax.axvline(0, color="0.5", lw=0.6, ls=":")
+    cb = fig.colorbar(scpl, ax=ax, shrink=0.85, aspect=30, label="# mutations (n_mut)")
+    if int(nm.max()) - int(nm.min()) <= 12:
+        cb.set_ticks(list(range(int(nm.min()), int(nm.max()) + 1)))
+    ax.set_xlabel("PREDICTED residual  (ε-ensemble composed E[ΔΔG] − Σŝ)")
+    ax.set_ylabel("ACTUAL residual  (experimental ΔΔG − Σŝ)")
+    ax.set_title(f"DMS multiple mutations (n≥2, N={len(pred)}) — predicted vs actual epistasis residual\n"
+                 f"ε-HEAD ENSEMBLE default (ep{epoch});  Spearman {rho:.3f}, Pearson {r:.3f}", fontsize=12)
+    ax.legend(loc="upper left", fontsize=9); ax.grid(alpha=0.3)
+    fig.tight_layout(); fig.savefig(out, dpi=150); print(f"-> {out}  (N={len(pred)})", flush=True)
+
+
 def plot_ab_compare(per, epoch, out=None):
     """per-antibody bar comparison of within-ab Spearman ρ: single addition Σŝ vs epi head (ε-ensemble
     composed-mean), over ALL n≥2 variants (double+multi merged). Antibodies in fixed EPISTASIS_AB_ORDER."""
@@ -370,16 +441,68 @@ def plot_ab_compare_ef(per, epoch, T=-0.5, out=None):
 
 
 def main():
+    global EPS_GLOB, _EP_OF, FOLDS
     ap = argparse.ArgumentParser()
-    ap.add_argument("--epoch", type=int, default=1, help="ε-head epoch for the NEW per-member heads = the "
-                    "STANDING DEFAULT (user 2026-07-22: ε-ensemble ep1, bulk-optimized). default-nu15 ε "
-                    "stays fixed at its selected ep2.")
+    ap.add_argument("--eps-prefix", default="pfepiDIST",
+                    help="ε-head run prefix: pfepiDIST (the k=4 default ε-ensemble heads) or "
+                         "pfepiDIST9 (the 9-fold leave-one-antibody-out ε heads).")
+    ap.add_argument("--folds", default=None,
+                    help="override the CV fold JSON (default = the k=4 epistasis_cv_bb_folds.json "
+                         "imported from multi_dist_eps_ef). Pass cache/epistasis_cv_bb_folds_k9.json for "
+                         "the 9-fold leave-one-antibody-out eval. Backbone SINGLES stay 5-fold OOF "
+                         "(per-cid, leak-free) regardless; only the ε-head fold loop uses this.")
+    ap.add_argument("--mode", default="shared", choices=["shared", "perfold"],
+                    help="ε epoch selection: shared (one e* per member across folds) or perfold (each fold's best).")
+    ap.add_argument("--oof-tag", default=None,
+                    help="read ε epochs from figures/pfepi_oof/oof_{tag}[_{member}].json (e.g. k9, written "
+                         "by analysis/oof_pairformer_epi.py). If omitted, falls back to the fixed "
+                         "default-ε ep2 + --epoch for the other members.")
+    ap.add_argument("--epoch", type=int, default=1, help="fallback ε epoch for non-default members when no --oof-tag.")
+    ap.add_argument("--default-ep", type=int, default=2, help="fallback default_nu15 ε epoch when no --oof-tag.")
     ap.add_argument("--plot", action="store_true", help="draw ε-ensemble (NEW2) per-antibody scatter")
+    ap.add_argument("--plot-residual", action="store_true",
+                    help="draw ONLY the pooled residual scatter: x=Σŝ, y=multi-mut pred − Σŝ, all n>=2")
+    ap.add_argument("--plot-subdir", default="",
+                    help="write plots under figures/epi_ens/<subdir> (keeps shared vs perfold / k9 runs "
+                         "from overwriting each other; empty = figures/epi_ens as before).")
     a = ap.parse_args()
+
+    if a.folds:
+        import json
+        FOLDS = json.loads(open(a.folds).read())
+        print(f"[epi-ens] fold override: {a.folds}  k={FOLDS['k']}", flush=True)
+
+    EPS_GLOB = _build_eps_glob(a.eps_prefix)
+    if a.oof_tag:
+        import json
+        ood = C.HERE / "figures" / "pfepi_oof"
+        oj = {}
+        for m in ENS:
+            p = ood / (f"oof_{a.oof_tag}.json" if m == "default_nu15" else f"oof_{a.oof_tag}_{m}.json")
+            oj[m] = json.loads(p.read_text())
+        if a.mode == "shared":
+            sm = {m: int(oj[m]["shared_best"]["e_star"]) for m in ENS}
+            _EP_OF = lambda m, f: sm[m]
+            print(f"[epi-ens] SHARED e* per member: {sm}", flush=True)
+        else:
+            pf = {m: {int(k): int(v) for k, v in oj[m]["per_fold_best"]["e_per_fold"].items()} for m in ENS}
+            _EP_OF = lambda m, f: pf[m][f]
+            print(f"[epi-ens] PER-FOLD best per member: {pf}", flush=True)
+    else:
+        _EP_OF = lambda m, f: (a.default_ep if m == "default_nu15" else a.epoch)
+
     per = collect(a.epoch)
-    report(per, f"ε-head ENSEMBLE vs default  (composed-tail EF@{RATIO}% + BULK ρ; default-ε ep2, NEW-ε ep{a.epoch})")
+    report(per, f"ε-head ENSEMBLE [{a.eps_prefix}, mode={a.mode}, oof-tag={a.oof_tag}]  "
+                f"(composed-tail EF@{RATIO}% + BULK ρ)")
+    if a.plot_residual:
+        OUT = C.HERE / "figures" / "epi_ens" / a.plot_subdir; OUT.mkdir(parents=True, exist_ok=True)
+        print(f"[epi-ens] plotting residual scatter to {OUT}", flush=True)
+        plot_residual_scatter(per, a.epoch, out=OUT / f"residual_vs_add_scatter_ep{a.epoch}.png")
+        plot_resid_vs_resid(per, a.epoch, out=OUT / f"resid_pred_vs_actual_ep{a.epoch}.png",
+                            npz_out=OUT / f"resid_arrays_ep{a.epoch}.npz")
     if a.plot:
-        OUT = C.HERE / "figures" / "epi_ens"; OUT.mkdir(parents=True, exist_ok=True)
+        OUT = C.HERE / "figures" / "epi_ens" / a.plot_subdir; OUT.mkdir(parents=True, exist_ok=True)
+        print(f"[epi-ens] plotting to {OUT}", flush=True)
         for kind in ("multi", "double"):
             plot_per_ab(per, a.epoch, kind, out=OUT / f"per_ab_scatter_epsens_{kind}_ep{a.epoch}.png")
         plot_per_ab_nmut(per, a.epoch, score_key="new2_cm", xlabel="predicted composed E[ΔΔG]",
