@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from scipy.stats import pearsonr, spearmanr
 
 import config as C
-from dataset import attach_ab_plm, attach_atoms, attach_esm, collate, to_device
+from dataset import attach_atoms, attach_esm, collate, to_device
 from egnn import build_model, expected_ddg_from_logits
 
 
@@ -185,7 +185,6 @@ def main() -> int:
     d_lo, d_hi = float(cfg.data.dist_lo), float(cfg.data.dist_hi)
     want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
     want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
-    want_ab_plm = hasattr(model, "ab_proj")          # EGNN(use_ab_plm) -> needs ab_feat/ab_mask
     want_torsion = hasattr(model, "tors_proj")       # EGNN(use_torsion) -> needs tors_feat
 
     labels = json.loads(C.DMS_LABELS_JSON.read_text())["labels"]
@@ -216,8 +215,6 @@ def main() -> int:
             attach_atoms(g, cid, dms=True, required=True)
         if want_esm:
             attach_esm(g, cid, dms=True, required=True)
-        if want_ab_plm:
-            attach_ab_plm(g, cid, model.ab_plm_model, dms=True, required=True)
         if want_torsion:
             from dataset import attach_torsion
             attach_torsion(g, cid, dms=True, required=True)

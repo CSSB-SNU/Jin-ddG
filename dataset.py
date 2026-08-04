@@ -46,14 +46,11 @@ def attach_esm(d: dict, cid: str, dms: bool, required: bool = False,
                source: str = "foldx") -> dict:
     """Merge per-node ESM2 features (built by data_prep/build_esm_node_feats.py) into a
     residue-graph dict IN PLACE as `esm_feat[N, esm_dim]`, aligned to node order.
-    source='skempi' reads the SKEMPI-aligned cache (cache/skempi/esm_graphs); source='sbe'
-    reads the SBE eval cache (cache/sbe_esm_graphs); source='general_protein' reads the
-    general-PPI cache (cache/general_protein/esm_graphs); default/'dms' -> the train/DMS-eval
-    node caches."""
+    source='skempi' reads the SKEMPI-aligned cache (cache/skempi/esm_graphs);
+    source='general_protein' reads the general-PPI cache (cache/general_protein/esm_graphs);
+    default/'dms' -> the train/DMS-eval node caches."""
     if source == "skempi":
         p = C.skempi_esm_node_path(cid)
-    elif source == "sbe":
-        p = C.sbe_esm_node_path(cid)
     elif source == "general_protein":
         p = C.gp_esm_node_path(cid)
     else:
@@ -106,25 +103,6 @@ def attach_bpf(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
     assert int(a["bpf_feat"].shape[0]) == int(d["num_nodes"]), (
         f"{cid}: bpf feat rows {a['bpf_feat'].shape[0]} != num_nodes {d['num_nodes']} (dms={dms})")
     d["bpf_feat"] = a["bpf_feat"]
-    return d
-
-
-def attach_ab_plm(d: dict, cid: str, model: str, dms: bool, required: bool = False) -> dict:
-    """Merge per-node antibody-PLM features (build_ab_plm_node_feats.py) IN PLACE as
-    `ab_feat[N, D_model]` + `ab_mask[N]` (bool: True on antibody variable-domain nodes,
-    which use the ab-PLM; False elsewhere -> the model uses esm_feat there)."""
-    p = C.ab_plm_node_path(model, cid, dms)
-    if not p.exists():
-        if required:
-            raise FileNotFoundError(
-                f"ab-PLM node features missing for {cid} (model={model}, dms={dms}): {p}; "
-                f"run data_prep/build_ab_plm_node_feats.py")
-        return d
-    a = torch.load(p, map_location="cpu", weights_only=False)
-    assert int(a["ab_feat"].shape[0]) == int(d["num_nodes"]), (
-        f"{cid}: ab_feat rows {a['ab_feat'].shape[0]} != num_nodes {d['num_nodes']} (dms={dms})")
-    d["ab_feat"] = a["ab_feat"]
-    d["ab_mask"] = a["ab_mask"]
     return d
 
 
@@ -228,7 +206,6 @@ def _sat_reg_map() -> dict:
 class GraphDataset(Dataset):
     def __init__(self, cids: list[str], cache_dir: Path = C.GRAPH_CACHE,
                  with_atoms: bool = False, with_esm: bool = False,
-                 with_ab_plm: bool = False, ab_plm_model: str = "",
                  with_torsion: bool = False, with_bpf: bool = False, source: str = "foldx",
                  reg_target: bool = False, with_mpnn: bool = False,
                  with_if: bool = False, if_unbound: bool = False,
@@ -278,8 +255,6 @@ class GraphDataset(Dataset):
                 self.crowd_avail[cid] = [(cd / f"{cid}.pt").exists() for cd in crowd_teachers]
         self.with_atoms = with_atoms
         self.with_esm = with_esm
-        self.with_ab_plm = with_ab_plm
-        self.ab_plm_model = ab_plm_model
         self.with_torsion = with_torsion
         self.with_bpf = with_bpf        # per-node biophysical features (EGNN.bpf_proj)
         self.with_mpnn = with_mpnn      # ProteinMPNN-encoder backbone: attach full-complex struct
@@ -349,8 +324,6 @@ class GraphDataset(Dataset):
             src = (self.esm_source_map.get(d["cid"], self.source)
                    if self.esm_source_map else self.source)
             attach_esm(d, d["cid"], dms=(src == "dms"), required=True, source=src)
-        if self.with_ab_plm:
-            attach_ab_plm(d, d["cid"], self.ab_plm_model, dms=False, required=True)
         if self.with_torsion:
             attach_torsion(d, d["cid"], dms=False, required=True)
         if self.with_bpf:
@@ -375,7 +348,6 @@ def collate(items: list[dict]) -> dict:
     # per-run global, so this is always uniform in practice).
     has_atoms = len(items) > 0 and all("atom_pos" in d for d in items)
     has_esm = len(items) > 0 and all("esm_feat" in d for d in items)
-    has_ab_plm = len(items) > 0 and all("ab_feat" in d for d in items)
     has_torsion = len(items) > 0 and all("tors_feat" in d for d in items)
     has_bpf = len(items) > 0 and all("bpf_feat" in d for d in items)
     has_mpnn = len(items) > 0 and all("mpnn_X" in d for d in items)
@@ -387,7 +359,6 @@ def collate(items: list[dict]) -> dict:
     rmask, bind = [], []
     a_pos, a_elem, a_eis, a_eas, a2r, a_batch = [], [], [], [], [], []
     esm = []
-    ab_feat, ab_mask = [], []
     tors = []
     bpf = []
     if_b, if_u = [], []
@@ -416,8 +387,6 @@ def collate(items: list[dict]) -> dict:
             atom_off += na
         if has_esm:
             esm.append(d["esm_feat"])
-        if has_ab_plm:
-            ab_feat.append(d["ab_feat"]); ab_mask.append(d["ab_mask"])
         if has_torsion:
             tors.append(d["tors_feat"])
         if has_bpf:
@@ -475,9 +444,6 @@ def collate(items: list[dict]) -> dict:
     if has_esm:
         out["esm_feat"] = (torch.cat(esm).float() if esm
                            else torch.zeros((0, C.ESM_DIM), dtype=torch.float32))
-    if has_ab_plm:
-        out["ab_feat"] = torch.cat(ab_feat).float()
-        out["ab_mask"] = torch.cat(ab_mask).bool()
     if has_torsion:
         out["tors_feat"] = (torch.cat(tors).float() if tors
                             else torch.zeros((0, C.TORSION_DIM), dtype=torch.float32))
@@ -502,7 +468,7 @@ def collate(items: list[dict]) -> dict:
 _TENSOR_KEYS = ("aa_idx", "side", "pos", "y", "mask", "edge_index",
                 "edge_attr", "batch",
                 "atom_pos", "atom_elem", "atom_edge_index", "atom_edge_attr",
-                "atom_to_residue", "atom_batch", "esm_feat", "ab_feat", "ab_mask",
+                "atom_to_residue", "atom_batch", "esm_feat",
                 "tors_feat", "bpf_feat", "if_bound", "if_unbound", "y_multi", "mask_multi",
                 "rank_mask", "binding")
 # ProteinMPNN encoder inputs are PER-GRAPH lists of tensors (see collate) -> moved element-wise.
@@ -536,8 +502,7 @@ def mode_mask(mask: torch.Tensor, mode: str = "all") -> torch.Tensor:
 def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
                         mode: str = "all", n_targets: int = C.N_TARGETS,
                         verbose: bool = True, with_atoms: bool = False,
-                        with_esm: bool = False, with_ab_plm: bool = False,
-                        ab_plm_model: str = "", with_torsion: bool = False,
+                        with_esm: bool = False, with_torsion: bool = False,
                         with_bpf: bool = False,
                         with_mpnn: bool = False, with_if: bool = False, if_unbound: bool = False,
                         source: str = "dms", reg: bool = False) -> list[dict]:
@@ -591,8 +556,6 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
         if with_esm:                   # ESM feats needed by EGNN(use_esm) under functional_call
             attach_esm(item, cid, dms=not skempi, required=True,
                        source="skempi" if skempi else "foldx")
-        if with_ab_plm:                # ab-PLM feats needed by EGNN(use_ab_plm)
-            attach_ab_plm(item, cid, ab_plm_model, dms=True, required=True)
         if with_torsion:               # torsion feats needed by EGNN(use_torsion)
             attach_torsion(item, cid, dms=not skempi, required=True)
         if with_bpf:                   # biophysical feats needed by EGNN(use_bpf)
@@ -612,74 +575,6 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
                   "graph<->label mismatch (cache/dms_graphs/ missing?). Verify "
                   "before trusting DMS-val.", flush=True)
     return items
-
-
-class AbRankPairDataset(Dataset):
-    """AbRank paired-affinity dataset for dG margin-ranking. Each CSV row pairs two
-    complexes with Delta_log(KD)=log10(KD1)-log10(KD2). We keep rows where BOTH complexes
-    resolve (name2cid) to a cached interface graph and Delta_log(KD)!=0. __getitem__ ->
-    (graphA, graphB, y), y=Delta_log(KD) (real-valued; dG ~ log KD, higher = weaker binding).
-    The trainer uses sign(y) for the margin-ranking loss and the magnitude for an optional
-    auxiliary Huber regressing (dG_a - dG_b) toward y."""
-
-    def __init__(self, csv_path, name2cid: dict, max_pairs: int = 0,
-                 same_antigen_only: bool = False, with_esm: bool = False):
-        import pandas as pd
-        self.with_esm = with_esm
-        df = pd.read_csv(csv_path, sep="\t", dtype=str).fillna("")
-        self.pairs: list[tuple] = []
-        n_unres = n_nograph = n_zero = n_diffag = 0
-        for ab1, ag1, ab2, ag2, d in zip(df["Abname1"], df["Agname1"], df["Abname2"],
-                                         df["Agname2"], df["Delta_log(KD)"]):
-            if same_antigen_only and ag1 != ag2:
-                n_diffag += 1; continue
-            cidA = name2cid.get(f"{ab1}\t{ag1}"); cidB = name2cid.get(f"{ab2}\t{ag2}")
-            if cidA is None or cidB is None:
-                n_unres += 1; continue
-            try:
-                dv = float(d)
-            except ValueError:
-                continue
-            if dv == 0.0:
-                n_zero += 1; continue
-            if not (C.abrank_graph_path(cidA).exists() and C.abrank_graph_path(cidB).exists()):
-                n_nograph += 1; continue
-            if with_esm and not (C.abrank_esm_node_path(cidA).exists()
-                                 and C.abrank_esm_node_path(cidB).exists()):
-                n_nograph += 1; continue
-            self.pairs.append((cidA, cidB, dv))   # real Delta_log(KD); sign used for ranking
-            if max_pairs and len(self.pairs) >= max_pairs:
-                break
-        self.stats = dict(kept=len(self.pairs), unresolved=n_unres,
-                          no_graph=n_nograph, zero=n_zero, diff_antigen=n_diffag)
-
-    def __len__(self) -> int:
-        return len(self.pairs)
-
-    def _load(self, cid):
-        g = torch.load(C.abrank_graph_path(cid), map_location="cpu", weights_only=False)
-        if self.with_esm:
-            g["esm_feat"] = torch.load(C.abrank_esm_node_path(cid), map_location="cpu",
-                                       weights_only=False)["esm_feat"]
-        return g
-
-    def __getitem__(self, i: int):
-        cidA, cidB, y = self.pairs[i]
-        return self._load(cidA), self._load(cidB), y
-
-
-def collate_pairs(items: list) -> dict:
-    """items: list of (gA, gB, y). Flatten the 2P graphs with the standard `collate`
-    (so DGNet pools per-graph dG[2P]); record pair indices a/b and labels."""
-    graphs, ys = [], []
-    for gA, gB, y in items:
-        graphs.append(gA); graphs.append(gB); ys.append(y)
-    batch = collate(graphs)                       # 2P graphs, pair p at positions 2p, 2p+1
-    P = len(items)
-    batch["pair_a"] = torch.arange(0, 2 * P, 2, dtype=torch.long)
-    batch["pair_b"] = torch.arange(1, 2 * P, 2, dtype=torch.long)
-    batch["ylabel"] = torch.tensor(ys, dtype=torch.float32)   # real Delta_log(KD); sign() for ranking
-    return batch
 
 
 def class_counts(cids: list[str], n_classes: int = C.N_CLASSES,

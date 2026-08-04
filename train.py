@@ -369,9 +369,8 @@ def main() -> int:
     # TRAIN source: "foldx" (default, FoldX graphs from split.json) or "skempi"
     # (fine-tune on SKEMPI v2 graphs from SKEMPI_MANIFEST). val/eval is ALWAYS DMS.
     train_source = cfg.data.train_source
-    label_mode = cfg.data.label_mode            # {"ord3","bin0","ord3dms","reg","distribution"}
-    binmode = label_mode == "bin0"               # binary stab/destab labels at ΔΔG=0
-    dms_thresh_mode = label_mode == "ord3dms"    # 3-class, DMS/SBE labels at DMS cutoffs (0/1)
+    label_mode = cfg.data.label_mode            # {"ord3","ord3dms","reg","distribution"}
+    dms_thresh_mode = label_mode == "ord3dms"    # 3-class, DMS labels at DMS cutoffs (0/1)
     reg_mode = label_mode == "reg"               # CONTINUOUS-ΔΔG regression (Huber)
     distribution_mode = label_mode == "distribution"  # ΔΔG DISTRIBUTION over n_classes bins (CE)
     # continuous-ΔΔG target modes share the reg data path (graphs_reg + REG_DMS_LABELS_JSON);
@@ -481,8 +480,6 @@ def main() -> int:
         print(f"[train] DDGSRC WITHIN-COMPLEX RANK LOSS ON (weight={cfg.train.ddgsrc_rank_weight}, "
               f"tau={cfg.train.ddgsrc_rank_tau}, gap={cfg.train.ddgsrc_rank_gap}, "
               f"min_var={cfg.train.ddgsrc_rank_min_variants}): ranking-kind DB cells", flush=True)
-    if binmode and cfg.model.n_classes != 2:
-        raise ValueError("data.label_mode=bin0 requires model.n_classes=2")
     if dms_thresh_mode and cfg.model.n_classes != 3:
         raise ValueError("data.label_mode=ord3dms requires model.n_classes=3")
     if reg_mode and (cfg.model.n_classes != 1 or cfg.train.loss != "huber"):
@@ -497,7 +494,7 @@ def main() -> int:
     if cont_mode and cfg.train.meta_val_source not in ("dms", "skempi", "dms+skempi"):
         raise ValueError(f"data.label_mode={label_mode} is only wired for meta_val_source in "
                          "{dms, skempi, dms+skempi} (the SKEMPI meta-val pools now carry continuous ΔΔG)")
-    if (binmode or dms_thresh_mode) and train_source in ("skempi", "dms"):
+    if dms_thresh_mode and train_source in ("skempi", "dms"):
         raise ValueError(f"data.label_mode={label_mode} is only wired for train_source=foldx")
     if cont_mode and train_source == "skempi" and not C.SKEMPI_REG_GRAPH_CACHE.exists():
         raise FileNotFoundError(f"cont label_mode + train_source=skempi needs the continuous leak-free "
@@ -515,7 +512,7 @@ def main() -> int:
         raise ValueError("meta_method=ieg (IEG re-weight+re-label) requires the distribution head "
                          "(data.label_mode=distribution, train.loss=distribution_ce)")
     # ord3dms REUSES the ord3 FoldX train cache (GRAPH_CACHE, kept at -0.85/0.85); only the
-    # DMS val + SBE test labels are re-binned at the DMS scale. reg uses the precomputed
+    # DMS val labels are re-binned at the DMS scale. reg uses the precomputed
     # continuous-ΔΔG FoldX cache (graphs_reg) so loading is as cheap as the class caches.
     # reg label source: foldx -> graphs_reg (FoldX ΔΔG, default); baddg -> graphs_baddg
     # (BA-DDG pseudo-label ΔΔG, identical nodes/mask). Controlled FoldX-vs-BA-DDG label swap.
@@ -558,9 +555,7 @@ def main() -> int:
             raise FileNotFoundError(f"data.foldx_cache_override={reg_cache} does not exist "
                                     "(run data_prep/build_foldx_sparsified.py)")
         print(f"[train] FoldX cache OVERRIDE (density diagnostic): {reg_cache}", flush=True)
-    train_cache_dir = (C.BIN_GRAPH_CACHE if binmode
-                       else reg_cache if cont_mode
-                       else C.GRAPH_CACHE)
+    train_cache_dir = reg_cache if cont_mode else C.GRAPH_CACHE
     if cont_mode:
         print(f"[train] {label_mode} TRAIN label source = {label_source} ({train_cache_dir})",
               flush=True)
@@ -787,8 +782,6 @@ def main() -> int:
               f"{sorted(dropped)}; {len(val_cids)} DMS val complexes remain", flush=True)
 
     with_esm = cfg.model.use_esm or cfg.model.esm_only   # esm_only needs esm_feat attached too
-    with_ab_plm = cfg.model.use_ab_plm                   # ab V-dom nodes use the ab-PLM
-    ab_plm_model = cfg.model.ab_plm_model
     with_torsion = cfg.model.use_torsion                 # per-node torsion-angle features
     with_bpf = cfg.model.use_bpf                         # per-node biophysical features
     with_mpnn = cfg.model.use_mpnn                       # MPNNDist: full-complex backbone struct
@@ -892,7 +885,7 @@ def main() -> int:
                   f"({_n0 - len(train_cids)} lack atom graphs)", flush=True)
     ds = GraphDataset(train_cids, cache_dir=train_cache_dir, source=train_source,
                       with_atoms=cfg.model.use_atom_graph,
-                      with_esm=with_esm, with_ab_plm=with_ab_plm, ab_plm_model=ab_plm_model,
+                      with_esm=with_esm,
                       with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
                       with_if=with_if, if_unbound=if_unbound,
                       cache_map=cache_map, esm_source_map=esm_source_map,  # foldx+gp union (else None)
@@ -954,8 +947,7 @@ def main() -> int:
     else:
         counts = class_counts(train_cids, n_classes=cfg.model.n_classes,
                               cache_dir=train_cache_dir, mode=mode, cache_map=cache_map)
-        _cls_lbl = "stab/destab" if binmode else "stab/neutral/destab"
-        print(f"[train] class counts ({_cls_lbl}) [{mode}]: {counts}")
+        print(f"[train] class counts (stab/neutral/destab) [{mode}]: {counts}")
         alpha = (inverse_freq_alpha(counts, cfg.model.n_classes, device,
                                     power=cfg.train.alpha_power) if cfg.train.alpha else None)
     if alpha is not None:
@@ -992,8 +984,7 @@ def main() -> int:
     elif cfg.model.use_dg_head:
         _seldesc = "dG-affinity VAL macro_f1"
     elif cfg.train.select_on == "test":
-        _seldesc = (f"{'SBE' if cfg.data.test_source == 'sbe' else 'held-out'}-test "
-                    f"{cfg.train.select_metric}")
+        _seldesc = f"held-out-test {cfg.train.select_metric}"
     else:
         _seldesc = f"DMS-val {cfg.train.select_metric}"
     print(f"[train] best checkpoint (top1) selected by: {_seldesc}")
@@ -1026,11 +1017,6 @@ def main() -> int:
         model_kwargs.update(use_lora=True, lora_rank=cfg.model.lora_rank,
                             lora_alpha=cfg.model.lora_alpha, lora_dropout=cfg.model.lora_dropout,
                             lora_targets=cfg.model.lora_targets)
-    if cfg.model.use_ab_plm:                # ab-PLM node features on ab V-dom nodes (EGNN.ab_proj)
-        if not cfg.model.use_ab_plm or not ab_plm_model:
-            raise ValueError("use_ab_plm requires model.ab_plm_model set")
-        dim_ab = cfg.model.ab_plm_dim or C.AB_PLM_DIM[ab_plm_model]
-        model_kwargs.update(use_ab_plm=True, ab_plm_dim=dim_ab, ab_plm_model=ab_plm_model)
     if cfg.model.esm_only:                  # structure-free MLP on the WT ESM2 embedding (ESMOnly)
         if cfg.model.use_atom_graph or cfg.model.use_dg_head:
             raise ValueError("model.esm_only is the structure-free ESM2 MLP baseline; it is "
@@ -1248,8 +1234,7 @@ def main() -> int:
 
     # ord3 selected by pooled Spearman needs continuous DMS ΔΔG -> use reg.json (carries BOTH
     # dms_class for the class metrics AND a continuous 'ddg' for Spearman(P[destab]-P[stab], ΔΔG)).
-    dms_labels_path = (C.BIN_DMS_LABELS_JSON if binmode
-                       else C.ORD3DMS_DMS_LABELS_JSON if dms_thresh_mode
+    dms_labels_path = (C.ORD3DMS_DMS_LABELS_JSON if dms_thresh_mode
                        else C.REG_DMS_LABELS_JSON if (cont_mode or cfg.train.select_metric == "spearman")
                        else C.DMS_LABELS_JSON)
     by_cid = load_dms_labels(dms_labels_path) if dms_labels_path.exists() else {}
@@ -1355,32 +1340,11 @@ def main() -> int:
               f"meta-loop & selection): {holdout_cids}", flush=True)
         print(f"[train] meta/selection DMS complexes: {len(meta_cids)}", flush=True)
 
-    # Held-out TEST set (watched each epoch). Default "dms": the antigen-cluster CV holdout
-    # fold scored against DMS by_cid. "sbe": the SBE designed-antibody DMS sets (UNSEEN
-    # targets, never in training) -> ALL DMS stays in the val/meta loop (so set cv_folds=0).
-    test_cids = holdout_cids                  # default: the DMS holdout fold
+    # Held-out TEST set (watched each epoch) = the antigen-cluster CV holdout fold, scored
+    # against DMS by_cid.
+    test_cids = holdout_cids
     test_by_cid = by_cid
     test_eval_src = "dms"
-    if cfg.data.test_source == "sbe":
-        sbe_labels_path = (C.BIN_SBE_LABELS_JSON if binmode
-                           else C.ORD3DMS_SBE_LABELS_JSON if dms_thresh_mode
-                           else C.SBE_LABELS_JSON)
-        if not sbe_labels_path.exists():
-            raise FileNotFoundError(
-                f"data.test_source=sbe but {sbe_labels_path} missing; run "
-                f"data_prep/build_sbe_eval_graphs.py (+ build_binary_labels.py "
-                f"--dms-thresh for ord3dms / no-flag for bin0) first")
-        test_by_cid = load_dms_labels(sbe_labels_path)
-        test_eval_src = "sbe"
-        test_cids = sorted(test_by_cid.keys())
-        if holdout_cids:
-            print(f"[train] WARNING: test_source=sbe but CV held out {len(holdout_cids)} "
-                  f"DMS complexes; set train.cv_folds=0 to keep ALL DMS in the val/meta loop",
-                  flush=True)
-        print(f"[train] held-out TEST = SBE unseen-target clones ({len(test_cids)}): "
-              f"{test_cids}", flush=True)
-        print(f"[train] val/meta loop uses ALL {len(meta_cids)} DMS complexes "
-              f"(checkpoint selection: select_on={cfg.train.select_on})", flush=True)
 
     # dG: antigen-cluster grouped K-fold over the affinity complexes (independent of ddG).
     # fold cv_fold = held-out TEST; rest = VAL (drives selection). Complexes are bucketed
@@ -1413,7 +1377,6 @@ def main() -> int:
     refshift_sampler = None               # per-step DMS meta-val reference-shift augmentation
     if use_metalearn:
         _bd = dict(mode=mode, with_atoms=cfg.model.use_atom_graph, with_esm=with_esm,
-                   with_ab_plm=with_ab_plm, ab_plm_model=ab_plm_model,
                    with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
                    with_if=with_if, if_unbound=if_unbound,
                    reg=cont_mode)  # reg/distribution: y = continuous ΔΔG
@@ -1500,7 +1463,7 @@ def main() -> int:
                   f"meta_lr={cfg.train.meta_lr}", flush=True)
 
     # Class-balance the META-VAL (reweighting target) loss. The DMS val set is imbalanced
-    # (~18% stabilizer in bin0), so a plain MEAN meta-loss is majority-dominated -> the L2RW
+    # (~18% stabilizer at the ΔΔG=0 cut), so a plain MEAN meta-loss is majority-dominated -> the L2RW
     # weights get biased toward the destabilizer majority, re-starving the stabilizer signal
     # even when TRAIN is balanced. inverse-freq alpha from the VAL distribution makes both
     # classes contribute equally to the reweighting target (TRAIN alpha stays separate/off).
@@ -2011,7 +1974,7 @@ def main() -> int:
                               ("auroc_stab_vs_rest", "val/auroc_stab")]:
                     if vm.get(k) is not None:
                         wlog[kk] = vm[k]
-                for cn in vm["per_class"]:        # 2 or 3 classes (bin0 vs ord3)
+                for cn in vm["per_class"]:        # the 3 ordinal classes
                     wlog[f"val/recall_{cn}"] = vm["per_class"][cn]["recall"]
                     wlog[f"val/precision_{cn}"] = vm["per_class"][cn]["precision"]
                 if hm is not None:                   # held-out test curve (leak-free)
@@ -2083,8 +2046,8 @@ def main() -> int:
         sel_name = (f"dG-affinity {'held-out-TEST' if cfg.train.select_on == 'test' else 'VAL'} "
                     f"Spearman")
     elif use_dms_val:
-        sel_name = ((f"{'SBE' if cfg.data.test_source == 'sbe' else 'held-out'}-test "
-                     f"{cfg.train.select_metric}") if cfg.train.select_on == "test"
+        sel_name = (f"held-out-test {cfg.train.select_metric}"
+                    if cfg.train.select_on == "test"
                     else f"DMS-val {cfg.train.select_metric}")
     else:
         sel_name = "trainF1"
@@ -2104,7 +2067,7 @@ def main() -> int:
         if test_cids:
             hbest = evaluate(model, test_cids, test_by_cid, device, mode=mode,
                              source=test_eval_src, reg=reg_mode, dist=dist_lh)
-            tag = "SBE-test" if test_eval_src == "sbe" else "HELDOUT-test"
+            tag = "HELDOUT-test"
             print(f"[{tag}] complexes: {test_cids}")
             print_metrics(tag, hbest)
         else:

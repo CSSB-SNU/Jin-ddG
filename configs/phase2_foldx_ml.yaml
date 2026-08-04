@@ -22,7 +22,6 @@ data:
   train_source: foldx
   dist_lo: -4.0
   dist_hi: 8.0
-  test_source: dms
 
 model:
   dim: 128

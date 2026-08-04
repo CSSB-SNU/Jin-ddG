@@ -87,7 +87,8 @@ leak-free OOF metric (pooled ρ 0.5449→0.5474, avg ρ 0.5168→0.5299, EF@5%<�
 now superseded by `l2rwsr_l3`. `attach_if` + eval auto-detect IF via `hasattr(model,'if_proj')`; with
 `use_esm=false` the model has no `esm_proj` and ignores any attached `esm_feat`.
 
-**`configs/default.yaml` (`esm_reg`) is the regression lineage / config-file default**, NOT the
+**`esm_reg` is the regression lineage** (its config file `configs/default.yaml` was pruned; reproduce
+with `--set data.label_mode=reg --set train.loss=huber --set model.n_classes=1`), NOT the
 current best model: the head predicts **continuous ΔΔG** (regression, Huber loss, `n_classes=1`)
 instead of the 3 ordinal classes, with **ESM2 node features** (`use_esm`) and **L2RW meta-learning**
 (`use_metalearn`, Ren et al. 2018, DMS-guided reweighting). Evaluated leak-free on a **DMS
@@ -95,9 +96,9 @@ antigen-cluster held-out 5-fold CV** (`cv_folds=5`, `group_kfold_by_cluster` —
 train-meta and held-out; OOF scoring = each antibody by the fold that held its antigen cluster out).
 This beat every classification variant and the no-meta-learning baselines on DMS held-out (and beats
 BA-DDG: pooled Spearman +0.57 vs +0.34), and was the default before the no-ESM+IF(b+u) ablation won.
-The 3-class/ordinal lineage above is the older baseline (`configs/v3_ala.yaml` = the original
-alanine-only v3). `label_mode` ∈ {`ord3`,`bin0`,`ord3dms`,`reg`} selects the target encoding; `reg`
-is the default.
+The 3-class/ordinal lineage above is the older baseline (`mutation_mode=ala` = the original
+alanine-only v3). `label_mode` ∈ {`ord3`,`ord3dms`,`reg`,`distribution`} selects the target encoding
+(`distribution` = the current default; the `bin0` binary mode was removed 2026-08-04).
 
 ## Cluster topology (READ FIRST — non-obvious)
 
@@ -130,8 +131,8 @@ Fix: put a **leading space inside the quote** so `srun` is space-preceded:
 # canonical pattern — note the SPACE right after the opening quote
 ssh -i ~/.ssh/id_rsa cssb-master ' srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=32G -t 300 \
   pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
-  python -u /home/psh/MetaLearning/train.py --config configs/all.yaml --run-name v6_all \
-  > /home/psh/MetaLearning/runs/v6_all.log 2>&1'
+  python -u /home/psh/MetaLearning/train.py --config configs/phase2_foldx_ml.yaml --run-name myrun \
+  > /home/psh/MetaLearning/runs/myrun.log 2>&1'
 ```
 
 - Always pass `--manifest-path /home/psh/MetaLearning/pixi.toml` and **absolute
@@ -158,13 +159,23 @@ Deps are pinned in `pixi.toml` + `pixi.lock` (committed); `.pixi/` (9.9G) is git
 YAML + dataclasses (`config.py`) + CLI overrides. **Nothing is hardcoded in
 `train.py`** — model size, loss, alpha, epochs, etc. all come from config.
 
-- `--config configs/default.yaml` → the **best model `esm_reg`**: `label_mode: reg` (continuous
-  ΔΔG, Huber), `use_esm: true`, `use_metalearn: true`, `cv_folds: 5` antigen-cluster held-out CV.
-- `--config configs/v3_ala.yaml` → `mutation_mode: ala`, 3-class (the old alanine-only v3 baseline).
-- `--config configs/all.yaml` → `mutation_mode: all`, 3-class (full-saturation classification baseline).
+- **`configs/phase2_foldx_ml.yaml` is the ONLY shipped config file** (base for the current default
+  `l2rwsr_l3`; the per-arm `--set` overrides live in `scripts/sbatch_l2rwsr.sh`). The older
+  `configs/{default,v3_ala,all}.yaml` were pruned — `train.py` with no `--config` therefore falls
+  back to the bare dataclass defaults (`ala` + `ord3` + `emd`), which no experiment uses: always
+  pass `--config`.
 - `--set section.key=value` overrides, type-coerced, e.g.
   `--set train.cv_fold=2 --set train.epochs=200 --set data.label_mode=reg`.
 - Enums are validated (`config._ENUMS`); unknown YAML keys raise.
+- Config sections: `data`, `model`, `train`, `eval`, `wandb`. **Removed 2026-08-04** (unused/
+  unreachable options deleted): the whole `dg` section (AbRank dG-head fine-tune; its trainer was
+  already pruned, `DGNet`/`AbRankPairDataset`/`collate_pairs`/`ABRANK_*` deleted with it), the whole
+  `dpo` section (DPO trainer never existed in this tree), `model.use_ab_plm`/`ab_plm_model`/
+  `ab_plm_dim` (ab-PLM node caches + builder gone), `data.test_source` (only `dms` remained; the SBE
+  held-out path and `SBE_*` caches are gone), and `data.label_mode=bin0` (its `graphs_bin` cache +
+  `--binary`/SBE label builders are gone). `build_model` raises a clear error if an OLD checkpoint
+  still carries `use_ab_plm`. Note `model.use_dg_head` + `train.dg_*` (the JOINT graph-level dG head
+  inside `train.py`) are still live — only the separate `dg:` fine-tune section went away.
 
 ## Data pipeline (order matters)
 
@@ -177,13 +188,16 @@ python -m data_prep.prepare_graphs --procs 16 [--force] [--sat|--no-sat]
 python -m data_prep.build_dms_eval_graphs
 python -m data_prep.dms_mapping --verbose
 python -m data_prep.splits
-# best model (esm_reg) extra caches: ESM2 node feats + continuous-ΔΔG targets
-python data_prep/build_esm2_embeddings.py        # cache/esm2 (protenix env, GPU)
-python data_prep/build_esm_node_feats.py         # cache/esm_dms_graphs, cache/esm_graphs
-python data_prep/build_binary_labels.py --reg    # cache/graphs_reg
+# continuous-ΔΔG targets (needed by reg + distribution label modes = every current model)
+python data_prep/build_binary_labels.py --reg    # cache/graphs_reg  (--reg is its ONLY mode now)
 python -m data_prep.dms_mapping --reg            # cache/dms_labels_reg.json
-python train.py --config configs/default.yaml --set train.cv_fold=0 --run-name esm_reg_cv_f0
+python data_prep/build_if_logits.py              # cache/if_logits (bound + unbound; default model)
+# then train: see scripts/sbatch_l2rwsr.sh for the full default-arm --set list
 ```
+
+The ESM2 caches (`cache/esm2`, `cache/esm_graphs`, `cache/esm_dms_graphs`) still exist on disk but
+their builders (`build_esm2_embeddings.py` / `build_esm_node_feats.py`) were pruned — the current
+default is `use_esm=false`, so only re-derive them if you resurrect an ESM arm.
 
 - `prepare_graphs`: FoldX ΔΔG → `cache/graphs/<cid>.pt` with `y[N,20]`, `mask[N,20]`.
   Uses `ddg_saturation.tsv` (all 20 AA) when present (`--sat` auto-detected), else

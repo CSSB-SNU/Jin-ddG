@@ -96,7 +96,7 @@ def build_from_cif(model, ab_chains: list, ag_chains: list, cid: str) -> dict:
     """Build an interface graph dict from an ALREADY-LOADED gemmi model + explicit
     ab/ag chain ids. Same node/edge logic as build_one (cross-type CA<=10A OR non-H<=6A
     nodes; non-H<=4.5A edges; edge_attr=[min_nonH_dist, is_inter]) but no download/save.
-    y/mask are placeholders (dG has no per-residue labels). Used by build_abrank_graphs."""
+    y/mask are placeholders (no per-residue labels for a locally built complex)."""
     ab_res, ag_res = [], []
     for c in ab_chains:
         ab_res += collect_chain(model, c)

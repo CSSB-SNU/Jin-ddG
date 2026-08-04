@@ -49,11 +49,10 @@ def compute_metrics(y_true, y_pred, probs) -> dict:
     if not y_true:
         return {"n": 0}
     yt = np.asarray(y_true); yp = np.asarray(y_pred); pr = np.asarray(probs)
-    # n_classes from the probability vector width (3 = ordinal band, 2 = binary at 0).
-    n_cls = pr.shape[1] if pr.ndim == 2 and pr.shape[1] in (2, 3) else C.N_CLASSES
+    n_cls = C.N_CLASSES                      # 3-class ordinal band
     labels = list(range(n_cls))
-    names = C.class_names(n_cls)
-    destab = n_cls - 1                       # most-destabilizing class index (2 or 1)
+    names = C.CLASS_NAMES
+    destab = n_cls - 1                       # most-destabilizing class index
     p, r, f, sup = precision_recall_fscore_support(
         yt, yp, labels=labels, zero_division=0)
     cm = confusion_matrix(yt, yp, labels=labels)
@@ -81,14 +80,12 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     ΔΔG; each label needs a continuous 'ddg'. dist=(lo,hi): distribution mode -- reduce the
     [N,20,d] bin logits to expected ΔΔG = softmax·bin_centers, then score exactly like reg.
     mode='ala' uses only alanine labels. source selects the graph/ESM cache: 'skempi'
-    (meta-val), 'sbe' (held-out TEST), else DMS."""
+    (meta-val), else DMS."""
     model.eval()
     reg = reg or (dist is not None)                  # distribution -> continuous (reg) scoring path
     skempi = (source == "skempi")
-    sbe = (source == "sbe")
     want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
     want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
-    want_ab_plm = hasattr(model, "ab_proj")          # EGNN(use_ab_plm) -> needs ab_feat/ab_mask
     want_torsion = hasattr(model, "tors_proj")       # EGNN(use_torsion) -> needs tors_feat
     want_bpf = hasattr(model, "bpf_proj")            # EGNN(use_bpf) -> needs bpf_feat
     want_mpnn = hasattr(model, "mpnn")               # MPNNDist -> needs full-complex struct
@@ -109,17 +106,13 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         if not labs:
             continue
         used_cids.append(cid)
-        gp = (C.sbe_graph_path(cid) if sbe
-              else C.skempi_graph_path(cid) if skempi else C.dms_graph_path(cid))
+        gp = C.skempi_graph_path(cid) if skempi else C.dms_graph_path(cid)
         d = torch.load(gp, map_location="cpu", weights_only=False)
         if want_atoms:
             attach_atoms(d, cid, dms=True, required=True)
         if want_esm:
             attach_esm(d, cid, dms=not skempi, required=True,
-                       source="sbe" if sbe else "skempi" if skempi else "foldx")
-        if want_ab_plm:
-            from dataset import attach_ab_plm
-            attach_ab_plm(d, cid, model.ab_plm_model, dms=True, required=True)
+                       source="skempi" if skempi else "foldx")
         if want_torsion:
             from dataset import attach_torsion
             attach_torsion(d, cid, dms=not skempi, required=True)
@@ -252,7 +245,7 @@ def _reg_metrics(true_ddg, pred_ddg, y_true_cls, y_pred_cls) -> dict:
     cm = confusion_matrix(yt, yp, labels=labels)
     spear = spearmanr(P, T).correlation if len(P) > 2 and P.std() > 0 else float("nan")
     pears = pearsonr(P, T)[0] if len(P) > 2 and P.std() > 0 else float("nan")
-    names = C.class_names(3)
+    names = C.CLASS_NAMES
     return {
         "n": int(len(P)),
         "accuracy": float((yt == yp).mean()),
@@ -275,7 +268,7 @@ def print_metrics(tag: str, m: dict) -> None:
           f"ordMAE={m['ordinal_mae']:.3f}  macroF1={m['macro_f1']:.3f}  "
           f"AUROC(destab)={m['auroc_destab_vs_rest']}  "
           f"AUROC(stab)={m['auroc_stab_vs_rest']}")
-    names = list(m["per_class"].keys())      # 2 or 3 classes (bin0 vs ord3)
+    names = list(m["per_class"].keys())      # the 3 ordinal classes
     for c in names:
         pc = m["per_class"][c]
         print(f"    {c:13s} P={pc['precision']:.3f} R={pc['recall']:.3f} "

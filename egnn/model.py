@@ -146,7 +146,6 @@ class EGNN(nn.Module):
                  n_targets: int = C.N_TARGETS, n_classes: int = C.N_CLASSES,
                  target_aware_head: bool = False,
                  use_esm: bool = False, esm_dim: int = C.ESM_DIM,
-                 use_ab_plm: bool = False, ab_plm_dim: int = 0, ab_plm_model: str = "",
                  use_torsion: bool = False, torsion_dim: int = C.TORSION_DIM,
                  use_bpf: bool = False, bpf_groups: str = "all", bpf_dim: int = C.BPF_DIM,
                  use_if: bool = False, if_unbound: bool = False,
@@ -166,11 +165,9 @@ class EGNN(nn.Module):
         self.use_torsion = use_torsion
         self.use_bpf = use_bpf
         self.bpf_groups = bpf_groups                  # which BPF channel groups (eval-time metadata)
-        self.use_ab_plm = use_ab_plm
         self.use_if = use_if                          # ProteinMPNN inverse-folding log-prob node feat
         self.if_unbound = if_unbound                  # also concat chain-alone (unbound) log-probs
         self.use_ifddg = use_ifddg                    # eq.(8) IF-derived binding ΔΔG [N,20] node feat
-        self.ab_plm_model = ab_plm_model              # which ab-PLM cache to load (eval-time metadata)
         self.use_dg_head = use_dg_head
         self.dg_pool = dg_pool
         self.pool_readout = pool_readout
@@ -180,11 +177,7 @@ class EGNN(nn.Module):
         self.side_embed = nn.Embedding(2, dim)
         if use_esm:                                   # ESM2 per-residue features -> node init
             self.esm_proj = nn.Linear(esm_dim, dim)
-        if use_ab_plm:                                # antibody-LM features on ab V-domain nodes
-            if not use_esm:
-                raise ValueError("use_ab_plm requires use_esm (antigen nodes use ESM2)")
-            self.ab_proj = nn.Linear(ab_plm_dim, dim)
-        if use_torsion:                               # per-node backbone+sidechain torsion feats
+        if use_torsion:                             # per-node backbone+sidechain torsion feats
             self.tors_proj = nn.Linear(torsion_dim, dim)
         if use_bpf:                                   # per-node biophysical feats, sliced to bpf_groups
             cols = C.bpf_select_cols(bpf_groups)      # channel indices into the 16-wide bpf_feat cache
@@ -215,7 +208,7 @@ class EGNN(nn.Module):
             self.lws_scale = nn.Parameter(torch.ones(n_classes))
         # graph-level dG head: pool node embeddings -> one SCALAR binding-strength score
         # per graph (trained by margin ranking; higher = weaker binding / larger Kd).
-        # Pooling mirrors DGNet (segment-softmax attention, double-backward-safe).
+        # Pooling = segment-softmax attention (double-backward-safe).
         if use_dg_head:
             if dg_pool == "attn":
                 self.dg_att_gate = nn.Sequential(nn.Linear(dim, dg_att_dim), nn.Tanh(),
@@ -279,15 +272,10 @@ class EGNN(nn.Module):
         return (y - b) / s
 
     def _node_init(self, batch: dict) -> torch.Tensor:
-        """Pre-EGNN per-node encoding [N, dim]: aa/side embedding + optional ESM/ab-PLM/torsion
+        """Pre-EGNN per-node encoding [N, dim]: aa/side embedding + optional ESM/torsion
         features, layer-normed. This is the per-residue identity (no message passing yet)."""
         h = self.aa_embed(batch["aa_idx"]) + self.side_embed(batch["side"])
-        if self.use_ab_plm:
-            # ab V-domain nodes -> antibody-LM projection; all other nodes -> ESM2.
-            esm_c = self.esm_proj(batch["esm_feat"])
-            ab_c = self.ab_proj(batch["ab_feat"])
-            h = h + torch.where(batch["ab_mask"].unsqueeze(-1), ab_c, esm_c)
-        elif self.use_esm:
+        if self.use_esm:
             h = h + self.esm_proj(batch["esm_feat"])
         if self.use_torsion:                          # additive torsion-angle node features
             h = h + self.tors_proj(batch["tors_feat"])
@@ -306,7 +294,7 @@ class EGNN(nn.Module):
 
     def encode(self, batch: dict, return_init: bool = False):
         """Per-node embeddings [N, dim] (everything up to, but not including, the head).
-        Used by DGNet to pool node embeddings into a graph-level dG. With return_init=True
+        Used to pool node embeddings into a graph-level vector. With return_init=True
         also returns the pre-EGNN node encoding h0 (for the pooled readout)."""
         h0 = self._node_init(batch)
         h = h0
@@ -500,7 +488,10 @@ class ESMOnly(nn.Module):
 
 _ATOM_ONLY_KWARGS = ("d_atom", "atom_layers", "atom_edge_dim", "att_dim",
                      "atom_pool", "n_elements")
-_ESM_ONLY_KWARGS = ("use_esm", "esm_dim", "use_ab_plm", "ab_plm_dim", "ab_plm_model")
+_ESM_ONLY_KWARGS = ("use_esm", "esm_dim")
+# kwargs of REMOVED options that old checkpoints may still carry in model_kwargs; dropped so a
+# pre-cleanup ckpt still rebuilds (the options themselves no longer exist -- ab-PLM node features).
+_DROPPED_KWARGS = ("use_ab_plm", "ab_plm_dim", "ab_plm_model")
 _TORSION_KWARGS = ("use_torsion", "torsion_dim")    # EGNN-only (plain-EGNN node feature)
 _BPF_KWARGS = ("use_bpf", "bpf_groups", "bpf_dim")  # EGNN-only (plain-EGNN biophysical node feature)
 _DG_ONLY_KWARGS = ("use_dg_head", "dg_pool", "dg_att_dim")   # EGNN-only (graph-level dG head)
@@ -516,6 +507,10 @@ def build_model(model_kwargs: dict) -> nn.Module:
     use_esm / dG head / LoRA adapters). Keeps eval scripts architecture-agnostic via the
     saved model_kwargs."""
     kw = dict(model_kwargs)
+    for k in _DROPPED_KWARGS:                    # tolerate removed options on an old ckpt
+        if kw.pop(k, None):
+            raise ValueError(f"checkpoint sets removed option {k!r}; that feature (ab-PLM node "
+                             "features) was deleted -- this checkpoint can no longer be rebuilt")
     if kw.pop("use_mpnn", False):                # ProteinMPNN-encoder backbone (MPNNDist)
         from .mpnn import MPNNDist                # local import (avoids any import-order issues)
         return MPNNDist(
@@ -553,47 +548,3 @@ def build_model(model_kwargs: dict) -> nn.Module:
         n = inject_lora(m, r=_lr, alpha=_la, dropout=_ld, targets=_lt)
         print(f"[lora] injected {n} LoRALinear (r={_lr}, alpha={_la}, targets={_lt})", flush=True)
     return m
-
-
-class DGNet(nn.Module):
-    """Graph-level dG regressor for AbRank fine-tuning. Reuses an EGNN encoder
-    (per-node embeddings via .encode()), pools nodes -> a graph vector with ATTENTION
-    pooling (per-graph softmax over learned node logits, gated value), then an MLP head
-    -> one scalar dG per graph. Trained by margin ranking on paired complexes with the
-    whole network (backbone + head) finetuned. pool='attn' default; 'sum'/'mean' = ablations.
-
-    Backbone is loaded from the v5 ckpt: `dgnet.encoder.load_state_dict(ckpt['model_state'])`."""
-
-    def __init__(self, model_kwargs: dict, pool: str = "attn", att_dim: int = 64,
-                 dropout: float = 0.1):
-        super().__init__()
-        self.encoder = build_model(dict(model_kwargs))   # EGNN (v5 backbone); head unused
-        dim = int(model_kwargs["dim"])
-        self.pool = pool
-        if pool == "attn":
-            self.att_gate = nn.Sequential(nn.Linear(dim, att_dim), nn.Tanh(),
-                                          nn.Linear(att_dim, 1))   # per-node attention logit
-            self.att_val = nn.Linear(dim, dim)                     # gated value
-        self.head = nn.Sequential(
-            nn.LayerNorm(dim), nn.Linear(dim, dim), nn.SiLU(), nn.Dropout(dropout),
-            nn.Linear(dim, 1))
-
-    def forward(self, batch: dict) -> torch.Tensor:
-        h = self.encoder.encode(batch)               # [N, dim] node embeddings
-        b = batch["batch"]                           # [N] graph id per node
-        B = len(batch["cids"])
-        if self.pool == "attn":
-            z = self.att_gate(h).squeeze(-1)         # [N] attention logit
-            zmax = z.new_full((B,), float("-inf")).scatter_reduce(
-                0, b, z, reduce="amax", include_self=False)        # [B] per-graph max
-            ez = (z - zmax[b]).exp()                 # [N] stable softmax numerator
-            den = ez.new_zeros(B).index_add(0, b, ez)              # [B] per-graph sum
-            a = ez / den[b].clamp_min(1e-9)          # [N] attention weights (sum to 1 / graph)
-            v = self.att_val(h)                      # [N, dim]
-            g = v.new_zeros(B, v.shape[1]).index_add(0, b, a.unsqueeze(-1) * v)   # [B, dim]
-        else:                                        # sum / mean pooling (ablation)
-            g = h.new_zeros(B, h.shape[1]).index_add(0, b, h)
-            if self.pool == "mean":
-                deg = h.new_zeros(B).index_add(0, b, torch.ones(h.shape[0], device=h.device))
-                g = g / deg.clamp_min(1.0).unsqueeze(-1)
-        return self.head(g).squeeze(-1)              # [B] dG (one scalar per graph)

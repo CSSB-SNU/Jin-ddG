@@ -36,26 +36,12 @@ EXTRA_CIF = EXTRA_DIR / "cif"
 SPLIT_JSON = CACHE_DIR / "split.json"
 CDR_CLUSTER90_FOLDX = CACHE_DIR / "cdr_cluster90_foldx.tsv"  # complex_id->cluster_rep, CDR 90% (epoch sampling)
 DMS_LABELS_JSON = CACHE_DIR / "dms_labels.json"
-# SBE designed-antibody DMS sets (unseen targets) used as the held-out TEST when
-# data.test_source=="sbe". Eval graphs + per-node ESM + labels are built by
-# data_prep/build_sbe_eval_graphs.py (same schema as the DMS eval caches).
-SBE_GRAPH_CACHE = CACHE_DIR / "sbe_graphs"          # interface eval graphs (build_from_cif)
-SBE_ESM_NODE_CACHE = CACHE_DIR / "sbe_esm_graphs"   # per-node ESM2 aligned to SBE_GRAPH_CACHE
-SBE_LABELS_JSON = CACHE_DIR / "sbe_labels.json"     # per-(node,target-AA) DMS labels
-SBE_WORK_DIR = HERE / "tmp" / "sbe_work"            # raw structures + DMS csvs (user-provided)
-# Binary (bin0) label caches: stabilizer = ΔΔG<0, destabilizer = ΔΔG>=0 (no neutral band).
-# Separate dirs so the 3-class (ord3) caches above stay intact. Eval GRAPHS (dms_graphs,
-# sbe_graphs) are reused as-is (y/mask are placeholders; labels come from these JSONs).
-BIN_GRAPH_CACHE = CACHE_DIR / "graphs_bin"          # FoldX train graphs, y in {0,1}
-BIN_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_bin.json"
-BIN_SBE_LABELS_JSON = CACHE_DIR / "sbe_labels_bin.json"
 # ord3dms label caches: 3-class with DMS-scale cutoffs (0/1.0). FoldX train REUSES GRAPH_CACHE
-# (kept at -0.85/0.85); only DMS val + SBE test labels are re-binned at the DMS scale.
+# (kept at -0.85/0.85); only the DMS val labels are re-binned at the DMS scale.
 ORD3DMS_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_ord3dms.json"
-ORD3DMS_SBE_LABELS_JSON = CACHE_DIR / "sbe_labels_ord3dms.json"
 # reg (regression) mode: DMS val labels carry continuous ΔΔG (measured only, non_binding
-# dropped). SBE test reuses SBE_LABELS_JSON (already has a continuous 'ddg'); FoldX train
-# target is the continuous ΔΔG looked up from the saturation TSV at load time (no new cache).
+# dropped). FoldX train target is the continuous ΔΔG looked up from the saturation TSV at
+# load time (no new cache).
 REG_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_reg.json"
 REG_GRAPH_CACHE = CACHE_DIR / "graphs_reg"          # FoldX train graphs, y = CONTINUOUS ΔΔG
 #   (float, baked once from the saturation TSV so reg training loads it directly -- no
@@ -246,6 +232,11 @@ DDGSRC_DMS_EXCLUDE_JSON = CACHE_DIR / "ddgsrc_dms_exclude.json"    # {leak: {ddg
 IALIGN_HOME = Path("/home/psh/tools/ialign")                      # iAlign install (Perl driver + IS-align)
 IFACE_PDB_CACHE = CACHE_DIR / "iface_pdb"                         # <cid>.pdb merged 2-chain (ab='A', ag='B')
 IALIGN_SCORES_TSV = CACHE_DIR / "ialign_scores.tsv"              # cached pairwise IS-scores (DB x DMS)
+IALIGN_ABAG_DIR = CACHE_DIR / "ialign_abag"                       # analysis/ialign_abag_clusters.py workspace
+IALIGN_SCORES_DMS_TSV = IALIGN_ABAG_DIR / "ialign_scores_dms.tsv"  # '<cid1>\t<cid2>\t<IS-score>' append-only;
+                                                                 # also holds the (DMS target x SKEMPI homolog)
+                                                                 # pairs written by
+                                                                 # analysis/audit_residual_leak_iscore.py
 IALIGN_DMS_EXCLUDE_JSON = CACHE_DIR / "ddgsrc_dms_exclude_ialign.json"   # {leak: {ddg_sources_cid: [DMS names]}}
                                                                  # ACTUAL builder output (build_ddgsrc_dms_exclude_ialign.py);
                                                                  # epitope-aware seqid>=40% AND IS-score>=0.3. Preferred over
@@ -381,85 +372,6 @@ def skempi_esm_node_path(cid: str) -> Path:
     return SKEMPI_ESM_NODE_CACHE / f"{cid}.pt"
 
 # --------------------------------------------------------------------------- #
-# Antibody PLM per-residue embeddings of the VARIABLE DOMAIN of every antibody
-# chain (heavy/light, incl. nanobody single-H and scFv split into VH+VL). Built in
-# two stages (data_prep/annotate_ab_domains.py -> data_prep/build_ab_plm_embeddings.py):
-#   1) ANARCI -> cache/ab_domains.json : per-cid antibody units {heavy,light?} with
-#      the V-domain span (seq + structure label_seq, row-aligned), chain type H/K/L.
-#   2) 5 PLMs -> cache/ab_plm/<model>/<sha16>.pt (Tensor[L_vdom, D]) + manifest.json
-#      {cid:{"units":[{heavy:{hash,length,label_seq,chain,type}, light:{...}|null}]}}.
-# Paired-capable models (ablang2/igbert/igt5) embed heavy+light together (cross-chain
-# context) and store per-chain rows; antiberty/ablang1 embed each chain alone.
-# Join contract identical to ESM2: row i <-> chain label_seq[i] <-> graph node.
-# --------------------------------------------------------------------------- #
-AB_DOMAINS_JSON = CACHE_DIR / "ab_domains.json"
-AB_PLM_CACHE = CACHE_DIR / "ab_plm"                    # <model>/<sha16>.pt + manifest.json
-AB_PLM_DIM = {"antiberty": 512, "ablang1": 768, "ablang2": 480, "igbert": 1024, "igt5": 1024}
-
-
-def ab_plm_chain_path(model: str, sha16: str) -> Path:
-    return AB_PLM_CACHE / model / f"{sha16}.pt"
-
-
-def ab_plm_manifest_path(model: str) -> Path:
-    return AB_PLM_CACHE / model / "manifest.json"
-
-
-# Per-NODE antibody-PLM features aligned to each residue graph (analogous to the ESM2
-# node cache). Antibody VARIABLE-DOMAIN nodes carry the ab-PLM embedding; all other
-# nodes (antigen + antibody constant domain) fall back to ESM2 (attached separately).
-# Each file: {ab_feat[N, D_model], ab_mask[N] bool, num_nodes, ...}. One subtree per model;
-# train graphs (GRAPH_CACHE) and DMS eval graphs (DMS_GRAPH_CACHE) have different node sets.
-AB_PLM_NODE_CACHE = CACHE_DIR / "ab_plm_node"          # <model>/{train,dms}/<cid>.pt
-AB_PLM_NODE_VERSION = 1
-
-
-def ab_plm_node_path(model: str, cid: str, dms: bool) -> Path:
-    sub = "dms" if dms else "train"
-    return AB_PLM_NODE_CACHE / model / sub / f"{cid}.pt"
-
-# --------------------------------------------------------------------------- #
-# AbRank dG fine-tuning. Paired binding-affinity benchmark + protenix-predicted
-# structures (see data_prep/build_abrank_graphs.py). complex_id = "complex_"+
-# sha1(f"{ab_h_clean}|{ab_l_clean}|{ag_clean}")[:16]; shard = complex_id[8:10]
-# (first 2 hex). cif chains: A=VH, B=VL, C+=antigen (all complexes have VH+VL).
-# --------------------------------------------------------------------------- #
-ABRANK_DIR = Path("/home/psh/ab_distillation/data/abrank")
-ABRANK_BENCH_DIR = ABRANK_DIR / "Benchmarks"
-ABRANK_DS_CSV = ABRANK_DIR / "AbRank_dataset_updated_v2_with_hashes.csv"  # TSV
-ABRANK_PRED_ROOT = Path("/home/psh/ab_distillation/predictions/protenix_v1/abrank/full")
-ABRANK_CIF_DIR = ABRANK_PRED_ROOT / "cif"
-ABRANK_CONF_DIR = ABRANK_PRED_ROOT / "confidence"
-ABRANK_GRAPH_CACHE = CACHE_DIR / "abrank_graphs"      # <complex_id>.pt interface graphs
-ABRANK_ESM_NODE_CACHE = CACHE_DIR / "abrank_esm_graphs"  # per-node ESM2 feats aligned to abrank graphs
-ABRANK_NAME2CID = CACHE_DIR / "abrank_name2cid.json"  # {"<Abname>\t<Agname>": complex_id}
-ABRANK_BEST_SAMPLE = CACHE_DIR / "abrank_best_sample.json"  # {complex_id: best_sample_k}
-ABRANK_N_SAMPLES = 5
-# ESM2 per-chain embeddings (Dualis), keyed by the AbRank CSV *_seq_hash columns:
-#   <ABRANK_ESM2_DIR>/{ab_heavy,ab_light,ag}/esm2/<hash>.pt = Tensor[L,1280] (cleaned seq)
-ABRANK_ESM2_DIR = ABRANK_DIR / "embeddings"
-
-
-def abrank_graph_path(cid: str) -> Path:
-    return ABRANK_GRAPH_CACHE / f"{cid}.pt"
-
-
-def abrank_esm_node_path(cid: str) -> Path:
-    return ABRANK_ESM_NODE_CACHE / f"{cid}.pt"
-
-
-def abrank_esm2_chain_path(kind: str, seq_hash: str) -> Path:
-    return ABRANK_ESM2_DIR / kind / "esm2" / f"{seq_hash}.pt"
-
-
-def abrank_cif_path(cid: str, k: int) -> Path:
-    return ABRANK_CIF_DIR / cid[8:10] / f"{cid}_sample_{k}.cif"
-
-
-def abrank_conf_path(cid: str, k: int) -> Path:
-    return ABRANK_CONF_DIR / cid[8:10] / f"{cid}_sample_{k}.npz"
-
-# --------------------------------------------------------------------------- #
 # Label thresholds (ddG in kcal/mol). raw -1/0/+1 -> CE class 0/1/2.
 #   ddG <  DDG_LO            -> stabilizing   (raw -1, class 0)
 #   DDG_LO <= ddG < DDG_HI   -> neutral       (raw  0, class 1)
@@ -467,8 +379,8 @@ def abrank_conf_path(cid: str, k: int) -> Path:
 # --------------------------------------------------------------------------- #
 DDG_LO = -0.85
 DDG_HI = 0.85
-# DMS/SBE-scale 3-class cutoffs (ord3dms mode): DMS ΔΔG is on a different scale than FoldX,
-# so DMS/SBE labels use these (stab<0, neutral [0,1), destab>=1) while FoldX keeps DDG_LO/HI.
+# DMS-scale 3-class cutoffs (ord3dms mode): DMS ΔΔG is on a different scale than FoldX, so
+# the DMS labels use these (stab<0, neutral [0,1), destab>=1) while FoldX keeps DDG_LO/HI.
 DDG_LO_DMS = 0.0
 DDG_HI_DMS = 1.0
 N_CLASSES = 3
@@ -479,12 +391,6 @@ IGNORE_INDEX = -100
 RT = 0.593
 
 CLASS_NAMES = ["stabilizing", "neutral", "destabilizing"]
-CLASS_NAMES_BIN = ["stabilizing", "destabilizing"]   # bin0 mode: threshold at ddG=0
-
-
-def class_names(n_classes: int) -> list[str]:
-    """Class-name list for the active label mode (3 = ordinal band, 2 = binary at 0)."""
-    return CLASS_NAMES_BIN if n_classes == 2 else CLASS_NAMES
 
 # Complexes excluded from training due to an upstream FoldX scFv-detection bug:
 # the antibody is a single scFv chain whose light domain is encoded as the
@@ -495,14 +401,10 @@ def class_names(n_classes: int) -> list[str]:
 EXCLUDE_CIDS = {"3h3b_dD_B", "4f9l_dD_A", "4yjz_lL_E", "9mgb_Ee_O"}
 
 
-def ddg_to_class(ddg: float, binary: bool = False,
-                 lo: float | None = None, hi: float | None = None) -> int:
+def ddg_to_class(ddg: float, lo: float | None = None, hi: float | None = None) -> int:
     """ddG (kcal/mol) -> class. Default ordinal 3-band {stab0/neutral1/destab2} at
-    DDG_LO/DDG_HI. binary=True (bin0 mode): no neutral, threshold at 0 -> 0 if ddG<0 else 1.
-    lo/hi override the 3-class cutoffs (ord3dms mode uses DDG_LO_DMS/DDG_HI_DMS so DMS/SBE
-    labels sit on their own scale while FoldX keeps DDG_LO/DDG_HI)."""
-    if binary:
-        return 0 if ddg < 0 else 1
+    DDG_LO/DDG_HI. lo/hi override the cutoffs (ord3dms mode uses DDG_LO_DMS/DDG_HI_DMS so
+    the DMS labels sit on their own scale while FoldX keeps DDG_LO/DDG_HI)."""
     lo = DDG_LO if lo is None else lo
     hi = DDG_HI if hi is None else hi
     if ddg < lo:
@@ -743,16 +645,6 @@ def esm_node_dms_path(cid: str) -> Path:
     return ESM_NODE_CACHE / f"{cid}.pt"
 
 
-def sbe_graph_path(cid: str) -> Path:
-    """SBE designed-antibody eval graph (built by data_prep/build_sbe_eval_graphs.py)."""
-    return SBE_GRAPH_CACHE / f"{cid}.pt"
-
-
-def sbe_esm_node_path(cid: str) -> Path:
-    """Companion per-node ESM features aligned to the SBE eval residue graph."""
-    return SBE_ESM_NODE_CACHE / f"{cid}.pt"
-
-
 def torsion_node_path(cid: str) -> Path:
     """Companion per-node torsion features aligned to the TRAIN residue graph."""
     return TORSION_NODE_CACHE / f"{cid}.pt"
@@ -861,10 +753,9 @@ class DataCfg:
                                         # from THIS graph dir instead of REG_GRAPH_CACHE (same graphs, a
                                         # SPARSIFIED mask -- density controls for the ddgsrc-vs-FoldX gap;
                                         # build_foldx_sparsified.py). "" = off (normal graphs_reg).
-    label_mode: str = "ord3"            # {"ord3","bin0","ord3dms","reg","distribution"} -- ord3 =
-                                        # 3-class ordinal band (DDG_LO/DDG_HI); bin0 = binary at ΔΔG=0
-                                        # (-> BIN_* caches, needs n_classes=2); ord3dms = 3-class
-                                        # with DMS-scale cutoffs (0/1) for DMS/SBE while FoldX
+    label_mode: str = "ord3"            # {"ord3","ord3dms","reg","distribution"} -- ord3 =
+                                        # 3-class ordinal band (DDG_LO/DDG_HI); ord3dms = 3-class
+                                        # with DMS-scale cutoffs (0/1) for the DMS labels while FoldX
                                         # reuses GRAPH_CACHE; reg = CONTINUOUS-ΔΔG regression
                                         # (Huber, needs n_classes=1 + train.loss=huber);
                                         # distribution = predict a ΔΔG DISTRIBUTION over n_classes
@@ -895,10 +786,6 @@ class DataCfg:
     mix_prob: float = 0.5               # foldx+baddg: per-(epoch,cid) P(use BA-DDG); else FoldX. cids
                                         # lacking a BA-DDG graph are always FoldX.
     mix_seed: int = -1                  # foldx+baddg: coin seed; -1 -> fall back to train.seed
-    test_source: str = "dms"            # {"dms","sbe"} -- held-out TEST set watched each epoch.
-                                        # "dms": the antigen-cluster CV holdout fold (legacy).
-                                        # "sbe": the SBE designed-antibody DMS sets (unseen targets);
-                                        # then ALL DMS goes to the val/meta loop (set cv_folds=0).
 
 
 @dataclass
@@ -932,11 +819,6 @@ class ModelCfg:
     use_bpf: bool = False               # True -> add bpf_proj(bpf_feat[:, sel_cols]) to node init
     bpf_groups: str = "all"             # which BPF channel groups to use (config.bpf_select_cols)
     bpf_dim: int = BPF_DIM              # full cache width (16); the model slices to bpf_groups' cols
-    # --- antibody-PLM node features: ab variable-domain nodes use an antibody LM, the
-    #     rest (antigen + ab constant domain) use ESM2. Requires use_esm=true. ---
-    use_ab_plm: bool = False            # True -> ab_proj(ab_feat) on ab V-dom nodes, esm_proj elsewhere
-    ab_plm_model: str = ""              # {antiberty,ablang1,ablang2,igbert,igt5}; selects the node cache
-    ab_plm_dim: int = 0                 # the chosen ab-PLM embedding dim (see AB_PLM_DIM)
     # --- ESM2-only baseline: a plain MLP on the WT embedding, NO structure/EGNN ---
     esm_only: bool = False              # True -> ESMOnly(esm_feat[N,1280]) MLP; ignores all structural kwargs
     esm_hidden: int = 512               # ESMOnly MLP width
@@ -1215,79 +1097,19 @@ class WandbCfg:
 
 
 @dataclass
-class DGCfg:
-    """Graph-level dG head fine-tuning on AbRank paired affinity (margin ranking)."""
-    init_ckpt: str = "runs/v5_all_best.pt"   # backbone init (no-metalearn EGNN)
-    margin: float = 1.0                       # MarginRankingLoss margin (score scale)
-    aux_huber_weight: float = 0.5             # weight of auxiliary Huber on (dG_a-dG_b) vs Delta_log(KD); 0 = pure ranking
-    huber_delta: float = 1.0                  # Huber delta (log10-KD units) where it switches L2->L1
-    lr: float = 1e-4                          # full fine-tune LR
-    weight_decay: float = 1e-4
-    epochs: int = 30
-    batch_pairs: int = 16                     # pairs per batch (2x graphs)
-    patience: int = 8
-    pool: str = "attn"                        # node->graph dG pooling: {"attn","sum","mean"}
-    att_dim: int = 64                         # attention-pool hidden dim (pool="attn")
-    freeze_backbone: bool = False             # True -> no grad to v5 EGNN encoder (head-only)
-    same_antigen_only: bool = False           # train only on same-antigen pairs (Agname1==Agname2)
-    use_esm: bool = False                     # attach per-node ESM2 feats (use with an esmsm backbone)
-    seed: int = 0
-    num_workers: int = 4
-    max_pairs: int = 0                        # >0: cap train pairs (smoke)
-
-
-@dataclass
-class DPOCfg:
-    """Direct Preference Optimization (Rafailov et al. 2023) on the residue ddG head.
-    The policy and the frozen reference are BOTH the v5 ddG model; preference pairs are
-    formed WITHIN a residue (same graph node) between two target AAs whose DMS class
-    differs (lower class = more stabilizing = preferred). Because both completions share
-    the same prompt (node), the policy's per-residue partition function cancels, so the
-    implicit reward reduces to a per-AA score difference. Eval/held-out is antigen-cluster
-    grouped (group_kfold_by_cluster), identical to the metalearn_*_ag CV protocol."""
-    init_ckpt: str = "runs/v5_all_best.pt"  # v5 backbone = policy init AND frozen reference
-    beta: float = 0.1                        # DPO KL strength (implicit-reward temperature)
-    lr: float = 1e-5                         # small LR -> policy stays near the reference
-    weight_decay: float = 0.0
-    epochs: int = 50
-    patience: int = 12
-    freeze_backbone: bool = False            # True -> train head only (EGNN encoder frozen)
-    # preference-pair construction:
-    #   within_antibody -> pairs span DIFFERENT mutations of the SAME antibody, ordered by
-    #     continuous DMS ddG (gap >= ddg_gap). Directly optimizes WITHIN-ANTIBODY ranking
-    #     (== the per-antibody Spearman we care about).
-    #   within_residue  -> pairs are two target AAs at the SAME residue, ordered by dms_class
-    #     (gap >= class_gap). Optimizes within-position AA discrimination only.
-    pair_mode: str = "within_antibody"       # {"within_antibody","within_residue"}
-    ddg_gap: float = 1.0                     # (within_antibody) min |ddG| gap (kcal/mol) for a pair
-    class_gap: int = 1                       # (within_residue) min dms_class gap (1 or 2) for a pair
-    batch_cids: int = 4                      # accumulate DPO loss over this many complexes / step
-    max_pairs_per_cid: int = 2000            # per-complex candidate pairs sampled each epoch
-    score: str = "stab_minus_destab"         # per-AA preference score from the 3-class head
-    sel_metric: str = "mean_ab_spearman"     # checkpoint selection: {"mean_ab_spearman","pooled_spearman"}
-    select_on: str = "test"                  # selection set: {"val","test"(held-out)}
-    cv_folds: int = 5                        # antigen-cluster grouped held-out folds (0 = no held-out)
-    cv_fold: int = 0                         # held-out TEST fold index (--set dpo.cv_fold=$f)
-    seed: int = 0
-
-
-@dataclass
 class Config:
     data: DataCfg = field(default_factory=DataCfg)
     model: ModelCfg = field(default_factory=ModelCfg)
     train: TrainCfg = field(default_factory=TrainCfg)
     eval: EvalCfg = field(default_factory=EvalCfg)
     wandb: WandbCfg = field(default_factory=WandbCfg)
-    dg: DGCfg = field(default_factory=DGCfg)
-    dpo: DPOCfg = field(default_factory=DPOCfg)
 
 
 _ENUMS = {
     "data.mutation_mode": {"ala", "all"},
     "data.train_source": {"foldx", "skempi", "dms", "dms+skempi", "dms+ddgsrc", "ddgsrc"},
     "data.ddgsrc_interactions": {"all", "abag_tcr"},
-    "data.test_source": {"dms", "sbe"},
-    "data.label_mode": {"ord3", "bin0", "ord3dms", "reg", "distribution"},
+    "data.label_mode": {"ord3", "ord3dms", "reg", "distribution"},
     "data.bin_scheme": {"uniform", "nu24", "nu15"},
     "data.label_source": {"foldx", "baddg", "promptddg", "modelpred", "modelpred_self",
                           "selfdistill", "foldx+gp",
@@ -1299,7 +1121,6 @@ _ENUMS = {
     "train.ranking_loss_type": {"listmle", "listnet"},
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "auroc_stab", "mean_auroc",
                             "spearman", "enrich"},
-    "model.ab_plm_model": {"", "antiberty", "ablang1", "ablang2", "igbert", "igt5"},
     "train.meta_weight_unit": {"complex", "entry"},
     "train.meta_val_source": {"dms", "skempi", "dms+skempi"},
     "train.meta_weight_mode": {"l2rw", "softmax"},
@@ -1309,11 +1130,6 @@ _ENUMS = {
     "model.atom_pool": {"attn", "mean"},
     "model.crowd_transform": {"S", "B", "SB"},
     "model.dg_pool": {"attn", "sum", "mean"},
-    "dg.pool": {"attn", "sum", "mean"},
-    "dpo.select_on": {"val", "test"},
-    "dpo.score": {"stab_minus_destab", "neg_expected_class"},
-    "dpo.pair_mode": {"within_antibody", "within_residue"},
-    "dpo.sel_metric": {"mean_ab_spearman", "pooled_spearman"},
     "eval.split": {"val", "test", "both"},
     "wandb.mode": {"online", "offline", "disabled"},
 }
@@ -1342,8 +1158,6 @@ def load_config(path=None) -> "Config":
         train=_build_section(TrainCfg, raw.get("train", {})),
         eval=_build_section(EvalCfg, raw.get("eval", {})),
         wandb=_build_section(WandbCfg, raw.get("wandb", {})),
-        dg=_build_section(DGCfg, raw.get("dg", {})),
-        dpo=_build_section(DPOCfg, raw.get("dpo", {})),
     )
     _validate(cfg)
     return cfg

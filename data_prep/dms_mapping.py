@@ -154,34 +154,31 @@ def cdr_offsets(rows, vh: str, vl: str, search: int = 12) -> dict:
     return out
 
 
-_BIN = False              # bin0 mode (set from --binary): stab/destab at ΔΔG=0, no neutral
 _DMS_THRESH = False       # ord3dms mode (set from --dms-thresh): 3-class at DMS cutoffs (0/1.0)
 _REG = False              # reg mode (set from --reg): store continuous ΔΔG, drop non_binding
 
 
 def _ddg_class(ddg: float) -> int:
-    """ΔΔG -> class using the active mode's thresholds (bin0, ord3dms, or default ord3)."""
+    """ΔΔG -> class using the active mode's thresholds (ord3dms, or default ord3)."""
     if _DMS_THRESH:
         return C.ddg_to_class(ddg, lo=C.DDG_LO_DMS, hi=C.DDG_HI_DMS)
-    return C.ddg_to_class(ddg, binary=_BIN)
+    return C.ddg_to_class(ddg)
 
 
 def to_class(status: str, rel: float | None):
     """DMS row -> class or None (drop). non_binding -> most-destabilizing class."""
     if status == "non_binding":
-        return 1 if _BIN else 2
+        return 2
     if status == "measured" and rel is not None and rel > 0:
         return _ddg_class(-C.RT * math.log(rel))
     return None
 
 
 def main() -> int:
-    global _BIN, _DMS_THRESH, _REG
+    global _DMS_THRESH, _REG
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", help="restrict to one antibody_dir")
     ap.add_argument("--verbose", action="store_true")
-    ap.add_argument("--binary", action="store_true",
-                    help="bin0 labels (stab if ΔΔG<0 else destab) -> BIN_DMS_LABELS_JSON")
     ap.add_argument("--dms-thresh", action="store_true",
                     help="ord3dms labels: 3-class at DMS cutoffs (stab<0, neutral[0,1), "
                          "destab>=1) -> ORD3DMS_DMS_LABELS_JSON")
@@ -189,9 +186,8 @@ def main() -> int:
                     help="regression labels: store continuous ΔΔG (measured only, "
                          "non_binding dropped) -> REG_DMS_LABELS_JSON")
     a = ap.parse_args()
-    if sum([a.binary, a.dms_thresh, a.reg]) > 1:
-        raise SystemExit("[dms] choose at most one of --binary / --dms-thresh / --reg")
-    _BIN = a.binary
+    if a.dms_thresh and a.reg:
+        raise SystemExit("[dms] choose at most one of --dms-thresh / --reg")
     _DMS_THRESH = a.dms_thresh
     _REG = a.reg
     C.ensure_dirs()
@@ -288,7 +284,7 @@ def main() -> int:
                 if ddg is not None:
                     cls = _ddg_class(ddg)
                 elif e["nb"]:
-                    cls = 1 if _BIN else 2
+                    cls = 2
                 else:
                     continue
             entry = {"cid": cid, "antibody": ab, "node_idx": node,
@@ -311,8 +307,7 @@ def main() -> int:
                   f"struct_mismatch={stats['struct_mismatch']})  dist={cdist}")
 
     out = {"labels": labels, "summary": summary}
-    outp = (C.BIN_DMS_LABELS_JSON if _BIN
-            else C.ORD3DMS_DMS_LABELS_JSON if _DMS_THRESH
+    outp = (C.ORD3DMS_DMS_LABELS_JSON if _DMS_THRESH
             else C.REG_DMS_LABELS_JSON if _REG
             else C.DMS_LABELS_JSON)
     outp.write_text(json.dumps(out, indent=2))
@@ -321,10 +316,7 @@ def main() -> int:
         tot[x["dms_class"]] += 1
     n = len(labels)
     print(f"\n[dms] antibodies mapped: {len(summary)}  total node-labels: {n}")
-    if n and _BIN:
-        print(f"[dms] class dist (bin0)  stab {tot[0]} ({100*tot[0]/n:.1f}%)  "
-              f"destab {tot[1]} ({100*tot[1]/n:.1f}%)")
-    elif n:
+    if n:
         print(f"[dms] class dist  stab {tot[0]} ({100*tot[0]/n:.1f}%)  "
               f"neutral {tot[1]} ({100*tot[1]/n:.1f}%)  "
               f"destab {tot[2]} ({100*tot[2]/n:.1f}%)")
