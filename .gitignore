@@ -60,7 +60,15 @@ scripts/
 # inputs/  = built complex PDBs + rde shards (regen by lib/build_extra_pdb)
 # per_model/, summary/, predictions.csv = regen by predict_*.py / summarize.py / assemble.py
 /bench/
+/bench_v2/
 # leakage: keep the small documented leak_matrix.json, drop fastas/clusters/tmp
 /bench/leakage/*
 !/bench/leakage/leak_matrix.json
+
+# iu/ = ESMFold2 antibody export tarballs copied from cssb-master3:/home/iu/proteina/export_psh (13G)
+/iu/
+
+# team-ab/ = PD-L1 de-novo design deliverables handed to the wet-lab team (1.7G of per-design
+# outputs, figures and pymol sessions; no source). Regenerable from the design pipeline.
+/team-ab/
 
