@@ -69,7 +69,8 @@ class PairformerEpi(nn.Module):
             if _k == "pair_source" and str(_v) == "dist":      # DCI pair-feature arm (archived 2026-07-26);
                 continue                                      # "dist" == the default distance-map path
             raise TypeError(f"PairformerEpi: unsupported ckpt kwarg {_k}={_v!r} -- it belongs to an "
-                            f"experimental arm that was removed; see archive/cleanup_20260726/")
+                            f"experimental arm that was removed 2026-07-26 (the DCI pair-feature "
+                            f"family). The checkpoint predates the current head; retrain it.")
         kw = dict(egnn_kwargs)
         kw["n_classes"] = n_bins                              # single head emits the nu15 distribution
         self.egnn = build_model(kw)                           # frozen EGNN backbone + single head

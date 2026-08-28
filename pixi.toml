@@ -33,6 +33,7 @@ pydantic = "*"           # Pairformer.Config BaseModel
 jaxtyping = "*"          # team_gm.typecheck shape annotations
 beartype = "*"           # team_gm.typecheck runtime checker
 wandb = "*"              # experiment tracking
+python-pptx = ">=1.0.2,<2"
 
 [tasks]
 # All of these must be launched THROUGH SLURM, e.g.:

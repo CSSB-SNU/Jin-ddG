@@ -1,15 +1,23 @@
 #!/usr/bin/env python3
 """Backbone-aligned CV split of the pooled epistasis labels, for the current default backbone.
 
-Folds are aligned to the fbpp_ifbu_noesm_cv "default model" backbone folds: each epistasis held-out
-fold has a MATCHING backbone (fbpp_ifbu_noesm_cv_f{f}) that ALSO held those antigens out (leak-free
-at the backbone level, not just the head). The backbone held-out sets are read from
-runs/fbpp_ifbu_noesm_cv_f{0..4}.log (the 'held-out TEST (N): [...]' line). f4 holds out none of our
-antibody cids, so this yields 4 folds. HER2 splits naturally (Pertuzumab 6oge_BC_A -> bb-fold 0,
-Trastuzumab 6oge_DE_A -> bb-fold 1) — a pre-existing antigen-level split we keep as-is.
+Folds are aligned to the DEFAULT single-mut backbone's own 5-fold: each epistasis held-out fold has a
+MATCHING backbone fold that ALSO held those antigens out (leak-free at the backbone level, not just
+the head). The backbone held-out sets are read from that lineage's own train.log
+(the 'held-out TEST (N): [...]' line) -- same parse as analysis/ensemble_oof.heldout().
 
-Each fold records `backbone_fold` and `backbone_glob` (runs/fbpp_ifbu_noesm_cv_f{f}_*/best.pt) so the
-trainer can pick the matching backbone with --backbone match.
+Backbone lineage = BACKBONE_GLOB below. It was `runs/fbpp_ifbu_noesm_cv_f{f}.log` until 2026-08-14;
+those logs no longer exist on disk, and the live default is l2rwsr_l3, so it now points at the
+agseq40 (antigen-seqid-40% split) run tree.
+
+Fold count = the number of backbone folds that hold >=1 antibody cid. Under the OLD split that was 4
+(f4 held none) and HER2 split across two folds; under the agseq40 split all 5 backbone folds hold at
+least one epistasis antibody, so this yields **k=5** and the mapping is the IDENTITY
+(cid_fold == cid_backbone_fold) -- which is what lets the ε-head launchers pair `--fold $f` with
+`l2rwsr_*_cv_f{f}_*` directly.
+
+Each fold records `backbone_fold` and `backbone_glob` so the trainer can pick the matching backbone
+with --backbone match.
 
 SKEMPI multiple (src=="skempi_multi") is a TRAIN-ONLY auxiliary: it never defines a held-out fold
 (the default backbone never trained on SKEMPI, so there is no backbone-aligned SKEMPI held-out). Each
@@ -26,9 +34,11 @@ FULL landscape is the test. (The trainer's --all-nmut overrides this at train ti
 from __future__ import annotations
 import argparse
 import ast
+import glob
 import json
 import re
 from collections import Counter, defaultdict
+from pathlib import Path
 
 import config as C
 
@@ -36,17 +46,36 @@ ADALI_AB = "ABC108_Adalimumab"
 ADALI_TRAIN_NMUT = {2, 3, 4}
 LABELS = C.CACHE_DIR / "epistasis_labels.json"
 OUT = C.CACHE_DIR / "epistasis_cv_bb_folds.json"
+# Backbone lineage whose per-fold held-out sets define these folds. `{f}` = backbone fold index.
+# Must be the SAME lineage analysis/ensemble_oof.MODELS["default_nu15"] points at, so it follows the
+# generation. Only the held-out cid LIST is read from these runs (see backbone_heldout), and that is
+# a property of the agseq40 SPLIT, not of the graphs -- verified 2026-08-28: the base and ctx6
+# lineages print byte-identical "held-out TEST" lines for all 5 folds. Reading it from the live
+# generation anyway, because the base generation's runs/agseq40/ has been deleted.
+BACKBONE_RUN_GLOB = ("runs/ctx6/l2rwsr_default_nu15_cv_f{f}_*" if C.GRAPH_NS == "_ctx6"
+                     else "runs/agseq40/l2rwsr_l3_cv_f{f}_*")
+BACKBONE_NAME = "l2rwsr_default_nu15_cv" if C.GRAPH_NS == "_ctx6" else "l2rwsr_l3_cv"
 
 
 def in_train(v) -> bool:
     return not (v["ab"] == ADALI_AB and v["n_mut"] not in ADALI_TRAIN_NMUT)
 
 
+def backbone_run_dir(f: int) -> str:
+    """Newest run directory of the backbone lineage for fold f."""
+    hits = sorted(glob.glob(str(C.HERE / BACKBONE_RUN_GLOB.format(f=f))))
+    if not hits:
+        raise FileNotFoundError(
+            f"no backbone run dir for fold {f}: {C.HERE / BACKBONE_RUN_GLOB.format(f=f)} "
+            "(train the default single-mut model first)")
+    return hits[-1]
+
+
 def backbone_heldout() -> dict[int, list[str]]:
-    """{fbpp_ifbu_noesm_cv fold -> held-out TEST cids}, parsed from runs/fbpp_ifbu_noesm_cv_f{f}.log."""
+    """{backbone fold -> held-out TEST cids}, parsed from that fold's train.log."""
     out = {}
     for f in range(5):
-        log = C.RUNS_DIR / f"fbpp_ifbu_noesm_cv_f{f}.log"
+        log = Path(backbone_run_dir(f)) / "train.log"
         cids = None
         for line in log.read_text().splitlines():
             m = re.search(r"held-out TEST \(\d+\): (\[.*\])", line)
@@ -95,7 +124,7 @@ def main() -> int:
     cid_bb = {c: f for f, hc in bb.items() for c in hc}
     missing = [c for c in cids if c not in cid_bb]
     if missing:
-        raise RuntimeError(f"antibody cids not held out by any fbpp_ifbu_noesm_cv fold: {missing}")
+        raise RuntimeError(f"antibody cids not held out by any {BACKBONE_NAME} fold: {missing}")
     present = sorted({cid_bb[c] for c in cids})         # fbpp folds that hold >=1 antibody cid
     bb_to_idx = {bbf: i for i, bbf in enumerate(present)}
     cid_fold = {c: bb_to_idx[cid_bb[c]] for c in cids}
@@ -118,7 +147,7 @@ def main() -> int:
         n_skempi_train = sum(1 for c in skempi_cids if skempi_pdb[c] not in excl_pdbs)
         folds.append({
             "fold": i, "backbone_fold": bbf,
-            "backbone_glob": str(C.RUNS_DIR / f"fbpp_ifbu_noesm_cv_f{bbf}_*/best.pt"),
+            "backbone_glob": str(C.HERE / (BACKBONE_RUN_GLOB.format(f=bbf) + "/best.pt")),
             "test_cids": sorted(tc), "test_antigens": held_antigens,
             "n_test": len(test_vars), "n_test_binders": sum(v["binding"] for v in test_vars),
             "n_train": len(train_vars), "n_train_binders": sum(v["binding"] for v in train_vars),
@@ -128,7 +157,8 @@ def main() -> int:
         })
 
     out = {"k": len(present), "mode": "backbone_aligned",
-           "group_unit": "fbpp_ifbu_noesm_cv backbone held-out folds (matching leak-free backbone per fold)",
+           "group_unit": f"{BACKBONE_NAME} backbone held-out folds (matching leak-free backbone per fold)",
+           "backbone_run_glob": BACKBONE_RUN_GLOB,
            "adali_train_filter_nmut": sorted(ADALI_TRAIN_NMUT), "antigen_of": antigen_of,
            "cid_fold": cid_fold, "cid_backbone_fold": {c: cid_bb[c] for c in cids},
            "n_skempi_complexes": n_skempi_total, "n_skempi_variants": len(skempi),
@@ -146,7 +176,7 @@ def main() -> int:
     print(hdr); print("-" * (len(hdr) - 1))
     for fo in folds:
         print(f"{fo['fold']:>4}  {','.join(fo['test_antigens']):24s}"
-              f"{'fbpp_ifbu_noesm_cv_f'+str(fo['backbone_fold']):>22}"
+              f"{BACKBONE_NAME+'_f'+str(fo['backbone_fold']):>22}"
               f"{fo['n_test']:>7}{fo['n_train']:>8}{fo['n_skempi_complexes_train']:>10}")
         if fo["skempi_train_exclude_pdbs"]:
             print(f"       skempi-excluded PDBs: {fo['skempi_train_exclude_pdbs']}")

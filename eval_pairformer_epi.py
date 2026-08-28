@@ -182,6 +182,96 @@ def evaluate(model: PairformerEpi, device, only_cids: set | None = None,
     return res
 
 
+@torch.no_grad()
+def evaluate_generic(model: PairformerEpi, device, labels: dict, loader, max_l: int = 0,
+                     unit: str = "complex", verbose: bool = False) -> dict:
+    """evaluate() for a NON-DMS label set (e.g. SKEMPI), grouped by complex instead of antibody.
+
+      labels : {cid: [(nodes[list], aas[list], ddg_exp)]}   -- n_mut>=2, already node-mapped
+      loader : cid -> (d, b, cb) or None                    -- e.g. the trainer's load_skempi_complex
+
+    Returns the SAME keys as evaluate() so the training loop's selection code is unchanged:
+    'double' = n_mut==2, 'multi' = n_mut>=3, 'all' = both combined WITHIN a complex then averaged
+    over complexes. The per-unit dicts are keyed by cid."""
+    model.eval()
+    d_mo_pool, d_ad_pool, d_e_pool = [], [], []
+    m_mo_pool, m_ad_pool, m_e_pool = [], [], []
+    d_mo_u, d_ad_u = defaultdict(lambda: ([], [])), defaultdict(lambda: ([], []))
+    m_mo_u, m_ad_u = defaultdict(lambda: ([], [])), defaultdict(lambda: ([], []))
+    n_skip = 0
+
+    for cid in sorted(labels):
+        try:
+            got = loader(cid)
+        except Exception:  # noqa: BLE001
+            got = None
+        if got is None:
+            n_skip += 1
+            continue
+        d, b, cb = got
+        L = int(b["num_nodes"])
+        if max_l and L > max_l:
+            n_skip += 1
+            continue
+        h, s = model.encode_single(b)
+        z = model.pair_reps(h, d, b["aa_idx"], b["side"], device)
+        wt = b["aa_idx"]
+        for kind, sel in (("double", lambda n: n == 2), ("multi", lambda n: n >= 3)):
+            combos, ddgs = [], []
+            for nodes, aas, ddg in labels[cid]:
+                if not sel(len(nodes)):
+                    continue
+                if not (all(0 <= n < L for n in nodes) and all(0 <= x < N_AA for x in aas)):
+                    continue
+                combos.append((list(nodes), list(aas))); ddgs.append(float(ddg))
+            if not combos:
+                continue
+            arr, _ = build_combo_arrays(combos, 0, device)
+            mo = model.composed_ddg(s, z, wt, cb, arr).cpu().numpy()
+            ad = _additive(s, arr).cpu().numpy()
+            mp, ap_, ep = ((d_mo_pool, d_ad_pool, d_e_pool) if kind == "double"
+                           else (m_mo_pool, m_ad_pool, m_e_pool))
+            mu, au = (d_mo_u, d_ad_u) if kind == "double" else (m_mo_u, m_ad_u)
+            for ddg, pv, av in zip(ddgs, mo, ad):
+                mp.append(float(pv)); ap_.append(float(av)); ep.append(ddg)
+                mu[cid][0].append(float(pv)); mu[cid][1].append(ddg)
+                au[cid][0].append(float(av)); au[cid][1].append(ddg)
+
+    d_avg, d_nu = _avg_ab(d_mo_u); da_avg, _ = _avg_ab(d_ad_u)
+    m_avg, m_nu = _avg_ab(m_mo_u); ma_avg, _ = _avg_ab(m_ad_u)
+    a_mo_u = defaultdict(lambda: ([], [])); a_ad_u = defaultdict(lambda: ([], []))
+    for u, (pp, ee) in list(d_mo_u.items()) + list(m_mo_u.items()):
+        a_mo_u[u][0].extend(pp); a_mo_u[u][1].extend(ee)
+    for u, (pp, ee) in list(d_ad_u.items()) + list(m_ad_u.items()):
+        a_ad_u[u][0].extend(pp); a_ad_u[u][1].extend(ee)
+    a_avg, a_nu = _avg_ab(a_mo_u); aa_avg, _ = _avg_ab(a_ad_u)
+    all_u_rho = {u: _rho(pp, ee) for u, (pp, ee) in sorted(a_mo_u.items()) if len(pp) > 2}
+    all_u_rho = {u: r for u, r in all_u_rho.items() if r == r}
+    all_u_add = {u: _rho(pp, ee) for u, (pp, ee) in sorted(a_ad_u.items()) if len(pp) > 2}
+    all_u_add = {u: r for u, r in all_u_add.items() if r == r}
+    res = {
+        "double_avg": d_avg, "double_pooled": _rho(d_mo_pool, d_e_pool),
+        "double_add_avg": da_avg, "double_add_pooled": _rho(d_ad_pool, d_e_pool),
+        "double_n": len(d_e_pool), "double_nab": d_nu,
+        "multi_avg": m_avg, "multi_pooled": _rho(m_mo_pool, m_e_pool),
+        "multi_add_avg": ma_avg, "multi_add_pooled": _rho(m_ad_pool, m_e_pool),
+        "multi_n": len(m_e_pool), "multi_nab": m_nu, "n_skip_cid": n_skip,
+        "all_avg": a_avg, "all_add_avg": aa_avg, "all_nab": a_nu,
+        "all_pooled": _rho(d_mo_pool + m_mo_pool, d_e_pool + m_e_pool),
+        "all_add_pooled": _rho(d_ad_pool + m_ad_pool, d_e_pool + m_e_pool),
+        "all_ab_rho": all_u_rho, "all_ab_add": all_u_add,
+    }
+    if verbose:
+        print(f"[eval:{unit}] DOUBLE avg ρ {res['double_avg']:.4f} (add {res['double_add_avg']:.4f}) "
+              f"pooled {res['double_pooled']:.4f} (add {res['double_add_pooled']:.4f}) n={res['double_n']}")
+        print(f"[eval:{unit}] MULTI  avg ρ {res['multi_avg']:.4f} (add {res['multi_add_avg']:.4f}) "
+              f"pooled {res['multi_pooled']:.4f} (add {res['multi_add_pooled']:.4f}) n={res['multi_n']}")
+        print(f"[eval:{unit}] ALL avg ρ {res['all_avg']:.4f} (add {res['all_add_avg']:.4f}) "
+              f"pooled {res['all_pooled']:.4f} (add {res['all_add_pooled']:.4f}) "
+              f"{a_nu} {unit}s | skipped {n_skip}")
+    return res
+
+
 def load_model(ckpt: str, device):
     ck = torch.load(ckpt, map_location=device, weights_only=False)
     model = PairformerEpi(**ck["model_kwargs"]).to(device)

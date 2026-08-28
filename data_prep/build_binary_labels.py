@@ -45,7 +45,12 @@ def relabel_foldx_reg() -> None:
         per_cid = sat.get(cid, {})
         y = np.zeros((n, C.N_TARGETS), dtype=np.float32)
         mask = np.zeros((n, C.N_TARGETS), dtype=np.float32)
-        for r in range(n):                       # rebuild measured non-WT cells from sat
+        # Only the TARGET rows may carry a label. In the context-shell generation the graph also
+        # holds surrounding residues (rows >= n_core), and many of those DO have FoldX saturation
+        # entries -- labelling them would silently turn context back into training targets, which
+        # is the exact thing that generation exists to prevent.
+        n_lab = int(d.get("n_core", n))
+        for r in range(n_lab):                   # rebuild measured non-WT cells from sat
             wt_i = C.aa_to_idx(aas[r])           # (matches prepare_graphs / relabel_foldx)
             for aa, ddg in per_cid.get((chains[r], lss[r]), {}).items():
                 if aa == wt_i:

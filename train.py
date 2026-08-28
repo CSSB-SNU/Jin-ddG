@@ -176,6 +176,37 @@ def group_kfold_by_cluster(cid2cluster: dict[str, str], k: int) -> dict[str, int
     return out
 
 
+def _keep_dms_clusters(cids: list[str], dac: dict[str, str], keep_csv: str,
+                       holdout_cids: list[str], where: str) -> list[str]:
+    """EXPERIMENTAL-DMS data-size ablation (train.dms_keep_clusters): shrink a list of DMS cids to
+    the antigen clusters named in `keep_csv`. Called at BOTH sites that consume real DMS ddG -- the
+    train_source=dms finetune set and the L2RW meta-val probe -- so ONE knob shrinks either recipe
+    identically and the two are comparable arm-for-arm.
+
+    Fails loud on an unknown cluster id, on a cluster that belongs to THIS fold's held-out set (that
+    would be a leak), and on an empty result. A silently-ignored knob is the dangerous failure here:
+    it produces a FULL-data run filed under an ablation name, and exits 0."""
+    keep = [s for s in keep_csv.split(",") if s]
+    if not keep:
+        raise ValueError("train.dms_keep_clusters is set but parses to an empty list")
+    unknown = sorted({c for c in keep if c not in set(dac.values())})
+    if unknown:
+        raise ValueError(f"train.dms_keep_clusters: unknown antigen cluster(s) {unknown} -- not a "
+                         f"value of {C.DMS_ANTIGEN_CLUSTER_JSON}")
+    held = {dac[c] for c in holdout_cids if c in dac}
+    leaked = sorted(set(keep) & held)
+    if leaked:
+        raise ValueError(f"train.dms_keep_clusters: cluster(s) {leaked} are HELD-OUT for this fold "
+                         f"-- keeping them would leak the test set")
+    out = [c for c in cids if dac.get(c) in set(keep)]
+    if not out:
+        raise ValueError(f"train.dms_keep_clusters left an EMPTY {where} set ({len(keep)} clusters "
+                         f"kept, none of them among the {len(cids)} candidates)")
+    print(f"[train] DMS CLUSTER ABLATION ({where}): keep {len(keep)} clusters -> "
+          f"{len(out)}/{len(cids)} complexes: {sorted(out)}", flush=True)
+    return out
+
+
 # --------------------------------------------------------------------------- #
 # Graph-level dG head = scalar score trained by margin ranking on cross-cluster pairs.
 # Pairs are formed between (ab,ag) groups (one representative per group per epoch) that
@@ -362,8 +393,14 @@ def main() -> int:
     sys.stdout = _Tee(sys.__stdout__, _logf)
     sys.stderr = _Tee(sys.__stderr__, _logf)
     cfg_dict = C.config_to_dict(cfg)
+    # Which GRAPH GENERATION this run was trained on (env MLGRAPH_NS; see config.py). It is not a
+    # config field -- it selects the cache directories at import time -- so record it explicitly:
+    # a checkpoint is only meaningful on the generation it saw, and the init_ckpt check below
+    # refuses to warm-start across generations.
+    cfg_dict["graph_ns"] = C.GRAPH_NS
     (run_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2))
-    print(f"[train] run dir: {run_dir}  | mutation_mode={mode}", flush=True)
+    print(f"[train] run dir: {run_dir}  | mutation_mode={mode} | "
+          f"graph_ns={C.GRAPH_NS or '(base)'} | graphs={C.GRAPH_CACHE}", flush=True)
 
     split = json.loads(C.SPLIT_JSON.read_text())
     # TRAIN source: "foldx" (default, FoldX graphs from split.json) or "skempi"
@@ -504,6 +541,16 @@ def main() -> int:
                                 f"{C.DMS_REG_GRAPH_CACHE} (run data_prep.build_dms_reg_labels)")
     if train_source == "dms" and cfg.train.cv_folds <= 0:
         raise ValueError("train_source=dms requires cv_folds>0 (DMS finetune is leak-free OOF only)")
+    if cfg.train.dms_keep_clusters:                # EXPERIMENTAL-DMS data-size ablation
+        if cfg.train.cv_folds <= 0:
+            raise ValueError("train.dms_keep_clusters requires cv_folds>0 -- the held-out clusters "
+                             "it must refuse to keep only exist under antigen-cluster CV")
+        if train_source not in ("foldx", "dms"):
+            raise NotImplementedError(
+                f"train.dms_keep_clusters is wired for train_source in {{foldx, dms}} only (the "
+                f"L2RW meta-val probe and the DMS finetune set); got {train_source!r}, whose DMS "
+                f"subset is built in its own branch -- the knob would shrink only part of the "
+                f"experimental data and the run would still exit 0")
     if use_sgn and not (reg_mode and cfg.model.use_sgn_head and not cfg.train.use_metalearn):
         raise ValueError("train.use_sgn requires data.label_mode=reg + model.use_sgn_head=true + "
                          "train.use_metalearn=false (SGN and L2RW reweighting are mutually exclusive)")
@@ -581,6 +628,9 @@ def main() -> int:
                                        cfg.train.cv_folds)
         kf = cfg.train.cv_fold % cfg.train.cv_folds
         train_cids = [c for c in all_dms if folds[c] != kf]
+        if cfg.train.dms_keep_clusters:            # data-size ablation: shrink the FT TRAIN set
+            train_cids = _keep_dms_clusters(train_cids, _dac, cfg.train.dms_keep_clusters,
+                                            [c for c in all_dms if folds[c] == kf], "dms-train")
         train_cache_dir = C.DMS_REG_GRAPH_CACHE
         print(f"[train] TRAIN source = DMS finetune (CV {cfg.train.cv_folds}-fold, held-out fold {kf} "
               f"excluded): {len(train_cids)} train complexes from {train_cache_dir}", flush=True)
@@ -1066,6 +1116,20 @@ def main() -> int:
     # Fine-tune init: load weights from a prior best.pt (e.g. the full-data esm_noml base).
     # Requires identical architecture (same model_kwargs); load fails loud on mismatch.
     if cfg.train.init_ckpt:
+        # A warm start only transfers if the base saw the SAME graph generation: the context-shell
+        # graphs change every node's neighbourhood (and so its in-degree normalisation), so a
+        # base trained on the other generation is a silently worse init, not an error torch
+        # would catch. The generation is recorded next to the ckpt by the block above.
+        _ic = Path(cfg.train.init_ckpt).resolve().parent / "config.json"
+        _base_ns = (json.loads(_ic.read_text()).get("graph_ns", "") if _ic.exists() else None)
+        if _base_ns is not None and _base_ns != C.GRAPH_NS:
+            raise ValueError(
+                f"init_ckpt graph generation mismatch: base was trained with graph_ns="
+                f"{_base_ns!r} ({_ic}), this run has MLGRAPH_NS={C.GRAPH_NS!r}. Warm-start from a "
+                f"base built on the same generation, or clear train.init_ckpt.")
+        if _base_ns is None:
+            print(f"[train] WARNING: {_ic} absent -- cannot verify the init_ckpt graph "
+                  f"generation matches MLGRAPH_NS={C.GRAPH_NS!r}", flush=True)
         ck = torch.load(cfg.train.init_ckpt, map_location=device, weights_only=False)
         prev_kw = ck.get("model_kwargs", {})
         if cfg.train.freeze_encoder or cfg.model.use_lora or cfg.train.init_ckpt_partial:
@@ -1339,6 +1403,14 @@ def main() -> int:
         print(f"[train] HELD-OUT test ({len(holdout_cids)} complexes, excluded from "
               f"meta-loop & selection): {holdout_cids}", flush=True)
         print(f"[train] meta/selection DMS complexes: {len(meta_cids)}", flush=True)
+
+    # EXPERIMENTAL-DMS data-size ablation: shrink the L2RW meta-val PROBE (and, with it, the val
+    # metrics -- so history's val_* reflects only the data this arm actually has, which is what the
+    # "honest" epoch-selection protocol reads). select_on=test means the champion checkpoints are
+    # unaffected, so this isolates the reweighting signal.
+    if cfg.train.dms_keep_clusters:
+        meta_cids = _keep_dms_clusters(meta_cids, dms_antigen_cluster,
+                                       cfg.train.dms_keep_clusters, holdout_cids, "meta-val")
 
     # Held-out TEST set (watched each epoch) = the antigen-cluster CV holdout fold, scored
     # against DMS by_cid.
@@ -1858,7 +1930,14 @@ def main() -> int:
             rec.update(val_macro_f1=vm["macro_f1"], val_acc=vm["accuracy"],
                        val_auroc_destab=ad, val_auroc_stab=asb, val_spearman=vm.get("spearman"),
                        val_enrich=vm.get("enrich_ef10"), val_enrich_n=vm.get("enrich_n_targets"),
-                       val_ef10_05=vm.get("enrich_ef10_05"), val_ef10_10=vm.get("enrich_ef10_10"))
+                       val_ef10_05=vm.get("enrich_ef10_05"), val_ef10_10=vm.get("enrich_ef10_10"),
+                       # PER-ANTIBODY values, not just their means: with these in history.json a
+                       # leak-free OOF epoch curve (avg per-ab Spearman + per-ab EF, pooled over the
+                       # 5 folds) is a pure post-hoc read of the logs -- no per-epoch checkpoints and
+                       # no second forward pass. `val_*` is the reduced meta-val the arm actually
+                       # owns, so it also supplies the honest (own-data) epoch-selection protocol.
+                       val_avg_spearman=vm.get("avg_spearman"),
+                       val_per_ab_spearman=vm.get("per_ab_spearman"))
             if test_cids:                          # leak-free held-out TEST, watched each epoch
                 hm = evaluate(eval_model, test_cids, test_by_cid, device, mode=mode,
                               source=test_eval_src, reg=reg_mode, dist=dist_lh)
@@ -1868,7 +1947,13 @@ def main() -> int:
                            test_spearman=hm.get("spearman"),
                            test_enrich=hm.get("enrich_ef10"),
                            test_ef10_05=hm.get("enrich_ef10_05"),
-                           test_ef10_10=hm.get("enrich_ef10_10"))
+                           test_ef10_10=hm.get("enrich_ef10_10"),
+                           # the held-out fold's PER-ANTIBODY values -> the OOF curve (see the
+                           # val_per_ab_spearman note above)
+                           test_avg_spearman=hm.get("avg_spearman"),
+                           test_per_ab_spearman=hm.get("per_ab_spearman"),
+                           test_ef_per_cid_05=hm.get("enrich_per_cid_05"),
+                           test_ef_per_cid_10=hm.get("enrich_per_cid_10"))
         if use_dg_head:
             # dG eval: Spearman(score, log Kd) over one rep / (ab,ag) group + pairwise
             # ranking accuracy on the matched cross-cluster pairs (re-sampled each epoch).

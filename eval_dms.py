@@ -184,10 +184,19 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     # [[judge-by-average-spearman]]. Complements the pooled m["spearman"]; nan if <2 valid antibodies.
     if per_ab_cont:
         from scipy.stats import spearmanr as _spr
-        _sps = [_spr(v["p"], v["t"]).correlation for v in per_ab_cont.values()
-                if len(v["t"]) >= 4 and np.std(v["p"]) > 0]
-        _sps = [s for s in _sps if s == s]
-        m["avg_spearman"] = float(np.mean(_sps)) if _sps else float("nan")
+        # The INDIVIDUAL values are kept too (per_ab_spearman), not just their mean: pooling folds
+        # into a leak-free OOF number and running the paired per-antibody Wilcoxon both need them,
+        # and having them in the per-epoch history means an OOF epoch curve costs no extra forward
+        # pass and no per-epoch checkpoint. Same filter/NaN handling as before, so avg_spearman is
+        # bit-identical to the previous expression.
+        _per: dict[str, float] = {}
+        for _ab, v in per_ab_cont.items():
+            if len(v["t"]) >= 4 and np.std(v["p"]) > 0:
+                _r = _spr(v["p"], v["t"]).correlation
+                if _r == _r:
+                    _per[str(_ab)] = float(_r)
+        m["per_ab_spearman"] = _per
+        m["avg_spearman"] = float(np.mean(list(_per.values()))) if _per else float("nan")
     m["cids"] = used_cids
     m["per_antibody"] = {
         ab: {"n": len(v["t"]),
@@ -202,9 +211,12 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     if dist is not None:                             # per-target MEAN stab-enrichment EF@ratio%
         # rank each target's cells by the tail-mass P[ΔΔG<T] for THAT threshold, take the top
         # ratio%, and report enrichment vs the target's base rate; mean over VALID targets.
-        def _ef_at(T: float):
+        def _ef_at(T: float) -> dict:
             lt = centers < T
-            efs = []                                  # one EF per VALID target (>=1 cell true<T)
+            # one EF per VALID target (>=1 cell true<T), KEYED BY cid: enrichment is always reported
+            # per antibody ([[enrichment-per-antibody-only]]), and keeping the individual values lets
+            # a caller pool them across folds / put them in the per-epoch history.
+            efs: dict = {}
             for c, d_ in enrich_per_cid.items():
                 ddg = np.asarray(d_["ddg"])
                 if not len(ddg):
@@ -215,18 +227,19 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
                 tail = np.asarray(d_["prob"])[:, lt].sum(1)   # P[ΔΔG < T]
                 k = max(1, int(round(len(ddg) * enrich_ratio / 100.0)))
                 order = np.argsort(-tail, kind="stable")      # most-stabilizing tail-mass first
-                efs.append(float((ddg[order][:k] < T).mean() / base))
+                efs[str(c)] = float((ddg[order][:k] < T).mean() / base)
             return efs
         # tracked EVERY epoch: EF@ratio% at the stabilizing thresholds the user watches. -0.55 is the
         # nu24/nu15 strong-stab bin-0 edge -> the class-balance comparison threshold (true ΔΔG<-0.55 =
         # bin 0; ranked by P[ΔΔG<-0.55], same hit definition across uniform/nu24/nu15 for a fair EF).
         for T, key in ((-0.5, "05"), (-1.0, "10"), (-0.55, "055")):
             efs = _ef_at(T)
-            m[f"enrich_ef10_{key}"] = float(np.mean(efs)) if efs else float("nan")
+            m[f"enrich_ef10_{key}"] = float(np.mean(list(efs.values()))) if efs else float("nan")
             m[f"enrich_n_{key}"] = len(efs)
+            m[f"enrich_per_cid_{key}"] = efs          # per-antibody EFs behind the mean
         # back-compat: enrich_ef10 = EF at the passed enrich_thresh (default -0.5, = select metric)
         ef_def = _ef_at(enrich_thresh)
-        m["enrich_ef10"] = float(np.mean(ef_def)) if ef_def else float("nan")
+        m["enrich_ef10"] = float(np.mean(list(ef_def.values()))) if ef_def else float("nan")
         m["enrich_n_targets"] = len(ef_def)
     return m
 

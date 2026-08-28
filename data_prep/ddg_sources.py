@@ -36,7 +36,7 @@ DDG_LABELS_JSON = C.CACHE_DIR / "ddg_sources_labels.json"   # pooled collection 
 
 # per-stage caches for the generic source pipeline (mirror the SKEMPI cache layout, own namespace
 # so SKEMPI graphs are never overwritten; cids are source-prefixed e.g. "abbind_1n8z_HL_A")
-SRC_GRAPH_DIR = DDG_SOURCES_DIR / "graphs"          # <cid>.pt  (SKEMPI graph schema)
+SRC_GRAPH_DIR = DDG_SOURCES_DIR / f"graphs{C.GRAPH_NS}"   # <cid>.pt  (SKEMPI graph schema)
 SRC_EXTRA_DIR = DDG_SOURCES_DIR / "extra"           # <cid>.json residue_map
 SRC_MPNN_DIR = DDG_SOURCES_DIR / "mpnn_struct"      # <cid>.pt  (N/CA/C/O + seq_map, ProteinMPNN schema)
 SRC_IF_DIR = DDG_SOURCES_DIR / "if_logits"          # <cid>.pt  (bound+unbound IF log-probs)

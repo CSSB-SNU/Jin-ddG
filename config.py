@@ -24,11 +24,30 @@ DMS_CSV = FOLDX / "data" / "dms_point_mutations.csv"
 DMS_EXP_DIR = FOLDX / "data" / "dms_exp"
 
 CACHE_DIR = Path("/public_data02/psh/affinity_cache")   # moved off /home (was HERE/"cache")
-GRAPH_CACHE = CACHE_DIR / "graphs"                  # augmented graphs (coords+feat+label+mask)
-DMS_REG_GRAPH_CACHE = CACHE_DIR / "dms_graphs_reg"  # DMS graphs w/ CONTINUOUS ΔΔG y (reg.json) for
+
+# --------------------------------------------------------------------------- #
+# GRAPH GENERATION NAMESPACE (env MLGRAPH_NS)                                   #
+# --------------------------------------------------------------------------- #
+# ""       the original generation: a graph's nodes ARE its prediction targets.
+# "_ctx6"  the context-shell generation: the SAME target nodes (identical set and
+#          identical ORDER, so every stored `node_idx` stays valid) plus, APPENDED
+#          after them, every residue within 6 A (heavy atom) of a target node.
+#          Context nodes carry y=IGNORE / mask=0, so they feed message passing but
+#          never the loss or the DMS eval -- a target residue at the edge of the
+#          graph no longer has to be predicted without its surroundings.
+# Every graph-cache constant below is suffixed, so ONE env var routes every
+# consumer (they all read C.GRAPH_CACHE / C.dms_graph_path() etc. directly).
+# if_logits / mpnn_struct are NOT suffixed: they are keyed by (chain, label_seq)
+# over the FULL structure, so one cache serves both generations.
+GRAPH_NS = os.environ.get("MLGRAPH_NS", "")
+if GRAPH_NS not in ("", "_ctx6"):
+    raise ValueError(f"MLGRAPH_NS must be '' or '_ctx6', got {GRAPH_NS!r}")
+
+GRAPH_CACHE = CACHE_DIR / f"graphs{GRAPH_NS}"       # augmented graphs (coords+feat+label+mask)
+DMS_REG_GRAPH_CACHE = CACHE_DIR / f"dms_graphs_reg{GRAPH_NS}"  # DMS graphs w/ CONTINUOUS ΔΔG y for
                                                     # FINE-TUNING the dist/reg head ON DMS under CV
                                                     # (train_source=dms; build_dms_reg_labels.py)
-DMS_GRAPH_CACHE = CACHE_DIR / "dms_graphs"          # expanded EVAL graphs for DMS complexes:
+DMS_GRAPH_CACHE = CACHE_DIR / f"dms_graphs{GRAPH_NS}"   # expanded EVAL graphs for DMS complexes:
 #   interface nodes (ab+ag) PLUS every DMS-scanned CDR residue, so the DMS eval can
 #   cover all scanned residues (not just interface). Training still uses GRAPH_CACHE.
 EXTRA_DIR = CACHE_DIR / "extra"                     # complexes built here (not in SAbDab/FoldX)
@@ -43,7 +62,7 @@ ORD3DMS_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_ord3dms.json"
 # dropped). FoldX train target is the continuous ΔΔG looked up from the saturation TSV at
 # load time (no new cache).
 REG_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_reg.json"
-REG_GRAPH_CACHE = CACHE_DIR / "graphs_reg"          # FoldX train graphs, y = CONTINUOUS ΔΔG
+REG_GRAPH_CACHE = CACHE_DIR / f"graphs_reg{GRAPH_NS}"   # FoldX train graphs, y = CONTINUOUS ΔΔG
 #   (float, baked once from the saturation TSV so reg training loads it directly -- no
 #   per-__getitem__ ΔΔG lookup / per-worker saturation reload).
 # ddgsrc single-mut fine-tune cache (train_source=dms+ddgsrc): DB ddg_sources SINGLES baked into the
@@ -57,13 +76,13 @@ DDGSRC_REG_GRAPH_CACHE = CACHE_DIR / "ddgsrc_graphs_reg"
 # BA-DDG predictions over graphs_reg's FoldX-labelled cells (built by bench.predict_ba
 # --rows foldx_reg); BADDG_GRAPH_CACHE = those baked into graphs_reg-schema graphs.
 BADDG_SAT_CSV = CACHE_DIR / "ba_ddg_foldx.csv"
-BADDG_GRAPH_CACHE = CACHE_DIR / "graphs_baddg"
+BADDG_GRAPH_CACHE = CACHE_DIR / f"graphs_baddg{GRAPH_NS}"
 # UNSUPERVISED IF-derived TEACHER caches (graphs_reg schema; same node order + FoldX mask, y replaced with
 # an RT-scaled ProteinMPNN / BA-cycle ΔΔG from the cached bound/unbound IF logits). For the 3-teacher mix
 # (label_source=foldx+proteinmpnn+bacycle): each covers BOTH SAbDab and general_protein cids (data_prep/
 # build_mpnn_bacycle_teachers.py). MPNN ΔΔG=-RT·Δlog P_bound; BA-cycle ΔΔG=-RT·(Δbound-Δunbound).
-MPNN_TEACHER_CACHE = CACHE_DIR / "graphs_mpnn"
-BACYCLE_TEACHER_CACHE = CACHE_DIR / "graphs_bacycle"
+MPNN_TEACHER_CACHE = CACHE_DIR / f"graphs_mpnn{GRAPH_NS}"
+BACYCLE_TEACHER_CACHE = CACHE_DIR / f"graphs_bacycle{GRAPH_NS}"
 # Double-mutation FoldX labels for the DoubleMutModel pair head (egnn/double_mut.py,
 # train_double_mut.py). FOLDX_DOUBLE_LABELS_JSONL = the FoldX-scored double-mutant binding ΔΔG
 # over multimut_candidates (bench/foldx_multimut.py -> build_multimut_labels.py, n_mut==2 records;
@@ -97,11 +116,11 @@ def triple_mut_path(cid: str) -> "Path":
 # bench.predict_prompt_ddg --rows foldx_reg, sharded); PROMPTDDG_GRAPH_CACHE = those baked into
 # graphs_reg-schema graphs (data.label_source=promptddg).
 PROMPTDDG_SAT_CSV = CACHE_DIR / "prompt_ddg_foldx.csv"
-PROMPTDDG_GRAPH_CACHE = CACHE_DIR / "graphs_promptddg"
+PROMPTDDG_GRAPH_CACHE = CACHE_DIR / f"graphs_promptddg{GRAPH_NS}"
 # best-model (esm_reg 5-fold CV ENSEMBLE) ΔΔG pseudo-labels over the SAME FoldX cells:
 # graphs_reg drop-in with y = mean grid prediction of the 5 esm_reg_cv folds (mask unchanged).
 # A third reg TRAIN label source (data.label_source=modelpred) alongside foldx / baddg.
-MODELPRED_GRAPH_CACHE = CACHE_DIR / "graphs_modelpred"
+MODELPRED_GRAPH_CACHE = CACHE_DIR / f"graphs_modelpred{GRAPH_NS}"
 # Per-fold LEAK-FREE self-label caches: graphs_modelpred_f{n} = best-model fold_n's OWN grid
 # predictions (NOT the 5-fold ensemble). Training modelpred fold_n on graphs_modelpred_f{n} never
 # sees fold_n's held-out antigen DMS (fold_n excluded it from L2RW meta), so the self-distillation
@@ -189,7 +208,7 @@ def bacycle_path(cid: str) -> "Path":
 # from cache/rde_foldx*.csv shards). SKEMPI variant = saturation RDE labels on the leak-free SKEMPI
 # graphs. RDE only mutates the "ligand" partner, so both-sides coverage = a default pass + a --swap
 # pass merged. Another pseudo-label source for the mix (label_source=...+rde).
-RDE_GRAPH_CACHE = CACHE_DIR / "graphs_rde"
+RDE_GRAPH_CACHE = CACHE_DIR / f"graphs_rde{GRAPH_NS}"
 RDE_SKEMPI_GRAPH_CACHE = CACHE_DIR / "skempi" / "graphs_rde"   # = SKEMPI_DIR/graphs_rde (defined later)
 
 
@@ -201,8 +220,8 @@ GENERAL_PROTEIN_DIR = CACHE_DIR / "general_protein"
 GP_GRAPH_DIR = GENERAL_PROTEIN_DIR / "graph_residue"   # input interface skeletons (exist)
 GP_COMPLEX_DIR = GENERAL_PROTEIN_DIR / "complexes"     # <cid>.pdb + <cid>.json residue_map (exist)
 GP_DDG_SAT_TSV = GENERAL_PROTEIN_DIR / "ddg_saturation.tsv"  # continuous ΔΔG (exists)
-GP_GRAPH_CACHE = GENERAL_PROTEIN_DIR / "graphs"        # prepared graphs (to build)
-GP_REG_GRAPH_CACHE = GENERAL_PROTEIN_DIR / "graphs_reg"  # continuous-ΔΔG train graphs (to build)
+GP_GRAPH_CACHE = GENERAL_PROTEIN_DIR / f"graphs{GRAPH_NS}"        # prepared graphs (to build)
+GP_REG_GRAPH_CACHE = GENERAL_PROTEIN_DIR / f"graphs_reg{GRAPH_NS}"  # continuous-ΔΔG graphs (to build)
 GP_ESM_CACHE = GENERAL_PROTEIN_DIR / "esm2"            # chain-hash ESM store + manifest.json
 GP_ESM_NODE_CACHE = GENERAL_PROTEIN_DIR / "esm_graphs"  # per-node ESM aligned to GP_GRAPH_CACHE
 
@@ -212,6 +231,34 @@ def gp_esm_node_path(cid: str) -> "Path":
 
 
 RUNS_DIR = HERE / "runs"
+
+# Figure/report root for the CURRENT model generation. The live one is the context-shell generation
+# (MLGRAPH_NS=_ctx6 -> figures/agseq40_wcontext/); the no-context `figures/agseq40/` tree was deleted
+# 2026-08-28 with the rest of that generation, so a script run WITHOUT the env var now writes into an
+# empty directory instead of overwriting real outputs. Scripts must use this instead of
+# `HERE / "figures"`. Benchmark leaves keep their own STANDING home under bench_v2/.
+# It follows GRAPH_NS for the same reason the caches do: a figure produced from the context-shell
+# graphs must not land in -- let alone overwrite -- the no-context generation's directory.
+FIG_DIR = HERE / "figures" / ("agseq40" if GRAPH_NS == "" else "agseq40_wcontext")
+
+
+# Per-model benchmark prediction CSVs. Suffixed by generation for the same reason as pred_dump():
+# the figure scripts read `ext_flu_ours.csv` / `epi_ours_ens_multi.csv` by fixed name, so an
+# unsuffixed directory made the context-shell benchmarks re-plot the no-context predictions (43 of
+# 71 shared outputs came out byte-identical). Third-party arms (BA-DDG, RDE, Prompt-DDG, ...) do
+# not depend on our graphs, so the _ctx6 directory links to them rather than duplicating them.
+PER_MODEL_DIR = HERE / "bench" / f"per_model{GRAPH_NS}"
+
+
+def pred_dump(name: str) -> Path:
+    """A cached MODEL-PREDICTION dump (not a graph), suffixed by the graph generation.
+
+    These sit directly under CACHE_DIR and were never namespaced, so both generations resolved to
+    the same file: the context-shell figure run silently re-plotted the no-context predictions
+    (perab_scatter_ours.png came out byte-identical). Route every prediction dump through here.
+    """
+    stem, dot, ext = name.rpartition(".")
+    return CACHE_DIR / (f"{stem}{GRAPH_NS}{dot}{ext}" if dot else f"{name}{GRAPH_NS}")
 
 # --------------------------------------------------------------------------- #
 # Graph-level dG head (jointly trained with the residue ddG head).
@@ -343,8 +390,8 @@ def bpf_select_cols(groups: str) -> list[int]:
 SKEMPI_CSV = Path("/home/psh/skempi_v2.csv")                       # ';'-delimited
 SKEMPI_PDB_DIR = Path("/home/psh/skempi_overlap_check/PDBs")       # <PDBID>.pdb (cleaned)
 SKEMPI_DIR = CACHE_DIR / "skempi"
-SKEMPI_GRAPH_CACHE = SKEMPI_DIR / "graphs"            # <#Pdb>.pt train graphs (FoldX-graph schema)
-SKEMPI_REG_GRAPH_CACHE = SKEMPI_DIR / "graphs_reg"    # leak-free SKEMPI graphs w/ CONTINUOUS ΔΔG y
+SKEMPI_GRAPH_CACHE = SKEMPI_DIR / f"graphs{GRAPH_NS}"   # <#Pdb>.pt train graphs (FoldX-graph schema)
+SKEMPI_REG_GRAPH_CACHE = SKEMPI_DIR / f"graphs_reg{GRAPH_NS}"  # leak-free SKEMPI graphs, CONTINUOUS y
                                                       # (build_skempi_reg_labels.py) -> finetune dist/reg
                                                       # head on SKEMPI (train_source=skempi + cont mode)
 SKEMPI_EXTRA_DIR = SKEMPI_DIR / "extra"               # <#Pdb>.json residue_map (for ESM manifest)
@@ -1077,6 +1124,14 @@ class TrainCfg:
     # --- antigen-cluster grouped K-fold CV (held-out test by antigen 40% seq-id) ---
     cv_folds: int = 0                   # >0: group DMS (ddG) and affinity (dG) eval sets into K antigen-clustered folds (0 = legacy no-holdout / random meta CV)
     cv_fold: int = 0                    # which fold index is the held-out TEST set (0..cv_folds-1)
+    # --- EXPERIMENTAL-DMS data-size ablation (how much real ΔΔG does the recipe need?) ---
+    dms_keep_clusters: str = ""         # "" = all. Comma-separated antigen-cluster ids (values of
+                                        # cache/dms_antigen_cluster.json) to KEEP as the experimental
+                                        # DMS set. Applied at BOTH consumption sites so one knob
+                                        # shrinks either recipe identically: the L2RW meta-val probe
+                                        # (meta_cids) and the train_source=dms finetune set
+                                        # (train_cids). Requires cv_folds>0; a held-out cluster in the
+                                        # list, an unknown id, or an empty result raises.
     select_skempi: bool = False         # >best checkpoint by pooled Spearman on the leak-free
                                         # SKEMPI AB/AG eval set (bench/skempi/rows.csv) instead of
                                         # the DMS metric. Use with cv_folds=0 + meta_val_source=dms
@@ -1200,3 +1255,50 @@ def config_to_dict(cfg: "Config") -> dict:
 def ensure_dirs() -> None:
     for d in (CACHE_DIR, GRAPH_CACHE, RUNS_DIR):
         d.mkdir(parents=True, exist_ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# GENERATION-AWARE RESOLVERS                                                    #
+# --------------------------------------------------------------------------- #
+# Benchmark/inference scripts kept hardcoding two things that differ between graph generations --
+# the per-member backbone EPOCH and the run-name PREFIX. Eight separate instances shipped wrong
+# results or crashed during the ctx6 migration, always silently (a stale epoch simply loads a
+# different checkpoint). Resolve both through here instead.
+
+def gen_dir(base: str = "agseq40") -> str:
+    """The runs//figures/ subdirectory for the active generation."""
+    return base if GRAPH_NS == "" else GRAPH_NS.lstrip("_")
+
+
+def member_epochs(key: str = "e_spearman") -> dict:
+    """{member: selected single-mut OOF epoch} for the ACTIVE generation, read from the OOF
+    reports rather than hardcoded. Raises if a report is missing -- a guess here is worse than a
+    stop, because the wrong epoch silently scores a different model.
+
+    `key` picks WHICH selected epoch: "e_spearman" (bulk, the default) or "e_ef" (stabilizer
+    enrichment). The two differ per generation (agseq40 default_nu15 = 18/8, ctx6 = 7/25), and
+    checkpoints are pruned to exactly those epochs, so asking for the wrong one raises at load
+    time rather than silently scoring a different model."""
+    import json as _json
+    sweep = {"default_nu15": "d128_L4", "d128L12": "d128_L12",
+             "d256L12": "d256_L12", "d384L12": "d384_L12"}
+    legacy = {"default_nu15": FIG_DIR / "l2rwsr_l3_oof" / "oof_report.json"}
+    out = {}
+    for m, sw in sweep.items():
+        p = FIG_DIR / "size_sweep" / sw / "oof_report.json"
+        if not p.exists() and m in legacy and legacy[m].exists():
+            p = legacy[m]
+        if not p.exists():
+            raise FileNotFoundError(
+                f"member_epochs(): {p} missing -- run the OOF sweep for generation "
+                f"{GRAPH_NS or '(base)'} before scoring anything")
+        rep = _json.loads(p.read_text())
+        if key not in rep:
+            raise KeyError(f"member_epochs({key!r}): {p} has no {key!r} (keys: {sorted(rep)[:8]})")
+        out[m] = int(rep[key])
+    return out
+
+
+def default_run_prefix() -> str:
+    """Run-name prefix of the DEFAULT single-mut member (it was renamed between generations)."""
+    return "l2rwsr_l3" if GRAPH_NS == "" else "l2rwsr_default_nu15"

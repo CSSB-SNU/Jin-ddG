@@ -44,7 +44,7 @@ from egnn.losses import (masked_distribution_ce_loss, within_complex_rank_loss,
                          composed_tailmass_rank_loss)
 from egnn.pairformer_epi import PairformerEpi, N_AA
 from eval_double_mut import attach_geom, build_combo_arrays, load_dms_double, load_dms_multi
-from eval_pairformer_epi import evaluate, load_complex
+from eval_pairformer_epi import evaluate, evaluate_generic, load_complex
 
 RUNS = C.RUNS_DIR
 FOLDS_JSON = C.CACHE_DIR / "epistasis_cv_bb_folds.json"
@@ -92,9 +92,10 @@ def _ctail_A(cid, lg_soft, nodes, aas, s_centers, res_centers, thresholds, dx=0.
     return A
 
 
-def gather_variants(cid: str, L: int):
+def gather_variants(cid: str, L: int, max_nmut: int = 0):
     """All experimental variants of a cid as (nodes[list], aas[list], ddg), doubles + n>=3,
-    validity-checked against the graph node count L. Uses eval_double_mut's DMS loaders."""
+    validity-checked against the graph node count L. Uses eval_double_mut's DMS loaders.
+    max_nmut>0 drops variants above that mutation count."""
     out = []
     for r in load_dms_double().get(cid, []):
         _ab, i, j, ai, aj, ddg = r
@@ -102,6 +103,8 @@ def gather_variants(cid: str, L: int):
             out.append(([i, j], [ai, aj], ddg))
     for r in load_dms_multi().get(cid, []):
         _ab, nodes, aas, ddg = r
+        if max_nmut and len(nodes) > max_nmut:
+            continue
         if all(0 <= n < L for n in nodes) and all(0 <= a < N_AA for a in aas):
             out.append((list(nodes), list(aas), ddg))
     return out
@@ -138,12 +141,15 @@ def leakfree_single_cids(test_cids):
             if cid in clu and clu[cid] not in held and cid not in set(test_cids)]
 
 
-def load_skempi_multi():
-    """cid -> [(nodes, aas, ddg_exp)] for SKEMPI multi (src=skempi_multi, n>=2; general PPI + ab-ag)."""
+def load_skempi_multi(max_nmut: int = 0):
+    """cid -> [(nodes, aas, ddg_exp)] for SKEMPI multi (src=skempi_multi, n>=2; general PPI + ab-ag).
+    max_nmut>0 additionally drops variants with n_mut above it (same filter must be used at eval)."""
     d = json.loads((C.CACHE_DIR / "epistasis_labels.json").read_text())
     out = defaultdict(list)
     for r in d.get("train_val", []) + d.get("eval", []):
         if r.get("src") != "skempi_multi" or int(r["n_mut"]) < 2:
+            continue
+        if max_nmut and int(r["n_mut"]) > max_nmut:
             continue
         nodes = [int(m["node_idx"]) for m in r["muts"]]
         aas = [int(m["aa_idx"]) for m in r["muts"]]
@@ -165,6 +171,56 @@ def load_skempi_aug_multi(path):
         aas = [int(m["aa_idx"]) for m in r["muts"]]
         out[r["cid"]].append((nodes, aas, float(r["ddg_exp"])))
     return out
+
+
+def load_foldx_multi_labels(path, max_per_cid=0):
+    """cid -> [(nodes, aas, ddg)] for the FoldX double/triple DISTILLATION set.
+
+    Source = data_prep/build_multimut_labels.py over cache/foldx_multi.sALL.csv joined to
+    cache/multimut_candidates.jsonl (8.28M combos over 4967 SAbDab complexes; ~50/50 double/triple).
+    `ddg` is a FoldX PSEUDO-label, never an experimental measurement -- which is exactly why this
+    source needs no antigen fold split (STANDING: leakage-experimental-only-and-deferred).
+
+    node_idx is indexed against the BASE cache/graphs_reg the candidates were enumerated on. That
+    stays valid under MLGRAPH_NS=_ctx6: the ctx6 shell APPENDS context nodes, leaving the core nodes
+    as a prefix with identical (chain, label_seq, aa) -- verified on 60/60 complexes before this
+    loader was written. If that ever changes, every combo silently moves to the wrong residue.
+    """
+    out = defaultdict(list)
+    n = 0
+    with open(path) as fh:
+        for line in fh:
+            r = json.loads(line)
+            cid = r["cid"]
+            if max_per_cid and len(out[cid]) >= max_per_cid:
+                continue
+            out[cid].append(([int(m["node_idx"]) for m in r["muts"]],
+                             [int(m["aa_idx"]) for m in r["muts"]],
+                             float(r["ddg"])))
+            n += 1
+    print(f"[pfepi] foldx-multi labels: {n:,} variants over {len(out)} complexes "
+          f"(cap/cid={max_per_cid or 'none'})", flush=True)
+    return out
+
+
+def load_foldx_complex(cid: str, device):
+    """TRAIN-graph twin of eval_pairformer_epi.load_complex, for the FoldX distillation complexes.
+
+    load_complex() reads the DMS EVAL graph (C.dms_graph_path + attach_*(dms=True)); these 4967
+    complexes are the FoldX training set, so the graph and its mpnn/if companions come from the
+    train-side caches instead (C.REG_GRAPH_CACHE, dms=False). Everything downstream -- collate,
+    virtual-CB gate, node indexing -- is identical.
+    """
+    p = C.REG_GRAPH_CACHE / f"{cid}.pt"
+    if not p.exists():
+        return None
+    d = torch.load(p, map_location="cpu", weights_only=False)
+    attach_mpnn(d, cid, dms=False, required=True)
+    attach_if(d, cid, dms=False, required=True, want_unbound=True)
+    attach_geom(d)
+    b = to_device(collate([d]), device)
+    cb = d["cb_pos"].to(device).float()
+    return d, b, cb
 
 
 def _stratify_by_n(variants, cap, rng):
@@ -261,6 +317,41 @@ def main() -> None:
                     help="1 = OVERFITTING check: train on ALL DMS multi and eval on the SAME ALL DMS "
                          "(no held-out). Leakage intended -- measures fitting capacity, not generalization.")
     ap.add_argument("--folds", default=str(FOLDS_JSON))
+    # ---- FoldX double/triple DISTILLATION pre-training (build_multimut_labels.py) ----
+    ap.add_argument("--use-foldx-multi", type=int, default=0,
+                    help="1 = add the FoldX multi-mutation PSEUDO-label set as a training source.")
+    ap.add_argument("--foldx-multi-only", type=int, default=0,
+                    help="1 = train on FoldX multi ONLY (no DMS multi in train) and validate on ALL "
+                         "DMS multi. Legitimate without a fold split because no experimental label "
+                         "is ever trained on (STANDING: leakage-experimental-only-and-deferred); "
+                         "DMS is still the CHECKPOINT-SELECTION probe, so quote the selected epoch "
+                         "as tuned-on-DMS, not as untouched held-out.")
+    # NOTE: --select-metric all_pooled = POOLED Spearman over the held-out fold's variants (all
+    # complexes pooled, doubles+multi together). Use it with --skempi-cv (user 2026-08-26).
+    ap.add_argument("--foldx-multi-path", default=str(C.CACHE_DIR / "foldx_multi_labels.jsonl"))
+    ap.add_argument("--foldx-max-per-cid", type=int, default=0,
+                    help="cap variants kept per complex (0 = all ~1666); --max-var still subsamples "
+                         "per step, so this only bounds host RAM.")
+    ap.add_argument("--foldx-max-cids", type=int, default=0,
+                    help="cap complexes loaded (0 = all 4967). Use for a smoke run.")
+    # ---- SKEMPI-only CV: train AND evaluate on SKEMPI, split by SKEMPI complex folds ----
+    ap.add_argument("--skempi-cv", default="",
+                    help="path to a SKEMPI complex-fold split (e.g. cache/skempi/cv_folds_mmseqs40.json, "
+                         "the leak-free mmseqs-40%% 3-fold). When set: train on the SKEMPI multi of the "
+                         "OTHER folds and validate on --fold's held-out SKEMPI complexes. NO DMS is "
+                         "trained on or evaluated. Complexes missing from the split's fold_of are "
+                         "DROPPED from both sides (never silently trained on an unassigned complex).")
+    ap.add_argument("--max-nmut", type=int, default=0,
+                    help="0 = off; else keep only variants with n_mut <= this in BOTH train and eval.")
+    ap.add_argument("--select-metric", default="mean_double_multi",
+                    choices=["mean_double_multi", "all_avg", "all_pooled"],
+                    help="best.pt criterion. mean_double_multi (legacy default) = mean of the "
+                         "double-only and multi-only per-antibody averages, which weights n=2 and "
+                         "n>=3 equally regardless of how many variants each holds. all_avg = "
+                         "per-antibody Spearman over that antibody's double+multi COMBINED, then "
+                         "averaged over antibodies -- the metric eval_pairformer_epi.py documents "
+                         "as standing (user 2026-07-16) and the one to use when validating on ALL "
+                         "DMS multiple mutations.")
     ap.add_argument("--init-ckpt", required=True,
                     help="FOLD-MATCHED l2rwsr_l3 ckpt (glob ok); frozen EGNN backbone + single head")
     ap.add_argument("--run-name", default=None)
@@ -413,7 +504,22 @@ def main() -> None:
     folds = json.loads(Path(a.folds).read_text())
     fold = folds["folds"][a.fold % folds["k"]]
     dms_cids = sorted(set(load_dms_double()) | set(load_dms_multi()))
-    if a.skempi_aug_only:
+    if a.skempi_cv:
+        test_cids = set()                                    # no DMS on either side
+        train_cids = []
+        _spl = json.loads(Path(a.skempi_cv).read_text())
+        sk_fold_of = _spl["fold_of"]; sk_k = int(_spl["k"])
+        if not (0 <= a.fold < sk_k):
+            raise ValueError(f"--fold {a.fold} out of range 0..{sk_k-1} for {a.skempi_cv}")
+        print(f"[pfepi] SKEMPI-CV: split={a.skempi_cv} k={sk_k} held-out fold={a.fold}; "
+              f"DMS is used for NOTHING (no train, no val). max_nmut={a.max_nmut or 'off'}", flush=True)
+    elif a.foldx_multi_only:
+        test_cids = set()                                    # eval on ALL DMS (only_cids=None below)
+        train_cids = []                                      # no DMS train complexes
+        print(f"[pfepi] FOLDX-MULTI-ONLY: train on FoldX multi PSEUDO-labels only; validate on ALL "
+              f"{len(dms_cids)} DMS complexes. No fold split: nothing experimental is trained on. "
+              f"(--fold {a.fold} is ignored except for the run tag.)", flush=True)
+    elif a.skempi_aug_only:
         test_cids = set()                                    # eval on ALL DMS (only_cids=None below)
         train_cids = []                                      # no DMS train complexes
         print(f"[pfepi] SKEMPI-AUG-ONLY: train on SKEMPI-aug labels only; eval on ALL {len(dms_cids)} "
@@ -487,7 +593,7 @@ def main() -> None:
         L = int(b["num_nodes"])
         if L > a.max_l:
             print(f"[skip-large] {cid}: L={L} > max_l={a.max_l}", flush=True); continue
-        variants = gather_variants(cid, L)
+        variants = gather_variants(cid, L, a.max_nmut)
         if variants:
             cache[cid] = (d, b, cb, variants)
 
@@ -528,8 +634,43 @@ def main() -> None:
         print(f"[pfepi] single loss ON (w={a.single_loss_weight}): {len(single_cache)} leak-free "
               f"complexes ({n_so} single-only) with {n_single_lab} DMS single labels "
               f"(held-out clusters excluded)", flush=True)
+    # ---- SKEMPI-CV: SKEMPI on BOTH sides, partitioned by the SKEMPI complex folds ----
+    sk_test_cache: dict = {}                  # cid -> (d, b, cb) for the held-out fold (preloaded once)
+    sk_test_labels: dict = {}                 # cid -> [(nodes, aas, ddg)] held-out variants
+    if a.skempi_cv:
+        sk = load_skempi_multi(a.max_nmut)
+        n_c = n_v = n_nofold = n_v_nofold = 0
+        for cid in sorted(sk):
+            f = sk_fold_of.get(cid)
+            if f is None:                     # not in the split's 343 complexes -> drop, loudly
+                n_nofold += 1; n_v_nofold += len(sk[cid]); continue
+            try:
+                got = load_skempi_complex(cid, dev)
+            except Exception as e:  # noqa: BLE001
+                print(f"[skip-load] SKEMPI {cid}: {e}", flush=True); got = None
+            if got is None:
+                print(f"[skip-load] SKEMPI {cid}: no graph", flush=True); continue
+            d, b, cb = got
+            L = int(b["num_nodes"])
+            if L > a.max_l:
+                print(f"[skip-large] SKEMPI {cid}: L={L} > max_l={a.max_l} (fold {f})", flush=True)
+                continue
+            variants = [(ns, ax, g) for (ns, ax, g) in sk[cid]
+                        if all(0 <= n < L for n in ns) and all(0 <= x < N_AA for x in ax)]
+            if not variants:
+                continue
+            if int(f) == a.fold:
+                sk_test_cache[cid] = (d, b, cb); sk_test_labels[cid] = variants
+            else:
+                cache[f"SK:{cid}"] = (d, b, cb, variants); n_c += 1; n_v += len(variants)
+        print(f"[pfepi] SKEMPI-CV train: {n_c} complexes / {n_v} variants (folds != {a.fold}) | "
+              f"held-out fold {a.fold}: {len(sk_test_labels)} complexes / "
+              f"{sum(len(v) for v in sk_test_labels.values())} variants | "
+              f"dropped {n_nofold} complexes ({n_v_nofold} variants) absent from fold_of", flush=True)
+        if not sk_test_labels:
+            raise SystemExit(f"[pfepi] SKEMPI-CV: held-out fold {a.fold} is empty")
     if a.use_skempi:
-        sk = load_skempi_multi()
+        sk = load_skempi_multi(a.max_nmut)
         excl = {x.upper() for x in fold.get("skempi_train_exclude_pdbs", [])}
         n_sk_c = n_sk_v = 0
         for cid in sorted(sk):
@@ -551,6 +692,36 @@ def main() -> None:
                 cache[f"SK:{cid}"] = (d, b, cb, variants); n_sk_c += 1; n_sk_v += len(variants)
         print(f"[pfepi] + SKEMPI: {n_sk_c} complexes, {n_sk_v} variants "
               f"(excluded {len(excl)} leaky PDB(s) for this fold)", flush=True)
+    if a.use_foldx_multi or a.foldx_multi_only:
+        fx = load_foldx_multi_labels(a.foldx_multi_path, a.foldx_max_per_cid)
+        fx_cids = sorted(fx)
+        if a.foldx_max_cids:
+            fx_cids = fx_cids[:a.foldx_max_cids]
+        n_fx_c = n_fx_v = n_fx_skip = 0
+        for i, cid in enumerate(fx_cids):
+            try:
+                # HOST-resident on purpose -- see the note in step_loss. Keeping these on the GPU
+                # allocates ~45 GB across 4967 complexes and OOMs before the first optimizer step.
+                got = load_foldx_complex(cid, "cpu")
+            except Exception as e:  # noqa: BLE001
+                print(f"[skip-load-foldx] {cid}: {e}", flush=True); got = None
+            if got is None:
+                n_fx_skip += 1; continue
+            d, b, cb = got
+            L = int(b["num_nodes"])
+            if L > a.max_l:
+                n_fx_skip += 1; continue
+            variants = [(ns, ax, g) for (ns, ax, g) in fx[cid]
+                        if all(0 <= n < L for n in ns) and all(0 <= x < N_AA for x in ax)]
+            if variants:
+                cache[f"FX:{cid}"] = (d, b, cb, variants); n_fx_c += 1; n_fx_v += len(variants)
+            if (i + 1) % 500 == 0:
+                print(f"[pfepi]   ...foldx {i+1}/{len(fx_cids)} loaded "
+                      f"({n_fx_c} kept, {n_fx_v:,} variants)", flush=True)
+        print(f"[pfepi] + FoldX-multi: {n_fx_c} complexes, {n_fx_v:,} variants "
+              f"({n_fx_skip} skipped: missing graph / L>{a.max_l})", flush=True)
+        if not n_fx_c:
+            raise SystemExit("[pfepi] --use-foldx-multi requested but no FoldX complex loaded")
     if a.use_skempi_aug:
         sa = load_skempi_aug_multi(a.skempi_aug_path)
         n_sa_c = n_sa_v = 0
@@ -625,7 +796,10 @@ def main() -> None:
     ts = time.strftime("%Y%m%d_%H%M%S")
     run_dir = RUNS / f"{run_name}_{ts}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "config.json").write_text(json.dumps({**vars(a), "init_ckpt_resolved": ck_path}, indent=1))
+    # record the GRAPH GENERATION (env MLGRAPH_NS): a checkpoint is only meaningful on the
+    # generation it saw, and without this the run cannot be audited after the fact.
+    (run_dir / "config.json").write_text(json.dumps(
+        {**vars(a), "init_ckpt_resolved": ck_path, "graph_ns": C.GRAPH_NS}, indent=1))
     history = []; best = -1e9; best_ep = -1; bad = 0
 
     @torch.no_grad()
@@ -653,6 +827,12 @@ def main() -> None:
 
     def step_loss(cid):
         d, b, cb, variants = cache[cid]
+        # FoldX-multi entries are held on the HOST (see the merge block): 4967 complexes x ~9 MB of
+        # graph + mpnn + IF tensors is 45 GB and OOMs a 48 GB A6000 before the first backward. They
+        # are staged to the GPU one step at a time; ~9 MB over PCIe is noise next to the forward.
+        # DMS/SKEMPI entries are already resident, so this is a no-op for them.
+        if cb.device.type != torch.device(dev).type:        # `dev` may be a str
+            b, cb = to_device(b, dev), cb.to(dev)
         model.egnn.eval()                                   # deterministic backbone (no dropout/BN drift)
         h, s, lg = model.encode_single(b, grad=bool(a.unfreeze_egnn), return_logits=True)
         if ens_s_map is not None and cid in ens_s_map and ens_s_map[cid].shape == s.shape:
@@ -750,14 +930,35 @@ def main() -> None:
         rec = {"epoch": ep, "loss": sum_l / max(nb, 1)}
         line = f"[ep {ep:03d}] loss {rec['loss']:.4f} ({dt:.0f}s)"
         if ep % a.val_every == 0 or ep == a.epochs - 1:
-            res = evaluate(model, dev, only_cids=(None if (a.no_split or a.skempi_aug_only) else test_cids),
-                           verbose=False, multi=True)
+            if a.skempi_cv:
+                # held-out SKEMPI fold; complexes preloaded once, so the loader is a dict lookup
+                res = evaluate_generic(model, dev, sk_test_labels, sk_test_cache.get,
+                                       unit="complex", verbose=False)
+            else:
+                res = evaluate(model, dev,
+                               only_cids=(None if (a.no_split or a.skempi_aug_only or a.foldx_multi_only)
+                                          else test_cids),
+                               verbose=False, multi=True)
             rec.update(res)
-            scores = [res[k] for k in ("double_avg", "multi_avg") if res.get(k) == res.get(k)]
-            score = float(np.mean(scores)) if scores else float("-inf")
+            if a.select_metric == "all_pooled":
+                # POOLED Spearman over the held-out fold (all complexes pooled, n=2 and n>=3
+                # together) -- the criterion the SKEMPI-CV runs select on (user 2026-08-26).
+                score = res.get("all_pooled", float("nan"))
+                score = float(score) if score == score else float("-inf")
+            elif a.select_metric == "all_avg":
+                # per-antibody ρ over that antibody's double+multi COMBINED, averaged over
+                # antibodies -- what eval_pairformer_epi documents as the standing selection metric
+                score = res.get("all_avg", float("nan"))
+                score = float(score) if score == score else float("-inf")
+            else:
+                scores = [res[k] for k in ("double_avg", "multi_avg") if res.get(k) == res.get(k)]
+                score = float(np.mean(scores)) if scores else float("-inf")
             rec["score"] = score
             line += (f" | held-out double ρ {res['double_avg']:.4f} (add {res['double_add_avg']:.4f}) "
                      f"multi ρ {res['multi_avg']:.4f} (add {res['multi_add_avg']:.4f}) score {score:.4f}")
+            if a.skempi_cv:
+                line += (f" | POOLED ρ {res['all_pooled']:.4f} (add {res['all_add_pooled']:.4f}) "
+                         f"avg/complex {res['all_avg']:.4f} (add {res['all_add_avg']:.4f})")
             if a.single_loss_weight > 0:
                 s_avg, s_pooled = eval_singles()
                 rec["single_avg"] = s_avg; rec["single_pooled"] = s_pooled

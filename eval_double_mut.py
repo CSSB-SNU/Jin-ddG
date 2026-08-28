@@ -45,34 +45,46 @@ def load_dms_single() -> dict:
     return out
 
 
-def load_dms_double() -> dict:
-    """cid -> list of (ab, i, j, aa_i, aa_j, ddg_exp) for binder n_mut==2 eval records."""
+def load_dms_double(binders_only: bool = True) -> dict:
+    """cid -> list of (ab, i, j, aa_i, aa_j, ddg_exp) for binder n_mut==2 eval records.
+
+    `binders_only=False` keeps the NON-BINDERS too and appends the binary `binding` flag as a
+    7th tuple element (the existing 6 stay in place, so every current caller is unaffected). Their
+    `ddg_exp` is a capped sentinel, NOT a measurement -- only the flag is usable.
+    """
     d = json.loads((C.CACHE_DIR / "epistasis_labels.json").read_text())
     out: dict[str, list] = defaultdict(list)
     for r in d.get("train_val", []) + d.get("eval", []):
         if int(r["n_mut"]) != 2 or r["src"] not in DOUBLE_SRC:
             continue
-        if int(r.get("binding", 1)) != 1:                 # binders only (standing rule)
+        bind = int(r.get("binding", 1))
+        if binders_only and bind != 1:                    # binders only (standing rule)
             continue
         m0, m1 = r["muts"][0], r["muts"][1]
-        out[r["cid"]].append((r["ab"], int(m0["node_idx"]), int(m1["node_idx"]),
-                              int(m0["aa_idx"]), int(m1["aa_idx"]), float(r["ddg_exp"])))
+        rec = (r["ab"], int(m0["node_idx"]), int(m1["node_idx"]),
+               int(m0["aa_idx"]), int(m1["aa_idx"]), float(r["ddg_exp"]))
+        out[r["cid"]].append(rec if binders_only else rec + (bind,))
     return out
 
 
-def load_dms_multi(min_nmut: int = 3) -> dict:
+def load_dms_multi(min_nmut: int = 3, binders_only: bool = True) -> dict:
     """cid -> list of (ab, nodes[list], aas[list], ddg_exp) for binder n_mut>=min_nmut eval records
-    (composed multi-mut path). src in DOUBLE_SRC (design/multi/adali_landscape), binders only."""
+    (composed multi-mut path). src in DOUBLE_SRC (design/multi/adali_landscape), binders only.
+
+    `binders_only=False`: see load_dms_double -- non-binders kept, `binding` appended as a 5th
+    tuple element."""
     d = json.loads((C.CACHE_DIR / "epistasis_labels.json").read_text())
     out: dict[str, list] = defaultdict(list)
     for r in d.get("train_val", []) + d.get("eval", []):
         if int(r["n_mut"]) < min_nmut or r["src"] not in DOUBLE_SRC:
             continue
-        if int(r.get("binding", 1)) != 1:                 # binders only (standing rule)
+        bind = int(r.get("binding", 1))
+        if binders_only and bind != 1:                    # binders only (standing rule)
             continue
         nodes = [int(m["node_idx"]) for m in r["muts"]]
         aas = [int(m["aa_idx"]) for m in r["muts"]]
-        out[r["cid"]].append((r["ab"], nodes, aas, float(r["ddg_exp"])))
+        rec = (r["ab"], nodes, aas, float(r["ddg_exp"]))
+        out[r["cid"]].append(rec if binders_only else rec + (bind,))
     return out
 
 
