@@ -9,7 +9,7 @@ on a residue nobody measured. Both are checked here, per cid, with no sampling.
   1 APPEND-ONLY     rows [0, n_core) equal the reference cache element-for-element AND in order
   2 TARGETS FROZEN  y/mask on those rows are bit-identical; every context row is all-zero
   3 CONTEXT WORKS   target-node 4.5 A degree improves (the whole point of the change)
-  4 SIDE IN RANGE   side <= 1  (egnn/model.py:177 is nn.Embedding(2, dim))
+  4 SIDE IN RANGE   side <= 1  (model/model_single_mut.py:177 is nn.Embedding(2, dim))
   5 MPNN COVERAGE   < 2 % of nodes absent from the mpnn seq_map (dataset.py:143 raises above that)
   6 NODE RULE       [--check-node-rule, `complex` only] the target set re-derived from the
                     structure by the TRAINING rule (heavy <= 6 A OR CA-CA <= 10 A across the

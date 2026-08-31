@@ -5,7 +5,7 @@ Compares the model's per-node prediction to the DMS-derived label at every mappe
 (cid, node_idx) in config.DMS_LABELS_JSON. Handles classification (3-class ord3 / binary),
 regression, and distribution (expected-ΔΔG) heads; mutation_mode='ala' restricts to alanine,
 else all measured target AAs are scored (evaluate() defaults to mode='all'). Used both
-standalone and inside -m jinddg.training.train (DMS-val early stopping / per-epoch EF+Spearman tracking).
+standalone and inside -m jinddg.train.train_model_single_mut (DMS-val early stopping / per-epoch EF+Spearman tracking).
 Reports accuracy, macro-F1, per-class precision/recall, confusion matrix, binary AUROCs, and
 (reg/dist) Spearman/Pearson + stab-enrichment EF@ratio%.
 
@@ -27,7 +27,7 @@ from sklearn.metrics import (confusion_matrix, precision_recall_fscore_support,
 
 from jinddg import config as C
 from jinddg.dataset import attach_if, attach_mpnn, collate, to_device
-from jinddg.egnn import build_model, expected_ddg_from_logits
+from jinddg.model import build_model, expected_ddg_from_logits
 
 
 def load_dms_labels(path=C.DMS_LABELS_JSON) -> dict[str, list[dict]]:

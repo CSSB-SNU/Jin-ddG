@@ -802,7 +802,7 @@ def dms_antibody_cids() -> dict[str, str]:
 def dms_reg_cids() -> list[str]:
     """Every DMS complex with a continuous-ΔΔG eval graph, MINUS the DMS-side exclusions.
 
-    -m jinddg.training.train builds its CV folds from the CACHE, not from DMS_PDB -- the cache is the ground truth
+    -m jinddg.train.train_model_single_mut builds its CV folds from the CACHE, not from DMS_PDB -- the cache is the ground truth
     for "which complexes actually have graphs". There are four such fold-construction sites, so the
     glob lives here: an exclusion added to EXCLUDE_DMS_CIDS cannot survive in one of them unnoticed.
     """

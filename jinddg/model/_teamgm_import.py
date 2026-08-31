@@ -18,7 +18,7 @@ CUDA pytorch build, so it is left alone.
 
 Usage::
 
-    from jinddg.egnn._teamgm_import import Pairformer, ImplementationType
+    from jinddg.model._teamgm_import import Pairformer, ImplementationType
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ import sys
 import types
 from pathlib import Path
 
-# team-gm is a SUBMODULE at the repository root, which is two levels up from jinddg/egnn/ since
+# team-gm is a SUBMODULE at the repository root, which is two levels up from jinddg/model/ since
 # the 2026-08-31 restructure (it was one level up when egnn/ sat at the root).
 _TEAMGM_SRC = Path(__file__).resolve().parents[2] / "team-gm" / "src"
 

@@ -24,9 +24,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from jinddg import config as C
-from jinddg.egnn.model import build_model
-from jinddg.egnn.losses import expected_ddg_from_logits
-from jinddg.egnn._teamgm_import import ImplementationType, OuterProduct, PairformerBlock
+from jinddg.model.model_single_mut import build_model
+from jinddg.model.losses import expected_ddg_from_logits
+from jinddg.model._teamgm_import import ImplementationType, OuterProduct, PairformerBlock
 
 N_AA = 20          # target-AA axis = config.AA_ORDER[:20]  -- NOT config.N_AA, which is 21
 N_AA_IN = 21       # WT one-hot incl. X (=20)
@@ -35,7 +35,7 @@ N_AA_IN = 21       # WT one-hot incl. X (=20)
 # --------------------------------------------------------------------------- #
 # Pair featurisation                                                          #
 #                                                                             #
-# Merged in from egnn/pairformer_epistasis.py on 2026-08-31. That module also  #
+# Merged in from model/pairformer_epistasis.py on 2026-08-31. That module also  #
 # carried a PairformerEpistasis model predicting the full [L,L,400] double     #
 # grid directly; it was superseded by the residual PairformerEpi below, had no #
 # importer left, and its train/eval drivers were already gone from disk -- so  #

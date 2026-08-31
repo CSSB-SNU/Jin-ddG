@@ -20,7 +20,7 @@ member's selected epoch instead of hardcoding one. Shown here only to name the a
 
     MLGRAPH_NS=_ctx6 srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=48G -t 12:00:00 \
       pixi run --manifest-path "$PWD/pixi.toml" \
-      python -u -m jinddg.training.train_pairformer_epi --fold 0 \
+      python -u -m jinddg.train.train_model_multi_mut --fold 0 \
         --init-ckpt 'runs/ctx6/l2rwsr_default_nu15_cv_f0_*/ep7.pt' \
         --run-name ctx6/pfepiDIST_default_nu15_f0 --epi-output distogram --epi-reweight 3
 """
@@ -43,9 +43,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root, for 
 from jinddg import config as C
 from collections import defaultdict
 from jinddg.dataset import attach_if, attach_mpnn, collate, to_device
-from jinddg.egnn.losses import (masked_distribution_ce_loss, within_complex_rank_loss,
+from jinddg.model.losses import (masked_distribution_ce_loss, within_complex_rank_loss,
                          composed_tailmass_rank_loss)
-from jinddg.egnn.pairformer_epi import PairformerEpi, N_AA
+from jinddg.model.model_multiple_mut import PairformerEpi, N_AA
 from jinddg.evaluation.multi_mut_data import attach_geom, build_combo_arrays, load_dms_double, load_dms_multi
 from jinddg.evaluation.eval_pairformer_epi import evaluate, evaluate_generic, load_complex
 

@@ -13,7 +13,7 @@ This builder writes a NEW cache in which
   y/mask = copied verbatim for the target rows; ALL-ZERO for the context rows
 
 so context residues feed message passing but can never reach the loss (every loss is a boolean
-select over `mask`, egnn/losses.py:24-31) nor the DMS eval (which scatters by `node_idx`).
+select over `mask`, model/losses.py:24-31) nor the DMS eval (which scatters by `node_idx`).
 
 Nothing is read-modify-written: nodes, coordinates and edges are re-derived from the STRUCTURE.
 `--src` is opened read-only, for two things only -- (a) to assert the re-derived target set matches

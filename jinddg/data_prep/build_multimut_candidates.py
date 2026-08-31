@@ -39,7 +39,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root (jinddg/<pkg>/x.py)
 from jinddg import config as C
-from jinddg.training.metaval_refshift import blosum62_matrix
+from jinddg.train.metaval_refshift import blosum62_matrix
 
 # --- BLOSUM62 >= 0 substitution table: aa_char -> [mt_char, ...] (mt != wt) ------------------
 _M = blosum62_matrix()  # [20,20] indexed by AA_ORDER, row=wt, col=candidate

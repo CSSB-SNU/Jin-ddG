@@ -27,7 +27,7 @@ from scipy.stats import pearsonr, spearmanr
 
 from jinddg import config as C
 from jinddg.dataset import collate, to_device
-from jinddg.egnn import build_model, expected_ddg_from_logits
+from jinddg.model import build_model, expected_ddg_from_logits
 
 
 def dms_mutation_value(df):

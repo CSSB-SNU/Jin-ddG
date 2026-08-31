@@ -8,10 +8,10 @@ class modes). Model selection / early stopping = DMS-val select_metric
 runs/<run>/best.pt.
 
   srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 8 --mem=32G \
-    pixi run python -m jinddg.training.train --config configs/default.yaml --run-name v1 --set train.epochs=60
+    pixi run python -m jinddg.train.train_model_single_mut --config configs/default.yaml --run-name v1 --set train.epochs=60
   # tiny overfit sanity:
   srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 4 --mem=16G \
-    pixi run python -m jinddg.training.train --config configs/default.yaml --run-name overfit \
+    pixi run python -m jinddg.train.train_model_single_mut --config configs/default.yaml --run-name overfit \
     --set train.max_graphs=20 --set train.epochs=50
 """
 from __future__ import annotations
@@ -34,12 +34,12 @@ from torch.utils.data import DataLoader
 from jinddg import config as C
 from jinddg.dataset import (GraphDataset, build_dms_val_items, class_counts, collate,
                      mode_mask, to_device)
-from jinddg.egnn import (build_model, masked_distribution_ce_loss,
+from jinddg.model import (build_model, masked_distribution_ce_loss,
                   masked_distribution_emd_loss, expected_ddg_from_logits,
                   masked_stab_rank_loss, masked_within_complex_rank_loss)
-from jinddg.egnn.losses import inverse_freq_alpha
+from jinddg.model.losses import inverse_freq_alpha
 from jinddg.evaluation.eval_dms import evaluate, load_dms_labels, print_metrics
-from jinddg.training.metalearn import BalancedCellSampler, reweight_step
+from jinddg.train.metalearn import BalancedCellSampler, reweight_step
 
 GRAD_CLIP_NORM = 5.0   # max grad-norm for clip_grad_norm_, shared by every optimizer-step path
 

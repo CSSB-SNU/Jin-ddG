@@ -28,7 +28,7 @@ from scipy.stats import spearmanr
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root, for bench/ and analysis/
 from jinddg import config as C
 from jinddg.dataset import attach_if, attach_mpnn, collate, to_device
-from jinddg.egnn.pairformer_epi import PairformerEpi, N_AA
+from jinddg.model.model_multiple_mut import PairformerEpi, N_AA
 from jinddg.evaluation.multi_mut_data import (attach_geom, load_dms_double, load_dms_multi,
                              build_combo_arrays)
 

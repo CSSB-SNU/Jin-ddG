@@ -30,8 +30,8 @@ os.environ["MLGRAPH_NS"] = "_ctx6"          # pinned: see docstring
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root (jinddg/<pkg>/x.py)
 import numpy as np
 from jinddg import config as C
-from jinddg.training.train import group_kfold_by_cluster     # REUSED, never reimplemented: the fold map must be the
-                                             # byte-identical function -m jinddg.training.train itself calls
+from jinddg.train.train_model_single_mut import group_kfold_by_cluster     # REUSED, never reimplemented: the fold map must be the
+                                             # byte-identical function -m jinddg.train.train_model_single_mut itself calls
 
 K_MIN = 4                                    # smallest kept-cluster count (user 2026-08-26)
 SEEDS = (0, 1, 2, 3, 4)
@@ -52,7 +52,7 @@ def main() -> None:
 
     dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
 
-    # ---- universe: the two code paths in -m jinddg.training.train must agree, or an arm built here would name
+    # ---- universe: the two code paths in -m jinddg.train.train_model_single_mut must agree, or an arm built here would name
     # clusters that the run assigns to a different fold. meta side = split["val"] with labels;
     # finetune side = the DMS continuous-ΔΔG graph cache glob.
     labs = json.loads(C.REG_DMS_LABELS_JSON.read_text())

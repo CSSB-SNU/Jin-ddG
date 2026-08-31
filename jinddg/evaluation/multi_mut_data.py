@@ -5,7 +5,7 @@ evaluator for `DoubleMutModel`. That model was superseded by the PairformerEpi e
 it and its evaluator were deleted on 2026-08-31 -- but the loaders below were never
 DoubleMutModel-specific. They are what the DEPLOYED multi-mutation path reads:
 
-    jinddg/training/train_pairformer_epi.py    trains the epsilon head
+    jinddg/train/train_model_multi_mut.py    trains the epsilon head
     jinddg/evaluation/eval_pairformer_epi.py   evaluates it
     analysis/multi_epi_ens_ef.py               produces the manuscript's multi-mutation numbers
     jinddg/data_prep/build_mutant_seqs.py      materialises the variant sequences
@@ -143,9 +143,9 @@ def virtual_cb(X: torch.Tensor) -> torch.Tensor:
     """Ideal-geometry virtual CB from backbone atoms X[...,4,3] = (N, CA, C, O) -> [...,3].
     The ProteinMPNN constants.
 
-    Moved here from egnn/double_mut.py when DoubleMutModel was deleted: it is pure backbone
+    Moved here from model/double_mut.py when DoubleMutModel was deleted: it is pure backbone
     geometry with no dependence on that model, and attach_geom below is its only caller.
-    Its old docstring pointed at "egnn/mpnn.py" for the same formula; that module went away with
+    Its old docstring pointed at "model/mpnn.py" for the same formula; that module went away with
     the MPNNDist backbone on 2026-08-31, and this is now the repo's ONLY virtual-CB implementation
     -- so it had to be carried over, not dropped as a duplicate."""
     b = X[..., 1, :] - X[..., 0, :]         # CA - N
