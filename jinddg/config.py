@@ -23,6 +23,7 @@ from pathlib import Path
 # `.parent` alone would have pointed every one of them at jinddg/ -- and the failure is a missing
 # file, not a wrong number, only because member_epochs() refuses to guess.
 HERE = Path(__file__).resolve().parent.parent
+CONFIG_DIR = HERE / "configs"        # the YAML config + data tables
 
 
 def _ext(env: str, default: str) -> Path:
@@ -81,8 +82,6 @@ if GRAPH_NS not in ("", "_ctx6"):
 
 GRAPH_CACHE = CACHE_DIR / f"graphs{GRAPH_NS}"       # augmented graphs (coords+feat+label+mask)
 DMS_REG_GRAPH_CACHE = CACHE_DIR / f"dms_graphs_reg{GRAPH_NS}"  # DMS graphs w/ CONTINUOUS ΔΔG y for
-                                                    # FINE-TUNING the dist/reg head ON DMS under CV
-                                                    # (train_source=dms; build_dms_reg_labels.py)
 DMS_GRAPH_CACHE = CACHE_DIR / f"dms_graphs{GRAPH_NS}"   # expanded EVAL graphs for DMS complexes:
 #   interface nodes (ab+ag) PLUS every DMS-scanned CDR residue, so the DMS eval can
 #   cover all scanned residues (not just interface). Training still uses GRAPH_CACHE.
@@ -223,7 +222,6 @@ def pred_dump(name: str) -> Path:
 DMS_ANTIGEN_CLUSTER_JSON = CACHE_DIR / "dms_antigen_cluster.json"  # {cid: ag_cluster} for DMS complexes
 IALIGN_ABAG_DIR = CACHE_DIR / "ialign_abag"                       # analysis/ialign_abag_clusters.py workspace
 IALIGN_SCORES_DMS_TSV = IALIGN_ABAG_DIR / "ialign_scores_dms.tsv"  # '<cid1>\t<cid2>\t<IS-score>' append-only;
-                                                                 # data.ddgsrc_interactions=abag_tcr TRAIN filter (build_ddgsrc_reg_labels.py)
 IS_SCORE_THRESHOLD = 0.3
 # --------------------------------------------------------------------------- #
 
@@ -244,8 +242,6 @@ SKEMPI_PDB_DIR = SKEMPI_OVERLAP_DIR / "PDBs"       # <PDBID>.pdb (cleaned)
 SKEMPI_DIR = CACHE_DIR / "skempi"
 SKEMPI_GRAPH_CACHE = SKEMPI_DIR / f"graphs{GRAPH_NS}"   # <#Pdb>.pt train graphs (FoldX-graph schema)
 SKEMPI_REG_GRAPH_CACHE = SKEMPI_DIR / f"graphs_reg{GRAPH_NS}"  # leak-free SKEMPI graphs, CONTINUOUS y
-                                                      # (build_skempi_reg_labels.py) -> finetune dist/reg
-                                                      # head on SKEMPI (train_source=skempi + cont mode)
 SKEMPI_EXTRA_DIR = SKEMPI_DIR / "extra"               # <#Pdb>.json residue_map 
 SKEMPI_MANIFEST = SKEMPI_DIR / "manifest.txt"         # kept #Pdb cids, one per line
 SKEMPI_DMS_EXCLUDE_JSON = SKEMPI_DIR / "dms_exclude.json"  # DMS cids to drop from val (40% leak)
@@ -280,14 +276,30 @@ RT = 0.593
 
 CLASS_NAMES = ["stabilizing", "neutral", "destabilizing"]
 
-# Complexes excluded from training due to an upstream FoldX scFv-detection bug:
-# the antibody is a single scFv chain whose light domain is encoded as the
-# lowercase of the heavy id (e.g. 'dD','lL','Ee'); it was NOT flagged scfv, so the
-# builder wrote the SAME chain twice as two cleaned chains -> byte-identical
-# duplicate coordinates -> coincident graph nodes (dist2==0). Found by the dist2==0
-# scan over all graphs. Tiny (4/4968); dropped to keep training data clean.
-EXCLUDE_CIDS = {"3h3b_dD_B", "4f9l_dD_A", "4yjz_lL_E", "9mgb_Ee_O"}
+# --------------------------------------------------------------------------- #
+# Data tables (configs/bins.yaml, configs/dms.yaml)                            #
+#                                                                              #
+# These are DATA, not code: fitted bin edges and the DMS roster. They were ~130 lines of literals
+# in the middle of this file, which is what made it unreadable. Loaded once at import; a consumer
+# still just reads C.DIST_BIN_SCHEMES / C.DMS_PDB as before.
+# --------------------------------------------------------------------------- #
+def _table(name: str) -> dict:
+    import yaml
+    p = CONFIG_DIR / f"{name}.yaml"
+    if not p.exists():
+        raise FileNotFoundError(f"{p} missing -- it holds the {name} tables config.py used to inline")
+    return yaml.safe_load(p.read_text()) or {}
 
+
+DIST_BIN_SCHEMES = _table("bins")
+_DMS = _table("dms")
+DMS_PDB: dict = _DMS["pdb"]                   # antibody dir -> PDB id (None = no structure)
+DMS_TARGET: dict = _DMS["target"]             # antibody -> antigen (keeps same-antigen abs together)
+DMS_CID_OVERRIDE: dict = _DMS["cid_override"]  # complexes built locally, not from the FoldX cache
+EPISTASIS_AB_ORDER: list = _DMS["epistasis_ab_order"]   # fixed per-antibody panel order
+EXCLUDE_CIDS = set(_DMS["exclude_cids"])           # FoldX scFv builder bug -> coincident nodes
+EXCLUDE_DMS_ABS = set(_DMS["exclude_dms_abs"])     # dropped from the EXPERIMENTAL side only;
+EXCLUDE_DMS_CIDS = set(_DMS["exclude_dms_cids"])   # the FoldX pseudo-labels still carry them
 
 def ddg_to_class(ddg: float, lo: float | None = None, hi: float | None = None) -> int:
     """ddG (kcal/mol) -> class. Default ordinal 3-band {stab0/neutral1/destab2} at
@@ -321,65 +333,6 @@ AA_TO_IDX = {a: i for i, a in enumerate(AA_ORDER)}
 AA_X_IDX = 20
 N_AA = 21
 
-# ---------------------------------------------------------------------------------------------
-# NON-UNIFORM distogram bin schemes (data.bin_scheme). Built by analysis/scratch_bin_schemes.py as
-# EQUAL-FREQUENCY bins over the pooled DMS+SKEMPI experimental single-point ΔΔG, with 0 forced as a
-# hard edge (ΔΔG<0 and ΔΔG>=0 never share a bin). Fixes the class imbalance that starves the rare
-# stabilizing bins under a uniform grid. `centers` = per-bin MEAN ΔΔG (not midpoint) -> unbiased
-# E[ΔΔG] and tail-mass thresholds on wide/uneven bins. n_classes must equal len(edges)-1.
-#   nu24 : 5 wide stab bins + 19 destab bins, ~600 samples each (balanced)
-#   nu15 : same 5 stab bins + 10 destab bins (the 19 destab merged to 10; stab kept fine-grained)
-DIST_BIN_SCHEMES = {
-    "nu24": {
-        "edges": [-6.0000, -0.5519, -0.2713, -0.1369, -0.0625, 0.0000, 0.0474, 0.1043, 0.1704,
-                  0.2371, 0.3146, 0.4048, 0.5086, 0.6352, 0.7761, 0.9432, 1.1224, 1.3124, 1.5110,
-                  1.7612, 2.0265, 2.3327, 2.7329, 3.3262, 8.0000],
-        "centers": [-1.3392, -0.3901, -0.1962, -0.0981, -0.0313, 0.0187, 0.0754, 0.1353, 0.2010,
-                    0.2748, 0.3581, 0.4555, 0.5702, 0.7009, 0.8590, 1.0328, 1.2172, 1.4114, 1.6325,
-                    1.8903, 2.1758, 2.5363, 2.9951, 4.4535],
-    },
-    "nu15": {
-        "edges": [-6.0000, -0.5519, -0.2713, -0.1369, -0.0625, 0.0000, 0.0985, 0.2204, 0.3771,
-                  0.5783, 0.8594, 1.2036, 1.5790, 2.0849, 2.7734, 8.0000],
-        "centers": [-1.3392, -0.3901, -0.1962, -0.0981, -0.0313, 0.0443, 0.1586, 0.2957, 0.4738,
-                    0.7119, 1.0248, 1.3830, 1.8268, 2.4077, 3.7751],
-    },
-    # dnu15: DOUBLE-mutation bin scheme (analysis/build_dnu15.py). Equal-FREQUENCY within each side of
-    # 0 (hard edge) over the probe DMS double-mutant ΔΔG: 5 bins <0 + 10 bins >=0 (#>=0 = 2x #<0).
-    # RETIRED: was used by the DoubleMutModel DOUBLE head only (deleted 2026-08-31); the deployed
-    # epsilon head bins its residual UNIFORMLY over [-6,6]. Better-calibrated /
-    # balanced bins for the wider, destab-skewed double distribution; 2 bins have center<-0.5.
-    "dnu15": {
-        "edges": [-6.0000, -0.7097, -0.4694, -0.2430, -0.1060, 0.0000, 0.1736, 0.3279, 0.5039,
-                  0.7024, 0.9370, 1.1666, 1.4697, 1.8544, 2.3535, 8.0000],
-        "centers": [-1.5116, -0.5972, -0.3613, -0.1698, -0.0537, 0.0878, 0.2542, 0.4181, 0.6019,
-                    0.8232, 1.0465, 1.3106, 1.6550, 2.0746, 2.9530],
-    },
-    # mnu20: MULTI-mutation bin scheme (analysis/build_mnu20.py) for the attention set-head. Equal-
-    # FREQUENCY within each side of 0 (hard edge) over ALL DMS multi (n>=2) ΔΔG: 8 bins <0 (stab,
-    # emphasized) + 12 bins >=0 (destab). Outer edges [-8,12] capture the multi tails (range -5..+6.5).
-    "mnu20": {
-        "edges": [-8.0000, -1.1792, -0.8028, -0.5841, -0.4250, -0.3001, -0.1802, -0.0862, 0.0000,
-                  0.1561, 0.3058, 0.4612, 0.6165, 0.7878, 0.9750, 1.1867, 1.4388, 1.7476, 2.1467,
-                  2.7429, 12.0000],
-        "centers": [-1.8457, -0.9705, -0.6858, -0.5033, -0.3605, -0.2379, -0.1315, -0.0413, 0.0773,
-                    0.2325, 0.3823, 0.5384, 0.7014, 0.8809, 1.0781, 1.3070, 1.5847, 1.9379, 2.4225,
-                    3.3983],
-    },
-    # rnu15: RESIDUAL bin scheme for the PairformerEpi distogram ε-head (analysis/build_rnu15.py).
-    # Bins the epistasis RESIDUAL r = exp_ΔΔG − Σs (frozen l2rwsr_l3 additive) over the leak-clean DMS
-    # DOUBLE residuals. MASS-WEIGHTED equal-frequency (each bin ~same # of double samples; NOT 5/10 --
-    # residuals are neg-skewed 79%): 12 bins <0 + 3 bins >=0, 0.0 a HARD edge. centers = per-bin MEAN
-    # residual. Used by the epi head's residual distogram CE; composition = Σs + E[residual] (scalar).
-    "rnu15": {
-        "edges": [-6.0000, -2.5454, -2.0190, -1.6728, -1.4228, -1.1685, -0.9452, -0.7736, -0.6134,
-                  -0.4485, -0.2975, -0.1526, 0.0000, 0.2445, 0.7201, 8.0000],
-        "centers": [-3.2737, -2.2477, -1.8428, -1.5492, -1.2852, -1.0420, -0.8621, -0.6937, -0.5333,
-                    -0.3724, -0.2244, -0.0803, 0.1143, 0.4785, 1.3080],
-    },
-}
-
-
 def dist_bins(scheme: str, lo: float, hi: float, n_classes: int):
     """Return (edges, centers) for a distogram bin scheme.
       "uniform": edges = linspace(lo,hi,n_classes+1), centers = bin midpoints  (edges=None sentinel
@@ -407,91 +360,10 @@ def aa_to_idx(aa: str) -> int:
     return AA_TO_IDX.get(aa, AA_X_IDX)
 
 
-# --------------------------------------------------------------------------- #
-# DMS antibody -> PDB id (user-supplied). value None = no structure available.
-# The directory name matches data/dms_exp/<dir>/ and the `antibody_dir` column
-# of dms_point_mutations.csv. Trastuzumab+Pertuzumab share 6oge (two Fabs).
-# --------------------------------------------------------------------------- #
-DMS_PDB: dict[str, str | None] = {
-    "ABC101_Trastuzumab": "6oge",   # not yet cached (build in step 8)
-    "ABC102_Pertuzumab": "6oge",    # not yet cached
-    "ABC103_Atezolizumab": "5xxy",
-    "ABC106_Bevacizumab": "1bj1",
-    "ABC108_Adalimumab": "3wd5",
-    "ABC109_Durvalumab": "5xj4",
-    "ABC110_Avelumab": "5grj",
-    "ABC111_Ipilimumab": "5tru",    # not yet cached
-    "ABC114_Ustekinumab": "3hmx",
-    "ABC115_Infliximab": "4g3y",
-    "ABC117_Pembrolizumab": "5ggs",
-    "ABC120_anti-BCL2": None,       # no PDB found -> excluded
-    "ABC121_Cetuximab": "1yy9",
-    "ABC122_Panitumumab": "5sx4",
-    "ABC123_Camrelizumab": "7cu5",
-    "ABC124_Cemiplimab": "7wvm",
-    "ABC125_Dostarlimab": "7wsl",
-    "ABC130_Bamlanivimab": "7kmg",
-    "ABC134_Tixagevimab": "7l7d",
-    "ABC148_anti-IL2": "6ye3",
-    "ABC149_anti-HIV-gp41": "3q1s",
-    "ABC173_anti-GIPR": "6dkj",
-    "Dupilumab": "6wgl",
-}
-
-
-# Antigen target per DMS antibody (biology). Used to keep antibodies against the
-# same antigen on the SAME val/test side (avoid epitope leakage) and for reporting.
-DMS_TARGET: dict[str, str] = {
-    "ABC101_Trastuzumab": "HER2", "ABC102_Pertuzumab": "HER2",
-    "ABC103_Atezolizumab": "PD-L1", "ABC109_Durvalumab": "PD-L1",
-    "ABC110_Avelumab": "PD-L1",
-    "ABC117_Pembrolizumab": "PD-1", "ABC123_Camrelizumab": "PD-1",
-    "ABC124_Cemiplimab": "PD-1", "ABC125_Dostarlimab": "PD-1",
-    "ABC121_Cetuximab": "EGFR", "ABC122_Panitumumab": "EGFR",
-    "ABC108_Adalimumab": "TNF", "ABC115_Infliximab": "TNF",
-    "ABC106_Bevacizumab": "VEGF", "ABC111_Ipilimumab": "CTLA4",
-    "ABC114_Ustekinumab": "IL23", "ABC148_anti-IL2": "IL2",
-    "ABC149_anti-HIV-gp41": "gp41", "ABC173_anti-GIPR": "GIPR",
-    "ABC130_Bamlanivimab": "SARS2-RBD", "ABC134_Tixagevimab": "SARS2-RBD",
-    "Dupilumab": "IL4R", "ABC120_anti-BCL2": "BCL2",
-}
-
-# --------------------------------------------------------------------------- #
-# DMS-side exclusions (user 2026-08-29)
-# --------------------------------------------------------------------------- #
-# Antibodies dropped from the EXPERIMENTAL (DMS) side only: roster, antigen clustering, CV folds,
-# the L2RW meta-val probe, epistasis labels and every eval/benchmark. Their FoldX pseudo-labels
-# STAY in split["train"] -- the error is in the measured DMS values, and FoldX is an independent
-# structure-computed label. Consequence to remember: dropping one antibody REFLOWS the folds
-# (group_kfold_by_cluster packs whole antigen clusters into the currently-smallest fold), so
-# unrelated antibodies change held-out fold and every checkpoint must be retrained.
-EXCLUDE_DMS_ABS: set[str] = {"ABC173_anti-GIPR"}
-EXCLUDE_DMS_CIDS: set[str] = {"6dkj_HL_C"}
-
 # Upper bound (INCLUSIVE) on mutations per variant for multi-mutation training AND evaluation.
 # One constant instead of the six scattered CLI defaults that previously disagreed -- the published
 # artifacts were tagged `_nmut2to10` while the manuscript text said "2 <= n_mut <= 9".
 MULTI_MAX_NMUT = 9
-
-
-# Canonical antibody order for epistasis per-antibody 3x3 figures. FIXED placement (grouped by
-# antigen target) so every epistasis plot puts the same antibody in the same grid cell; antibodies
-# absent from a given dataset leave their cell empty rather than reflowing. Keep this list stable.
-EPISTASIS_AB_ORDER: list[str] = [
-    "ABC111_Ipilimumab",    "ABC101_Trastuzumab",   "ABC102_Pertuzumab",      # CTLA4 | HER2 | HER2
-    "ABC117_Pembrolizumab", "ABC110_Avelumab",      "ABC130_Bamlanivimab",    # PD-1  | PD-L1 | SARS2
-    "ABC108_Adalimumab",    "ABC149_anti-HIV-gp41",                           # TNF   | gp41
-]
-
-
-# Antibodies whose PDB is NOT in the SAbDab/FoldX cache and is built locally by
-# data_prep/build_complex.py. Explicit complex_id (chain pairing) per antibody.
-# 6oge holds BOTH Fabs (user: B,C,A = Pertuzumab ; D,E,A = Trastuzumab; A = HER2).
-DMS_CID_OVERRIDE: dict[str, str] = {
-    "ABC101_Trastuzumab": "6oge_DE_A",
-    "ABC102_Pertuzumab": "6oge_BC_A",
-    "ABC111_Ipilimumab": "5tru_HL_C",   # chains confirmed by build_complex --inspect
-}
 
 
 def dms_graph_path(cid: str) -> Path:
@@ -573,37 +445,18 @@ def ensure_extra_dirs() -> None:
 # --------------------------------------------------------------------------- #
 from dataclasses import asdict, dataclass, field, fields, is_dataclass  # noqa: E402
 
-CONFIG_DIR = HERE / "configs"
 
 
 @dataclass
 class DataCfg:
-    # When a complex has no cached ProteinMPNN IF logits, run ProteinMPNN at load time and write
-    # the cache (dataset.compute_if_logits), instead of failing. OFF here because on this machine a
-    # missing cache means something is wrong and should be loud; a deployed user who has structures
-    # but no precomputed features turns it on. Needs a ProteinMPNN clone -- see config.MPNN_REPO.
     if_autobuild: bool
-    mutation_mode: str          # {"ala","all"} -- which AA columns to use
-    train_source: str         # which graphs/labels to TRAIN on; val/eval is always DMS.
-                                        # "foldx" = the SAbDab FoldX pseudo-label set (the shipped
-                                        # recipe). "dms" / "dms+skempi" = fine-tune on real ΔΔG
-                                        # inside a CV fold (the ablation arms). "skempi" = SKEMPI v2.
-    label_mode: str    # target encoding. Only the distogram head remains: predict a
-                                        # ΔΔG DISTRIBUTION over n_classes bins on [dist_lo, dist_hi]
-                                        # (needs train.loss=distribution_ce). The ord3 3-class and
-                                        # reg Huber lineages were removed 2026-08-31.
-    dist_lo: float               # distribution mode: lower edge of the ΔΔG bin range (kcal/mol)
-    dist_hi: float                # distribution mode: upper edge of the ΔΔG bin range (kcal/mol)
-    bin_scheme: str            # bin layout: "uniform" (n_classes equal bins on [dist_lo,
-                                        # dist_hi]) or an equal-FREQUENCY scheme (DIST_BIN_SCHEMES;
-                                        # 0 is a hard edge and the stabilising bins are wide, for
-                                        # class balance). n_classes must match the scheme's bin
-                                        # count: nu15 -> 15, nu24 -> 24.
-    label_source: str         # which continuous-ΔΔG cache supplies the TRAIN labels.
-                                        # "foldx" = cache/graphs_reg (SAbDab FoldX saturation, the
-                                        # shipped recipe). "foldx+gp" = that UNION general_protein,
-                                        # used only for the warm-start pretrain. The multi-teacher
-                                        # label mixes were removed 2026-08-31.
+    mutation_mode: str
+    train_source: str
+    label_mode: str
+    dist_lo: float
+    dist_hi: float
+    bin_scheme: str
+    label_source: str
 
 
 @dataclass
@@ -613,19 +466,12 @@ class ModelCfg:
     edge_dim: int
     update_coords: bool
     dropout: float
-    n_targets: int          # 20-AA mutation axis
+    n_targets: int
     n_classes: int
-    # --- pooled readout (vs per-node residue readout): predict each mutation from the
-    #     graph-pooled vector g + the pre-EGNN per-residue identity h0. Tests the value of
-    #     v5's no-pooling, residue-local readout. EGNN-only; same [N,20,3] head shape/loss. ---
-    pool_readout: bool          # True -> pooled-graph readout (vs per-node residue readout)
-    pool_readout_pool: str     # node->graph pooling for the readout: {"mean","sum","attn"}
-    # --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
-    #     attached per node (-m jinddg.data.build_if_logits -> cache/if_logits; dataset.attach_if). The
-    #     [N,20] structure-conditioned log P(aa|structure) is projected and added to the node init,
-    #     then the shared LayerNorm normalises it with the rest of the node init (no separate scaling). ---
-    use_if: bool               # True -> add IF-logit node feature (EGNN.if_proj)
-    if_unbound: bool           # True -> also feed the chain-alone (unbound) log-probs -> 40-d input
+    pool_readout: bool
+    pool_readout_pool: str
+    use_if: bool
+    if_unbound: bool
 
 
 @dataclass
@@ -634,86 +480,50 @@ class TrainCfg:
     lr: float
     weight_decay: float
     batch_size: int
-    loss: str                   # {"emd","focal","huber"} -- huber = continuous-ΔΔG
-                                        # regression (needs data.label_mode=reg, n_classes=1)
-    # --- STAB-TAIL RANKING aux loss (egnn.losses.masked_stab_rank_loss): per-complex pairwise margin
-    # that pushes true strong-stabilizers' tail-mass P[ΔΔG<thresh] above non-stabilizers' -> directly
-    # targets EF@top-p% while distribution_ce keeps bulk. distribution mode only; added via aux_loss_fn.
-    # Named huber_* for historical reasons, but these are NOT huber-only: the shipped
-    # distribution_ce loss reads both (masked_distribution_ce_loss(stab_weight=, stab_thresh=)).
-    # Kept when the huber/emd/focal losses were deleted on 2026-08-31.
-    huber_stab_weight: float      # multiply the loss of cells with ΔΔG < huber_stab_thresh
-    huber_stab_thresh: float    # "stabilizing" cutoff for that upweight
-    stab_rank_weight: float       # 0 = off; λ scaling the stab-tail ranking term added to the loss
-    stab_rank_thresh: float      # stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
-    stab_rank_margin: float       # margin in the softplus(margin-(s_pos-s_neg)) pairwise term
-    stab_rank_neg_cap: int         # hardest-negatives per complex (highest tail-mass non-stabilizers)
+    loss: str
+    huber_stab_weight: float
+    huber_stab_thresh: float
+    stab_rank_weight: float
+    stab_rank_thresh: float
+    stab_rank_margin: float
+    stab_rank_neg_cap: int
     gamma: float
-    alpha: bool                  # inverse-freq class weights
+    alpha: bool
     alpha_power: float
-    select_metric: str     # {macro_f1, acc, auroc_destab, auroc_stab, mean_auroc,
-                                        # spearman, enrich}  (spearman = reg: pooled Spearman(pred,ΔΔG);
-                                        # enrich = dist: per-target MEAN EF@10% for exp ΔΔG<-0.5,
-                                        # ranked by tail-mass P[ΔΔG<-0.5] -- stab-enrichment selection)
-    select_on: str              # checkpoint-selection set: {"val"(meta), "test"(held-out)}
+    select_metric: str
+    select_on: str
     patience: int
-    save_epoch_ckpts: bool      # if true, also write run_dir/ep{e}.pt EVERY epoch (for
-                                        # fixed-epoch per-epoch OOF analysis; large -- clean up after)
+    save_epoch_ckpts: bool
     num_workers: int
     seed: int
-    init_ckpt: str                 # path to a best.pt: load model_state before training
-                                        # (fine-tune); "" = train from scratch
-    init_ckpt_partial: bool     # True -> load init_ckpt by NAME (strict=False) and SKIP the
-                                        # model_kwargs-equality check, so a SUPER-SET architecture (e.g.
-                                        # an extra node-feature projection) can warm-start its shared EGNN
-                                        # from a pretrain that lacks it (new params keep their init).
-                                        # For adding a feature axis.
-    # --- meta-learning example reweighting (Ren et al. 2018) ---
-    use_metalearn: bool          # DEFAULT = L2RW meta-learning (reweight FoldX train by DMS-val
-                                        # loss).
-    meta_lr: float               # virtual SGD step size alpha (~ train.lr)
-    meta_val_batch: int             # 0 = full DMS set every step; >0 = sample K complexes
-    meta_val_source: str        # {"dms","skempi","dms+skempi"} reweighting target;
-                                        # dms+skempi = DMS meta folds UNION SKEMPI pool (leak-free)
-    meta_val_cap: int              # (skempi) per-complex per-step round-robin cap K (balanced cells)
-    meta_val_balance: bool       # (skempi) class-balance the meta-val via BalancedCellSampler
-                                        # (per-complex rarest-class-first, cap K). False = FULL meta-val
-                                        # mask every step (no class-imbalance handling; destab-heavy).
-    meta_val_alpha: bool         # apply the (FoldX inverse-freq) class alpha to the META-VAL loss
-                                        # too. False -> unweighted meta-val (avoid double stab over-emphasis
-                                        # when the meta-val is already class-balanced, e.g. skempi)
-    meta_weight_unit: str   # reweight granularity {"complex","entry"}; every shipped
-                                        # metalearn config overrides this to "entry" (per-mutation:
-                                        # one weight per (residue,target-AA) cell) -- the effective
-                                        # default. "entry" avoids the Ren2018 all-zero collapse that
-                                        # the few-units-per-batch "complex" granularity risks.
-    meta_weight_mode: str      # {"l2rw"=clamp(>=0)+L1 (Ren2018), "softmax"=soft, no hard 0s}
-    meta_temp: float              # softmax temperature on standardized -grad_eps (higher=softer)
-    meta_method: str           # Ren et al. 2018 learning-to-reweight (the only method left)
-                                        #  "ieg"(Zhang 2020, re-weight + re-label; see below)}
-    # --- antigen-cluster grouped K-fold CV (held-out test by antigen 40% seq-id) ---
-    cv_folds: int                   # >0: group DMS (ddG) and affinity (dG) eval sets into K antigen-clustered folds (0 = legacy no-holdout / random meta CV)
-    cv_fold: int                    # which fold index is the held-out TEST set (0..cv_folds-1)
-    # --- EXPERIMENTAL-DMS data-size ablation (how much real ΔΔG does the recipe need?) ---
-    dms_keep_clusters: str         # "" = all. Comma-separated antigen-cluster ids (values of
-                                        # cache/dms_antigen_cluster.json) to KEEP as the experimental
-                                        # DMS set. Applied at BOTH consumption sites so one knob
-                                        # shrinks either recipe identically: the L2RW meta-val probe
-                                        # (meta_cids) and the train_source=dms finetune set
-                                        # (train_cids). Requires cv_folds>0; a held-out cluster in the
-                                        # list, an unknown id, or an empty result raises.
+    init_ckpt: str
+    init_ckpt_partial: bool
+    use_metalearn: bool
+    meta_lr: float
+    meta_val_batch: int
+    meta_val_source: str
+    meta_val_cap: int
+    meta_val_balance: bool
+    meta_val_alpha: bool
+    meta_weight_unit: str
+    meta_weight_mode: str
+    meta_temp: float
+    meta_method: str
+    cv_folds: int
+    cv_fold: int
+    dms_keep_clusters: str
 
 
 @dataclass
 class EvalCfg:
-    split: str                 # {val, test, both}
+    split: str
 
 
 @dataclass
 class WandbCfg:
     enabled: bool
     project: str
-    mode: str                # {online, offline, disabled}
+    mode: str
 
 
 @dataclass

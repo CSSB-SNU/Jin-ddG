@@ -1,0 +1,78 @@
+# dms.yaml -- the DMS roster: which antibodies exist, what they bind, and which are excluded.
+#
+# pdb            antibody dir -> PDB id (null = no structure)
+# target         antibody -> antigen, used to keep same-antigen antibodies on one CV side
+# cid_override   the complexes built locally rather than taken from the FoldX cache
+# exclude_cids   FoldX scFv complexes with a builder bug (duplicate chain -> coincident nodes)
+# exclude_dms_*  dropped from the EXPERIMENTAL side only; the FoldX pseudo-labels keep them
+# epistasis_ab_order  fixed panel order for the per-antibody multi-mutation figures
+pdb:
+  ABC101_Trastuzumab: 6oge
+  ABC102_Pertuzumab: 6oge
+  ABC103_Atezolizumab: 5xxy
+  ABC106_Bevacizumab: 1bj1
+  ABC108_Adalimumab: 3wd5
+  ABC109_Durvalumab: 5xj4
+  ABC110_Avelumab: 5grj
+  ABC111_Ipilimumab: 5tru
+  ABC114_Ustekinumab: 3hmx
+  ABC115_Infliximab: 4g3y
+  ABC117_Pembrolizumab: 5ggs
+  ABC120_anti-BCL2: null
+  ABC121_Cetuximab: 1yy9
+  ABC122_Panitumumab: 5sx4
+  ABC123_Camrelizumab: 7cu5
+  ABC124_Cemiplimab: 7wvm
+  ABC125_Dostarlimab: 7wsl
+  ABC130_Bamlanivimab: 7kmg
+  ABC134_Tixagevimab: 7l7d
+  ABC148_anti-IL2: 6ye3
+  ABC149_anti-HIV-gp41: 3q1s
+  ABC173_anti-GIPR: 6dkj
+  Dupilumab: 6wgl
+target:
+  ABC101_Trastuzumab: HER2
+  ABC102_Pertuzumab: HER2
+  ABC103_Atezolizumab: PD-L1
+  ABC109_Durvalumab: PD-L1
+  ABC110_Avelumab: PD-L1
+  ABC117_Pembrolizumab: PD-1
+  ABC123_Camrelizumab: PD-1
+  ABC124_Cemiplimab: PD-1
+  ABC125_Dostarlimab: PD-1
+  ABC121_Cetuximab: EGFR
+  ABC122_Panitumumab: EGFR
+  ABC108_Adalimumab: TNF
+  ABC115_Infliximab: TNF
+  ABC106_Bevacizumab: VEGF
+  ABC111_Ipilimumab: CTLA4
+  ABC114_Ustekinumab: IL23
+  ABC148_anti-IL2: IL2
+  ABC149_anti-HIV-gp41: gp41
+  ABC173_anti-GIPR: GIPR
+  ABC130_Bamlanivimab: SARS2-RBD
+  ABC134_Tixagevimab: SARS2-RBD
+  Dupilumab: IL4R
+  ABC120_anti-BCL2: BCL2
+cid_override:
+  ABC101_Trastuzumab: 6oge_DE_A
+  ABC102_Pertuzumab: 6oge_BC_A
+  ABC111_Ipilimumab: 5tru_HL_C
+epistasis_ab_order:
+- ABC111_Ipilimumab
+- ABC101_Trastuzumab
+- ABC102_Pertuzumab
+- ABC117_Pembrolizumab
+- ABC110_Avelumab
+- ABC130_Bamlanivimab
+- ABC108_Adalimumab
+- ABC149_anti-HIV-gp41
+exclude_cids:
+- 3h3b_dD_B
+- 4f9l_dD_A
+- 4yjz_lL_E
+- 9mgb_Ee_O
+exclude_dms_abs:
+- ABC173_anti-GIPR
+exclude_dms_cids:
+- 6dkj_HL_C
