@@ -308,8 +308,7 @@ def main() -> int:
     # TRAIN source: "foldx" (default, FoldX graphs from split.json) or "skempi"
     # (fine-tune on SKEMPI v2 graphs from SKEMPI_MANIFEST). val/eval is ALWAYS DMS.
     train_source = cfg.data.train_source
-    label_mode = cfg.data.label_mode            # {"ord3","ord3dms","reg","distribution"}
-    dms_thresh_mode = label_mode == "ord3dms"    # 3-class, DMS labels at DMS cutoffs (0/1)
+    label_mode = cfg.data.label_mode
     reg_mode = label_mode == "reg"               # CONTINUOUS-ΔΔG regression (Huber)
     distribution_mode = label_mode == "distribution"  # ΔΔG DISTRIBUTION over n_classes bins (CE)
     # continuous-ΔΔG target modes share the reg data path (graphs_reg + REG_DMS_LABELS_JSON);
@@ -340,8 +339,6 @@ def main() -> int:
     if cont_mode and cfg.train.meta_val_source not in ("dms", "skempi", "dms+skempi"):
         raise ValueError(f"data.label_mode={label_mode} is only wired for meta_val_source in "
                          "{dms, skempi, dms+skempi} (the SKEMPI meta-val pools now carry continuous ΔΔG)")
-    if dms_thresh_mode and train_source in ("skempi", "dms"):
-        raise ValueError(f"data.label_mode={label_mode} is only wired for train_source=foldx")
     if cont_mode and train_source == "skempi" and not C.SKEMPI_REG_GRAPH_CACHE.exists():
         raise FileNotFoundError(f"cont label_mode + train_source=skempi needs the continuous leak-free "
                                 f"SKEMPI cache {C.SKEMPI_REG_GRAPH_CACHE} (run data_prep.build_skempi_reg_labels)")
@@ -360,50 +357,14 @@ def main() -> int:
                 f"L2RW meta-val probe and the DMS finetune set); got {train_source!r}, whose DMS "
                 f"subset is built in its own branch -- the knob would shrink only part of the "
                 f"experimental data and the run would still exit 0")
-    # ord3dms REUSES the ord3 FoldX train cache (GRAPH_CACHE, kept at -0.85/0.85); only the
-    # DMS val labels are re-binned at the DMS scale. reg uses the precomputed
-    # continuous-ΔΔG FoldX cache (graphs_reg) so loading is as cheap as the class caches.
-    # reg label source: foldx -> graphs_reg (FoldX ΔΔG, default); baddg -> graphs_baddg
-    # (BA-DDG pseudo-label ΔΔG, identical nodes/mask). Controlled FoldX-vs-BA-DDG label swap.
     label_source = getattr(cfg.data, "label_source", "foldx")
     if label_source not in ("foldx", "foldx+gp") and not cont_mode:
         raise ValueError(f"data.label_source={label_source} requires a continuous-ΔΔG "
                          f"label_mode (reg or distribution)")
-    if label_source == "modelpred_self":
-        # leak-free self-distillation: fold_n trains on best-model fold_n's OWN labels
-        reg_cache = C.modelpred_self_cache(cfg.train.cv_fold)
-    elif label_source == "selfdistill":
-        # leak-free SELF-DISTILLATION from the CURRENT DEFAULT (l2rwsr_l3): fold_n trains on the
-        # default fold_n's OWN expected-ΔΔG over the FoldX cells (graphs_selfdistill_f{cv_fold}),
-        # REPLACING the FoldX labels entirely. fold_n's teacher never saw fold_n's held-out DMS, so
-        # OOF on fold_n stays leak-free. Combined with L2RW meta (meta_val_source=dms) as usual.
-        reg_cache = C.selfdistill_self_cache(cfg.train.cv_fold)
-        if not reg_cache.exists():
-            raise FileNotFoundError(
-                f"label_source=selfdistill needs {reg_cache} (run "
-                f"-m jinddg.data.build_selfdistill_labels --fold {cfg.train.cv_fold}) -- it is PER-FOLD")
-    elif label_source in ("mean", "gls"):
-        # Stage-0 teacher-CONSENSUS (build_teacher_consensus.py): the 4 teachers scale-aligned and
-        # combined per cell into ONE target (mean=equal / gls=reliability-weighted). Per-fold (P1pred
-        # is per-fold) so leak-free like p1pred_self. Single cache, NO per-epoch mixing.
-        reg_cache = C.consensus_cache(label_source, cfg.train.cv_fold)
-        if not reg_cache.exists():
-            raise FileNotFoundError(f"label_source={label_source} needs {reg_cache} "
-                                    f"(run -m jinddg.data.build_teacher_consensus --folds {cfg.train.cv_fold})")
-    else:
-        reg_cache = {"baddg": C.BADDG_GRAPH_CACHE, "promptddg": C.PROMPTDDG_GRAPH_CACHE,
-                     "modelpred": C.MODELPRED_GRAPH_CACHE}.get(
-            label_source, C.REG_GRAPH_CACHE)
-    # DIAGNOSTIC density control: swap the FoldX train graphs for a mask-SPARSIFIED copy (same nodes/y,
-    # fewer supervised cells) to test whether the gap is caused by coverage DENSITY.
-    _fx_override = getattr(cfg.data, "foldx_cache_override", "")
-    if _fx_override and label_source == "foldx" and cont_mode:
-        from pathlib import Path as _Path
-        reg_cache = _Path(_fx_override)
-        if not reg_cache.exists():
-            raise FileNotFoundError(f"data.foldx_cache_override={reg_cache} does not exist "
-                                    "(run data_prep/build_foldx_sparsified.py)")
-        print(f"[train] FoldX cache OVERRIDE (density diagnostic): {reg_cache}", flush=True)
+    # Only foldx / foldx+gp remain, and both read the SAbDab FoldX continuous cache; the union is
+    # assembled later via cache_map. The teacher-mix, self-distillation and consensus label sources
+    # that used to branch here were removed 2026-08-31.
+    reg_cache = C.REG_GRAPH_CACHE
     train_cache_dir = reg_cache if cont_mode else C.GRAPH_CACHE
     if cont_mode:
         print(f"[train] {label_mode} TRAIN label source = {label_source} ({train_cache_dir})",
@@ -620,11 +581,9 @@ def main() -> int:
                             weight_decay=cfg.train.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.train.epochs)
 
-    # ord3 selected by pooled Spearman needs continuous DMS ΔΔG -> use reg.json (carries BOTH
-    # dms_class for the class metrics AND a continuous 'ddg' for Spearman(P[destab]-P[stab], ΔΔG)).
-    dms_labels_path = (C.ORD3DMS_DMS_LABELS_JSON if dms_thresh_mode
-                       else C.REG_DMS_LABELS_JSON if (cont_mode or cfg.train.select_metric == "spearman")
-                       else C.DMS_LABELS_JSON)
+    # The distogram head is selected on pooled Spearman, which needs a continuous DMS ΔΔG, so the
+    # reg label file is the one to read (it carries both the class and the continuous value).
+    dms_labels_path = C.REG_DMS_LABELS_JSON if cont_mode else C.DMS_LABELS_JSON
     by_cid = load_dms_labels(dms_labels_path) if dms_labels_path.exists() else {}
     use_dms_val = bool(val_cids and by_cid)
 

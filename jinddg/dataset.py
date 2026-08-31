@@ -243,25 +243,23 @@ _SAT_REG: dict | None = None            # lazily-loaded FoldX saturation ΔΔG m
 
 
 def _load_foldx_ddg() -> dict:
-    """{cid: {(chain,label_seq): {aa_idx: ddG}}} read straight from the FoldX ΔΔG TSV.
+    """{cid: {(chain,label_seq): {aa_idx: ddG}}} read straight from the FoldX saturation TSV.
 
-    Prefers the 20-AA saturation table; falls back to the alanine-only one, where every entry lands
-    in aa_idx 0 ('A'). Non-standard target residues (X) are skipped -- they have no column on the
-    20-wide mutation axis.
+    Non-standard target residues (X) are skipped -- they have no column on the 20-wide mutation
+    axis. The alanine-only table it used to fall back to is gone: it was a strict subset of the
+    saturation scan, and nothing has trained on alanine-only since the mutation axis went to 20.
 
     Inlined from data_prep/prepare_graphs.py on 2026-08-31: this was dataset.py's last dependency on
     the data-prep package, and it is 25 lines of TSV parsing. Keeping it here is what lets training
     and inference run from this module alone, with data_prep excluded from the deployed package."""
     import pandas as pd
-    sat = C.DDG_SAT_TSV.exists()
-    cols = ["complex_id", "chain", "label_seq", "ddG"] + (["mut_aa"] if sat else [])
-    df = pd.read_csv(C.DDG_SAT_TSV if sat else C.DDG_TSV, sep="\t", usecols=cols)
+    df = pd.read_csv(C.DDG_SAT_TSV, sep="\t",
+                     usecols=["complex_id", "chain", "label_seq", "mut_aa", "ddG"])
     df["ddG"] = pd.to_numeric(df["ddG"], errors="coerce")
     df = df.dropna(subset=["ddG"])
-    muts = df["mut_aa"] if sat else ["A"] * len(df)
     out: dict = {}
-    for cid, chain, ls, mt, ddg in zip(df["complex_id"], df["chain"], df["label_seq"], muts,
-                                       df["ddG"]):
+    for cid, chain, ls, mt, ddg in zip(df["complex_id"], df["chain"], df["label_seq"],
+                                       df["mut_aa"], df["ddG"]):
         aa_i = C.aa_to_idx(str(mt))
         if aa_i >= C.N_TARGETS:                  # X / non-standard target -> no column for it
             continue

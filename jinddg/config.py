@@ -39,13 +39,18 @@ FOLDX = _ext("MLDDG_FOLDX", "/home/psh/FoldX")
 
 GRAPH_DIR = FOLDX / "data" / "graph_residue"        # input interface graphs (<cid>.pt)
 COMPLEX_DIR = FOLDX / "data" / "complexes"          # <cid>.pdb (label_seq numbering) + <cid>.json
-DDG_TSV = FOLDX / "results" / "ddg_results.tsv"     # FoldX ALA-scan labels
 DDG_SAT_TSV = FOLDX / "results" / "ddg_saturation.tsv"  # full saturation (all 20 AA)
 CDR_CLUSTER = FOLDX / "data" / "cdr_cluster.tsv"    # complex_id -> cluster_rep (leakage control)
 DMS_CSV = FOLDX / "data" / "dms_point_mutations.csv"
 DMS_EXP_DIR = FOLDX / "data" / "dms_exp"
 
-CACHE_DIR = Path("/public_data02/psh/affinity_cache")   # moved off /home (was HERE/"cache")
+# Every prepared input the model reads -- graphs, labels, IF logits, splits. It was hardcoded to the
+# scratch filesystem this project was developed on, which made the package unusable anywhere else;
+# it is the ONE path a recipient must set. Falls back to <repo>/cache, so a fresh clone works with
+# no environment at all, and then to the development location if that is what is actually there.
+_DEV_CACHE = Path("/public_data02/psh/affinity_cache")
+CACHE_DIR = (Path(os.environ["MLDDG_CACHE"]) if os.environ.get("MLDDG_CACHE")
+             else _DEV_CACHE if _DEV_CACHE.exists() else HERE / "cache")
 
 # --------------------------------------------------------------------------- #
 # GRAPH GENERATION NAMESPACE (env MLGRAPH_NS)                                   #
@@ -84,113 +89,16 @@ DMS_GRAPH_CACHE = CACHE_DIR / f"dms_graphs{GRAPH_NS}"   # expanded EVAL graphs f
 EXTRA_DIR = CACHE_DIR / "extra"                     # complexes built here (not in SAbDab/FoldX)
 EXTRA_CIF = EXTRA_DIR / "cif"
 SPLIT_JSON = CACHE_DIR / "split.json"
-CDR_CLUSTER90_FOLDX = CACHE_DIR / "cdr_cluster90_foldx.tsv"  # complex_id->cluster_rep, CDR 90% (epoch sampling)
 DMS_LABELS_JSON = CACHE_DIR / "dms_labels.json"
-# ord3dms label caches: 3-class with DMS-scale cutoffs (0/1.0). FoldX train REUSES GRAPH_CACHE
-# (kept at -0.85/0.85); only the DMS val labels are re-binned at the DMS scale.
-ORD3DMS_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_ord3dms.json"
 # reg (regression) mode: DMS val labels carry continuous ΔΔG (measured only, non_binding
 # dropped). FoldX train target is the continuous ΔΔG looked up from the saturation TSV at
 # load time (no new cache).
 REG_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_reg.json"
 REG_GRAPH_CACHE = CACHE_DIR / f"graphs_reg{GRAPH_NS}"   # FoldX train graphs, y = CONTINUOUS ΔΔG
-#   (float, baked once from the saturation TSV so reg training loads it directly -- no
-#   per-__getitem__ ΔΔG lookup / per-worker saturation reload).
-# ddgsrc single-mut fine-tune cache (train_source=dms+ddgsrc): DB ddg_sources SINGLES baked into the
-# graphs_reg schema (structure copied from cache/ddg_sources/graphs, node order preserved). ddg-kind
-# cells -> y/mask (distogram-CE); ranking-kind cells (apparent_kd/enrichment/proxy_ratio) -> rank_mask +
-# binding, y = RT-converted proxy ΔΔG, mask=0 (CE never touches them; a within-complex ranking loss does).
-DDGSRC_REG_GRAPH_CACHE = CACHE_DIR / "ddgsrc_graphs_reg"
-# BA-DDG pseudo-label caches: same nodes/edges/mask as graphs_reg, but y = BA-DDG predicted
-# ΔΔG (instead of FoldX). Lets the best model train on BA-DDG pseudo-labels (data.label_source
-# = baddg) as a controlled FoldX-vs-BA-DDG swap. BADDG_SAT_CSV = the raw per-(cid,node,aa)
-# BA-DDG predictions over graphs_reg's FoldX-labelled cells (built by bench.predict_ba
-# --rows foldx_reg); BADDG_GRAPH_CACHE = those baked into graphs_reg-schema graphs.
-BADDG_SAT_CSV = CACHE_DIR / "ba_ddg_foldx.csv"
-BADDG_GRAPH_CACHE = CACHE_DIR / f"graphs_baddg{GRAPH_NS}"
-# UNSUPERVISED IF-derived TEACHER caches (graphs_reg schema; same node order + FoldX mask, y replaced with
-# an RT-scaled ProteinMPNN / BA-cycle ΔΔG from the cached bound/unbound IF logits). For the 3-teacher mix
-# (label_source=foldx+proteinmpnn+bacycle): each covers BOTH SAbDab and general_protein cids (data_prep/
-# build_mpnn_bacycle_teachers.py). MPNN ΔΔG=-RT·Δlog P_bound; BA-cycle ΔΔG=-RT·(Δbound-Δunbound).
-MPNN_TEACHER_CACHE = CACHE_DIR / f"graphs_mpnn{GRAPH_NS}"
-BACYCLE_TEACHER_CACHE = CACHE_DIR / f"graphs_bacycle{GRAPH_NS}"
-# Double-mutation FoldX labels. RETIRED SURFACE: these fed the DoubleMutModel pair head, deleted
-# 2026-08-31. Kept only because analysis/plot_double_hist_dnu15.py and
-# analysis/scratch_check_dms_double_coverage.py still read them; both are prune candidates, and
-# nothing in the deployed multi-mutation path (PairformerEpi) touches either constant.
-# FOLDX_DOUBLE_LABELS_JSONL = the FoldX-scored double-mutant binding ΔΔG
-# over multimut_candidates (bench/foldx_multimut.py -> build_multimut_labels.py, n_mut==2 records;
-# schema {cid, combo_id, n_mut, muts:[{node_idx,aa_idx,wt_idx,mt_aa}], ddg, src:"foldx_multi"}).
-# DOUBLE_MUT_CACHE = those grouped per cid into sparse index tensors {idx_i,idx_j,aa_i,aa_j,wt_i,
-# wt_j,ddg} (data_prep/build_double_mut_cache.py); node_idx indexes the graphs_reg node order, so
-# the pair head gathers cells [i, j, aa_i*20+aa_j] directly.
-FOLDX_DOUBLE_LABELS_JSONL = CACHE_DIR / "foldx_double_labels.jsonl"
-DOUBLE_MUT_CACHE = CACHE_DIR / "double_mut_foldx"
-
-
-
-# FoldX TRIPLE (n_mut==3) pseudo-labels: foldx_multi_labels.jsonl holds {cid,combo_id,n_mut,muts:
-# [{node_idx,aa_idx,wt_idx,mt_aa}],ddg,src} with node_idx already in graphs_reg node order (same as
-# the double file). TRIPLE_MUT_CACHE = those grouped per cid into sparse tensors {nodes[T,3],aas[T,3],
-# wts[T,3],ddg[T]} (data_prep/build_foldx_triple_cache.py) for the composed multi-mut training path.
-FOLDX_MULTI_LABELS_JSONL = CACHE_DIR / "foldx_multi_labels.jsonl"
-TRIPLE_MUT_CACHE = CACHE_DIR / "triple_mut_foldx"
-
-
-def triple_mut_path(cid: str) -> "Path":
-    return TRIPLE_MUT_CACHE / f"{cid}.pt"
-
-
-# Prompt-DDG pseudo-label caches: IDENTICAL role to the BA-DDG ones above but the predictor is
-# Prompt-DDG (lirongwu/prompt-ddg, microenvironment-aware prompt model). PROMPTDDG_SAT_CSV = raw
-# per-(cid,node,aa) Prompt-DDG predictions over graphs_reg's FoldX cells (built by
-# bench.predict_prompt_ddg --rows foldx_reg, sharded); PROMPTDDG_GRAPH_CACHE = those baked into
-# graphs_reg-schema graphs (data.label_source=promptddg).
-PROMPTDDG_SAT_CSV = CACHE_DIR / "prompt_ddg_foldx.csv"
-PROMPTDDG_GRAPH_CACHE = CACHE_DIR / f"graphs_promptddg{GRAPH_NS}"
-# best-model (esm_reg 5-fold CV ENSEMBLE) ΔΔG pseudo-labels over the SAME FoldX cells:
-# graphs_reg drop-in with y = mean grid prediction of the 5 esm_reg_cv folds (mask unchanged).
-# A third reg TRAIN label source (data.label_source=modelpred) alongside foldx / baddg.
-MODELPRED_GRAPH_CACHE = CACHE_DIR / f"graphs_modelpred{GRAPH_NS}"
 # Per-fold LEAK-FREE self-label caches: graphs_modelpred_f{n} = best-model fold_n's OWN grid
 # predictions (NOT the 5-fold ensemble). Training modelpred fold_n on graphs_modelpred_f{n} never
 # sees fold_n's held-out antigen DMS (fold_n excluded it from L2RW meta), so the self-distillation
 # is fully leak-free. Selected by data.label_source=modelpred_self (fold-matched per cv_fold).
-
-
-def modelpred_self_cache(fold) -> "Path":
-    return CACHE_DIR / f"graphs_modelpred_f{int(fold)}"
-
-
-# Per-fold LEAK-FREE Phase-I (DMS+SKEMPI distribution model) self-label caches: graphs_p1pred_f{n}
-# = p1_dms_skempi fold_n's expected-ΔΔG predictions over the FoldX cells. fold_n never saw fold_n's
-# held-out antigen DMS, so using it as a 4-way-mix pseudo-label source is leak-free per fold.
-def p1pred_self_cache(fold) -> "Path":
-    return CACHE_DIR / f"graphs_p1pred_f{int(fold)}"
-
-
-# Per-fold LEAK-FREE SELF-DISTILLATION caches: graphs_selfdistill_f{n} = the default single-mutation
-# model's own expected-ΔΔG predictions over the FoldX cells, taken from fold n's checkpoint. fold n
-# never saw fold n's held-out antigen DMS, so training a fresh student on it and evaluating OOF on
-# fold n is leak-free per fold. Consumed by data.label_source=selfdistill (REPLACES FoldX,
-# fold-matched per cv_fold).
-# STALE PATH WARNING (2026-08-28): the builder that wrote these (build_selfdistill_labels.py) and
-# the teacher checkpoints it read (ckpt/l2rwsr_l3_cv_f{n}/ep5) are both gone -- the arm was a
-# NEGATIVE result (self-distillation hurt bulk ρ and collapsed the stabilizer tail; see memory
-# `selfdistill-default-result`). The cache path is kept because label_source=selfdistill still
-# accepts it, but nothing in the repo can regenerate it.
-def selfdistill_self_cache(fold) -> "Path":
-    return CACHE_DIR / f"graphs_selfdistill_f{int(fold)}"
-
-
-# Per-fold teacher-CONSENSUS caches (built by data_prep/build_teacher_consensus.py): the 4 teacher
-# pseudo-labels {FoldX, BA-ddG, prompt-ddG, P1pred(fold)} scale-ALIGNED to a common ΔΔG frame and
-# combined per cell into ONE target. kind: "mean" (equal-weight aligned mean), "gls" (reliability
-# ρ²/(1-ρ²)-weighted aligned mean), "rawmean" (naive raw mean, no alignment). Each graph also carries
-# a baked `disagreement [N,20]` = aligned-space per-cell teacher std (for Stage-2 uncertainty). Same
-# nodes/edges/mask as graphs_reg (IF/eval attach unchanged). P1pred is per-fold so these are per-fold.
-def consensus_cache(kind: str, fold) -> "Path":
-    return CACHE_DIR / f"graphs_{kind}_f{int(fold)}"
 
 
 # Per-cid FULL-complex backbone structure. Built for the retired MPNNDist backbone; still built and
@@ -227,30 +135,6 @@ IF_LOGITS_CACHE = CACHE_DIR / "if_logits"
 
 def if_logits_path(cid: str) -> "Path":
     return IF_LOGITS_CACHE / f"{cid}.pt"
-
-
-# BA-cycle ddG input-FEATURE cache: IDENTICAL role to if_logits above, but the per-residue signal is
-# the BA-cycle (aim-uofa/BA-DDG, --mode ba_cycle) UNSUPERVISED thermodynamic-cycle ΔΔG over the 20 AAs
-# (a [L,20] grid: ddg[res, mt] = ΔΔG of mutating res's WT -> AA_ORDER[mt]; WT column / unscored = 0).
-# Computed over ALL nodes of the SAbDab (graphs_reg) + DMS (dms_graphs) cached graphs by
-# bench.predict_ba --mode ba_cycle --rows {foldx_all,dms_all} (CSV shards), then baked into a per-cid
-# graph-order-agnostic cache by data_prep/build_bacycle_feat.py. Stores seq_map{(chain,label_seq):row}
-# so dataset.attach_bacycle maps graph nodes -> rows (same mechanism as attach_if). Leak-free (no
-# labels) -> built ONCE, shared across all CV folds. Used via model.use_bacycle (input feature).
-BACYCLE_CACHE = CACHE_DIR / "bacycle"
-
-
-def bacycle_path(cid: str) -> "Path":
-    return BACYCLE_CACHE / f"{cid}.pt"
-
-
-# RDE-Network (luost26/RDE-PPI) pseudo-label caches: cache/graphs_reg drop-ins whose y = RDE-Network
-# ΔΔG over both partners (antibody-side + antigen-side merged; built by -m jinddg.data.build_rde_labels
-# from cache/rde_foldx*.csv shards). SKEMPI variant = saturation RDE labels on the leak-free SKEMPI
-# graphs. RDE only mutates the "ligand" partner, so both-sides coverage = a default pass + a --swap
-# pass merged. Another pseudo-label source for the mix (label_source=...+rde).
-RDE_GRAPH_CACHE = CACHE_DIR / f"graphs_rde{GRAPH_NS}"
-RDE_SKEMPI_GRAPH_CACHE = CACHE_DIR / "skempi" / "graphs_rde"   # = SKEMPI_DIR/graphs_rde (defined later)
 
 
 # general_protein: 41k FoldX-saturation general protein-protein dimers (same interface binding-ΔΔG
@@ -336,98 +220,12 @@ def pred_dump(name: str) -> Path:
     stem, dot, ext = name.rpartition(".")
     return CACHE_DIR / (f"{stem}{GRAPH_NS}{RUN_NS}{dot}{ext}" if dot else f"{name}{GRAPH_NS}{RUN_NS}")
 
-# --------------------------------------------------------------------------- #
-# Graph-level dG head (jointly trained with the residue ddG head).
-#   train label  : FoldX WT complex binding dG  (results/<cid>/foldx/wt_bind.json)
-#   val   label  : real SAbDab affinity Kd (M)  (data/affinity_cluster_map.csv)
-# Antigen 40% seq-id clustering (data/seqs/*) groups complexes into CV folds.
-# --------------------------------------------------------------------------- #
-AFFINITY_CLUSTER_MAP = FOLDX / "data" / "affinity_cluster_map.csv"  # cid,affinity_M,ag_cluster_seqid40,ab_cluster_cdr90,...
-ANTIGEN_INDEX = FOLDX / "data" / "seqs" / "antigen_index.tsv"       # complex_id \t antigen_chain \t seq_hash
-ANTIGEN40_CLUSTER = FOLDX / "data" / "seqs" / "antigen40_cluster.tsv"  # rep_hash \t member_hash (mmseqs 40%)
-DG_TRAIN_META_JSON = CACHE_DIR / "dg_train_meta.json"             # {cid: {dg, ag_cluster, ab_cluster}}  FoldX WT dG + clusters
-DG_VAL_AFFINITY_JSON = CACHE_DIR / "dg_val_affinity.json"          # {cid: {kd_M, ag_cluster, ab_cluster}}  experimental Kd + clusters
 DMS_ANTIGEN_CLUSTER_JSON = CACHE_DIR / "dms_antigen_cluster.json"  # {cid: ag_cluster} for DMS complexes
-DDGSRC_DMS_EXCLUDE_JSON = CACHE_DIR / "ddgsrc_dms_exclude.json"    # {leak: {ddg_sources_cid: [DMS antigen names]}} 40% mmseqs DMS-antigen vs ddg_sources-antigen leak map (build_ddgsrc_dms_exclude.py)
-# iAlign+seqid DB->held-out leak map (build_ialign_clusters.py): a DB cid leaks a DMS antigen iff
-# iAlign interface IS-score>=0.3 (ab=1chain, ag=1chain) AND antigen seq-id>=40% (epitope-aware). SAME
-# schema as DDGSRC_DMS_EXCLUDE_JSON so the trainer swaps in one line. DMS split stays mmseqs (unchanged).
-IALIGN_HOME = _ext("MLDDG_IALIGN_HOME", "/home/psh/tools/ialign")                      # iAlign install (Perl driver + IS-align)
-IFACE_PDB_CACHE = CACHE_DIR / "iface_pdb"                         # <cid>.pdb merged 2-chain (ab='A', ag='B')
-IALIGN_SCORES_TSV = CACHE_DIR / "ialign_scores.tsv"              # cached pairwise IS-scores (DB x DMS)
 IALIGN_ABAG_DIR = CACHE_DIR / "ialign_abag"                       # analysis/ialign_abag_clusters.py workspace
 IALIGN_SCORES_DMS_TSV = IALIGN_ABAG_DIR / "ialign_scores_dms.tsv"  # '<cid1>\t<cid2>\t<IS-score>' append-only;
-                                                                 # also holds the (DMS target x SKEMPI homolog)
-                                                                 # pairs written by
-                                                                 # analysis/audit_residual_leak_iscore.py
-IALIGN_DMS_EXCLUDE_JSON = CACHE_DIR / "ddgsrc_dms_exclude_ialign.json"   # {leak: {ddg_sources_cid: [DMS names]}}
-                                                                 # ACTUAL builder output (build_ddgsrc_dms_exclude_ialign.py);
-                                                                 # epitope-aware seqid>=40% AND IS-score>=0.3. Preferred over
-                                                                 # the mmseqs-only DDGSRC_DMS_EXCLUDE_JSON when present.
-DDGSRC_INTERACTIONS_JSON = CACHE_DIR / "ddgsrc_interactions.json" # {ddg_sources_cid: interaction} (abag/ppi/tcr_pmhc) for the
                                                                  # data.ddgsrc_interactions=abag_tcr TRAIN filter (build_ddgsrc_reg_labels.py)
 IS_SCORE_THRESHOLD = 0.3
-ANTIGEN_SEQID_MIN = 0.4
-
 # --------------------------------------------------------------------------- #
-
-# Per-node TORSION-ANGLE features (build_torsion_node_feats.py): sin/cos of backbone
-# phi/psi/omega + sidechain chi1..chi4 = 14 dims; undefined angles (chain termini / absent
-# chi) -> (sin,cos)=(0,0). Two caches aligned to the train and DMS-eval residue graphs.
-TORSION_NODE_CACHE = CACHE_DIR / "torsion_graphs"      # aligned to GRAPH_CACHE (train)
-TORSION_NODE_DMS_CACHE = CACHE_DIR / "torsion_dms_graphs"  # aligned to DMS_GRAPH_CACHE (eval)
-TORSION_NODE_VERSION = 1
-TORSION_DIM = 14                                       # [sin,cos] x (phi,psi,omega,chi1..chi4)
-
-# Per-node BIOPHYSICAL features (build_bpf_node_feats.py): structure-derived per-residue context,
-# aligned to each residue graph's node order (SAME join contract as the other node-feature caches: row j <-> node j).
-# ONE 16-channel cache is baked once (leak-free, no labels); model.bpf_groups slices the active
-# columns per experiment arm. Channels (fixed order = BPF_CHANNELS; each pre-normalised to ~O(1)):
-#   0-2  SASA/burial : rSASA in complex, rSASA isolated-side, dSASA_rel (fraction buried on binding)
-#   3-7  contacts    : cross-side heavy-atom contact counts (total<5A, hbond N/O<3.5A, salt<4A,
-#                      hydrophobic C-C<4.5A) + is_interface flag
-#   8-10 P-SEA SSE   : 3-state secondary-structure one-hot [helix, sheet, coil] (Cα geometry)
-#   11-12 packing    : Cβ neighbour count (<10A), weighted contact number Σ1/d²
-#   13-15 physchem   : WT residue formal charge, Kyte-Doolittle hydropathy, residue volume
-# Two companion caches (train and DMS-eval residue graphs differ per cid), like torsion.
-BPF_NODE_CACHE = CACHE_DIR / "bpf_graphs"              # aligned to GRAPH_CACHE (train)
-BPF_NODE_DMS_CACHE = CACHE_DIR / "bpf_dms_graphs"      # aligned to DMS_GRAPH_CACHE (eval)
-BPF_NODE_VERSION = 1
-BPF_CHANNELS = [
-    "rsasa_complex", "rsasa_unbound", "dsasa_rel",
-    "n_contact_total", "n_contact_hbond", "n_contact_salt", "n_contact_hphob", "is_interface",
-    "sse_helix", "sse_sheet", "sse_coil",
-    "packing_cb", "packing_wcn",
-    "phys_charge", "phys_hydropathy", "phys_volume",
-]
-BPF_DIM = len(BPF_CHANNELS)                            # 16
-# group name -> channel indices. "all"/"geom"/"phys" are the 3-arm split; the finer groups
-# (sasa/contacts/sse/packing) enable optional leave-one-in attribution arms.
-BPF_GROUP_CHANNELS = {
-    "all":      list(range(BPF_DIM)),
-    "geom":     list(range(0, 13)),                   # SASA + contacts + SSE + packing (structural context)
-    "phys":     [13, 14, 15],                         # WT charge/hydropathy/volume (aa-identity physchem)
-    "sasa":     [0, 1, 2],
-    "contacts": [3, 4, 5, 6, 7],
-    "sse":      [8, 9, 10],
-    "packing":  [11, 12],
-}
-
-
-def bpf_select_cols(groups: str) -> list[int]:
-    """Resolve a bpf_groups spec ('all', 'geom', 'phys', or a '+'-joined set like 'sasa+packing')
-    to a sorted unique list of channel indices into BPF_CHANNELS."""
-    cols: set[int] = set()
-    for g in str(groups).split("+"):
-        g = g.strip()
-        if not g:
-            continue
-        if g not in BPF_GROUP_CHANNELS:
-            raise ValueError(f"unknown bpf group '{g}'; known: {sorted(BPF_GROUP_CHANNELS)}")
-        cols.update(BPF_GROUP_CHANNELS[g])
-    if not cols:
-        raise ValueError(f"bpf_groups={groups!r} selected no channels")
-    return sorted(cols)
 
 # --------------------------------------------------------------------------- #
 # SKEMPI v2 fine-tuning. Train graphs are built per chain-resolved #Pdb complex
@@ -457,11 +255,6 @@ SKEMPI_METAVAL_LABELS = SKEMPI_DIR / "metaval_labels.json"
 SKEMPI_METAVAL_MANIFEST = SKEMPI_DIR / "metaval_manifest.txt"
 SKEMPI_METAVAL_ABAG_LABELS = SKEMPI_DIR / "metaval_abag_labels.json"
 SKEMPI_METAVAL_ABAG_MANIFEST = SKEMPI_DIR / "metaval_abag_manifest.txt"
-# overlap-check assets (mmseqs easy-cluster --min-seq-id 0.4 of DMS ∪ SKEMPI antigens)
-SKEMPI_CLUSTER_TSV = SKEMPI_OVERLAP_DIR / "clust_out_cluster.tsv"  # rep<TAB>member
-SKEMPI_DMS_IDS_TXT = SKEMPI_OVERLAP_DIR / "dms_ids.txt"            # "ANTIGEN|pdb_chain" per DMS antibody
-
-
 def skempi_graph_path(cid: str) -> Path:
     return SKEMPI_GRAPH_CACHE / f"{cid}.pt"
 
@@ -518,24 +311,6 @@ def ddg_to_class(ddg: float, lo: float | None = None, hi: float | None = None) -
 # In FoldX-dG units a F-fold Kd ratio is RT*ln(F) kcal/mol; in log10(Kd) it is log10(F).
 # --------------------------------------------------------------------------- #
 import math as _math
-
-
-# --- dG_objective="classify": ordinal 3-class binning (the -1/0/1 categorization) ----
-# FoldX WT dG (kcal/mol) for train, experimental Kd (M) for val; class 0=strong .. 2=weak.
-DG_LO = -17.85          # FoldX WT binding dG (kcal/mol)
-DG_HI = -12.66
-AFF_LO_M = 0.9e-9       # 0.9 nM
-AFF_HI_M = 12.0e-9      # 12 nM
-
-
-def dg_class(dg: float) -> int:
-    """FoldX WT binding dG (kcal/mol) -> ordinal class {0=strong,1=mid,2=weak}."""
-    return 0 if dg < DG_LO else (2 if dg >= DG_HI else 1)
-
-
-def aff_class(kd_M: float) -> int:
-    """Experimental Kd (Molar) -> ordinal class {0=strong,1=mid,2=weak}."""
-    return 0 if kd_M < AFF_LO_M else (2 if kd_M >= AFF_HI_M else 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -723,34 +498,6 @@ def dms_graph_path(cid: str) -> Path:
     """Graph used for DMS eval: the expanded one if built, else the interface graph."""
     p = DMS_GRAPH_CACHE / f"{cid}.pt"
     return p if p.exists() else GRAPH_CACHE / f"{cid}.pt"
-
-
-def torsion_node_path(cid: str) -> Path:
-    """Companion per-node torsion features aligned to the TRAIN residue graph."""
-    return TORSION_NODE_CACHE / f"{cid}.pt"
-
-
-def torsion_node_dms_path(cid: str) -> Path:
-    """Companion per-node torsion features aligned to the DMS eval residue graph; falls
-    back to the train-aligned cache when dms_graph_path fell back to GRAPH_CACHE."""
-    p = TORSION_NODE_DMS_CACHE / f"{cid}.pt"
-    if p.exists():
-        return p
-    return TORSION_NODE_CACHE / f"{cid}.pt"
-
-
-def bpf_node_path(cid: str) -> Path:
-    """Companion per-node biophysical features aligned to the TRAIN residue graph."""
-    return BPF_NODE_CACHE / f"{cid}.pt"
-
-
-def bpf_node_dms_path(cid: str) -> Path:
-    """Companion per-node biophysical features aligned to the DMS eval residue graph; falls
-    back to the train-aligned cache when dms_graph_path fell back to GRAPH_CACHE."""
-    p = BPF_NODE_DMS_CACHE / f"{cid}.pt"
-    if p.exists():
-        return p
-    return BPF_NODE_CACHE / f"{cid}.pt"
 
 
 def complex_json_path(cid: str) -> Path:
