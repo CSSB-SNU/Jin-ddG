@@ -26,7 +26,7 @@ from sklearn.metrics import (confusion_matrix, precision_recall_fscore_support,
                              roc_auc_score)
 
 from jinddg import config as C
-from jinddg.dataset import attach_atoms, attach_if, attach_mpnn, collate, to_device
+from jinddg.dataset import attach_if, attach_mpnn, collate, to_device
 from jinddg.egnn import build_model, expected_ddg_from_logits
 
 
@@ -84,7 +84,6 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
     model.eval()
     reg = reg or (dist is not None)                  # distribution -> continuous (reg) scoring path
     skempi = (source == "skempi")
-    want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
     want_torsion = hasattr(model, "tors_proj")       # EGNN(use_torsion) -> needs tors_feat
     want_bpf = hasattr(model, "bpf_proj")            # EGNN(use_bpf) -> needs bpf_feat
     want_mpnn = False   # the MPNNDist backbone was removed 2026-08-31
@@ -107,8 +106,6 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         used_cids.append(cid)
         gp = C.skempi_graph_path(cid) if skempi else C.dms_graph_path(cid)
         d = torch.load(gp, map_location="cpu", weights_only=False)
-        if want_atoms:
-            attach_atoms(d, cid, dms=True, required=True)
         if want_torsion:
             from jinddg.dataset import attach_torsion
             attach_torsion(d, cid, dms=not skempi, required=True)

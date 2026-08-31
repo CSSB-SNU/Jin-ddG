@@ -32,7 +32,6 @@ model:
   n_targets: 20
   n_classes: 32
   target_aware_head: false
-  use_atom_graph: false
 
 train:
   epochs: 60

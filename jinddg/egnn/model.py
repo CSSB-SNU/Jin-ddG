@@ -19,60 +19,8 @@ from __future__ import annotations
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from jinddg import config as C
-
-
-class LoRALinear(nn.Linear):
-    """nn.Linear + a trainable low-rank adapter (Hu et al. 2021). Subclasses nn.Linear so the base
-    `weight`/`bias` keep their ORIGINAL state-dict names -> a pretrained (non-LoRA) checkpoint loads
-    straight in by name (strict=False), and the adapter (lora_A/lora_B) starts as a no-op (B=0 ->
-    Δ=0) so the warm-started model == the base at step 0. Only lora_A/lora_B are trained; the base
-    weight/bias are frozen -> the pretrained representation is preserved (catastrophic-forgetting
-    mitigation). Δ = (dropout(x) @ A^T) @ B^T * (alpha/r)."""
-
-    @classmethod
-    def from_linear(cls, lin: nn.Linear, r: int, alpha: float, dropout: float = 0.0) -> "LoRALinear":
-        obj = cls(lin.in_features, lin.out_features, bias=lin.bias is not None)
-        obj.weight = lin.weight                          # REUSE base params (loaded from ckpt) ...
-        obj.bias = lin.bias
-        obj.weight.requires_grad_(False)                 # ... and freeze them
-        if obj.bias is not None:
-            obj.bias.requires_grad_(False)
-        obj.r = int(r)
-        obj.scaling = float(alpha) / float(r)
-        obj.lora_A = nn.Parameter(torch.zeros(r, lin.in_features))
-        obj.lora_B = nn.Parameter(torch.zeros(lin.out_features, r))
-        nn.init.kaiming_uniform_(obj.lora_A, a=5 ** 0.5)  # A random, B zero -> Δ starts exactly 0
-        obj.lora_drop = nn.Dropout(dropout) if dropout > 0 else nn.Identity()
-        return obj
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        base = F.linear(x, self.weight, self.bias)
-        delta = (self.lora_drop(x) @ self.lora_A.t()) @ self.lora_B.t()
-        return base + delta * self.scaling
-
-
-def inject_lora(model: nn.Module, r: int = 8, alpha: float = 16.0, dropout: float = 0.0,
-                targets: str = "all") -> int:
-    """Replace targeted nn.Linear submodules of `model` with LoRALinear IN PLACE. `targets`:
-    'all' (every nn.Linear), or a comma list of module-name prefixes to match ('layers','head',
-    'if_proj', ...). Returns the number of layers adapted."""
-    want = None if targets == "all" else [t.strip() for t in targets.split(",") if t.strip()]
-
-    def match(qualified: str) -> bool:
-        return want is None or any(qualified == w or qualified.startswith(w + ".") for w in want)
-
-    n = 0
-    for mod_name, module in model.named_modules():
-        for child_name, child in list(module.named_children()):
-            if isinstance(child, nn.Linear) and not isinstance(child, LoRALinear):
-                qualified = f"{mod_name}.{child_name}" if mod_name else child_name
-                if match(qualified):
-                    setattr(module, child_name, LoRALinear.from_linear(child, r, alpha, dropout))
-                    n += 1
-    return n
 
 
 def _mlp(sizes: list[int], act=nn.SiLU, last_act=False) -> nn.Sequential:
@@ -182,7 +130,7 @@ class EGNN(nn.Module):
             self.bpf_proj = nn.Linear(len(cols), dim)
             # zero-init -> the added feature contributes 0 at step 0, so a warm-started model is
             # IDENTICAL to the baseline at init and learns the bpf residual from there (same trick as
-            # coord_mlp / var_head / LoRA-B here). Gradients still flow (dL/dW = dL/dh . bpf^T != 0).
+            # coord_mlp / var_head here). Gradients still flow (dL/dW = dL/dh . bpf^T != 0).
             nn.init.zeros_(self.bpf_proj.weight)
             nn.init.zeros_(self.bpf_proj.bias)
         if use_if:                                    # IF log-probs [N,20] (+[N,20] unbound) -> node
@@ -350,144 +298,47 @@ class EGNN(nn.Module):
         return ddg
 
 
-class HierEGNN(nn.Module):
-    """Hierarchical atom->residue EGNN (GatorAffinity-style). An atom-level GNN runs
-    message passing over a per-complex atom graph (node=element, edge=atoms within
-    5 A, attr=[dist, ab-ag inter/intra]); atom features are pooled into the residue
-    nodes (cross-attention, GatorAffinity Eq.2) and fused with the residue aa/side
-    embedding; then the existing residue EGNN + head produce [N, n_targets, n_classes].
-
-    Every op is OUT-OF-PLACE (index_add, exp, tanh, divide) so the whole forward is
-    double-backward-safe under torch.func.functional_call + create_graph=True, as the
-    L2RW meta-reweighter (metalearn.reweight_step) requires. The atom tower uses
-    update_coords=False, so EGNNLayer builds no coord_mlp (no unused params)."""
-
-    def __init__(self, dim: int = 128, n_layers: int = 4, edge_dim: int = 2,
-                 update_coords: bool = True, dropout: float = 0.1,
-                 n_targets: int = C.N_TARGETS, n_classes: int = C.N_CLASSES,
-                 target_aware_head: bool = False,
-                 d_atom: int = 64, atom_layers: int = 2, atom_edge_dim: int = 2,
-                 att_dim: int = 32, atom_pool: str = "attn",
-                 n_elements: int = C.N_ELEMENTS,
-                 use_if: bool = False, if_unbound: bool = False):
-        super().__init__()
-        self.n_targets = n_targets
-        self.n_classes = n_classes
-        self.target_aware_head = target_aware_head
-        self.atom_pool = atom_pool
-        self.use_if = use_if                       # ProteinMPNN IF log-prob node feat (= default signal)
-        self.if_unbound = if_unbound
-        self.att_scale = 5.0                       # bounds attention logits -> safe exp()
-
-        # --- atom tower ---
-        self.elem_embed = nn.Embedding(n_elements, d_atom)
-        self.atom_in_norm = nn.LayerNorm(d_atom)
-        self.atom_layers = nn.ModuleList(
-            EGNNLayer(d_atom, atom_edge_dim, update_coords=False)
-            for _ in range(atom_layers))
-        if atom_pool == "attn":
-            self.att_q = nn.Linear(dim, att_dim)
-            self.att_k = nn.Linear(d_atom, att_dim)
-            self.att_v = nn.Parameter(torch.zeros(att_dim))   # 0-init -> starts ~uniform (=mean)
-        self.atom_proj = nn.Linear(d_atom, dim)
-
-        # --- residue tower (identical to EGNN) ---
-        self.aa_embed = nn.Embedding(C.N_AA, dim)
-        self.side_embed = nn.Embedding(2, dim)
-        if use_if:                                 # IF log-probs -> node (same as EGNN.if_proj)
-            self.if_proj = nn.Linear(20 * (2 if if_unbound else 1), dim)
-        self.in_norm = nn.LayerNorm(dim)
-        self.layers = nn.ModuleList(
-            EGNNLayer(dim, edge_dim, update_coords=update_coords)
-            for _ in range(n_layers))
-        self.head = nn.Sequential(
-            nn.LayerNorm(dim),
-            nn.Linear(dim, dim), nn.SiLU(), nn.Dropout(dropout),
-            nn.Linear(dim, n_targets * n_classes),
-        )
-
-    def _pool(self, ha: torch.Tensor, a2r: torch.Tensor, q: torch.Tensor,
-              n: int) -> torch.Tensor:
-        """Pool atom features ha[A,d_atom] into residue features [N,d_atom].
-        Out-of-place segment ops (double-backward-safe)."""
-        d = ha.shape[1]
-        if self.atom_pool == "attn":
-            # additive attention: residue token q[r] over its atoms; tanh-bounded logits
-            score = (self.att_v * torch.tanh(self.att_k(ha) + self.att_q(q)[a2r])).sum(-1)
-            e = self.att_scale * torch.tanh(score)               # [A] in [-scale, scale]
-            ex = e.exp()                                         # bounded -> finite
-            den = ex.new_zeros(n).index_add(0, a2r, ex)          # [N] segment-sum
-            w = ex / den[a2r].clamp(min=1e-9)                    # [A] segment-softmax
-            return ha.new_zeros(n, d).index_add(0, a2r, w.unsqueeze(-1) * ha)
-        # mean pool
-        s = ha.new_zeros(n, d).index_add(0, a2r, ha)
-        deg = ha.new_zeros(n).index_add(0, a2r, torch.ones_like(a2r, dtype=ha.dtype))
-        return s / deg.clamp(min=1.0).unsqueeze(-1)
-
-    def forward(self, batch: dict) -> torch.Tensor:
-        n = int(batch["num_nodes"])
-        # atom tower (coords fixed; update_coords=False so xa is returned unchanged)
-        ha = self.atom_in_norm(self.elem_embed(batch["atom_elem"]))
-        xa = batch["atom_pos"]
-        aei, aea = batch["atom_edge_index"], batch["atom_edge_attr"]
-        for layer in self.atom_layers:
-            ha, xa = layer(ha, xa, aei, aea)
-        # residue query token, then pool atoms -> residues and fuse
-        q = self.aa_embed(batch["aa_idx"]) + self.side_embed(batch["side"])
-        pooled = self._pool(ha, batch["atom_to_residue"], q, n)
-        h = q + self.atom_proj(pooled)
-        if self.use_if:                            # additive IF log-prob feature (default's core signal)
-            if_feat = (torch.cat([batch["if_bound"], batch["if_unbound"]], dim=-1)
-                       if self.if_unbound else batch["if_bound"])
-            h = h + self.if_proj(if_feat)
-        h = self.in_norm(h)
-        x = batch["pos"]
-        ei, ea = batch["edge_index"], batch["edge_attr"]
-        for layer in self.layers:
-            h, x = layer(h, x, ei, ea)
-        return self.head(h).view(-1, self.n_targets, self.n_classes)  # [N, T, C]
-
-
-_ATOM_ONLY_KWARGS = ("d_atom", "atom_layers", "atom_edge_dim", "att_dim",
-                     "atom_pool", "n_elements")
-# kwargs of REMOVED options that old checkpoints may still carry in model_kwargs; dropped so a
-# pre-cleanup ckpt still rebuilds (the options themselves no longer exist -- ab-PLM node features).
-# ESM2 node features and the sequence-only ESMOnly baseline joined this list on 2026-08-31: the
-# shipped recipe has been no-ESM since 2026-07-09, and no checkpoint in runs/ carries either kwarg.
+# kwargs of REMOVED options that old checkpoints may still carry in model_kwargs. A FALSY value is
+# dropped silently so a pre-cleanup ckpt still rebuilds; a TRUTHY one raises, because that
+# checkpoint genuinely needs a class this tree no longer has.
+#   ab-PLM node features                            (removed earlier)
+#   ESM2 node features + the ESMOnly baseline       (2026-08-31; shipped recipe no-ESM since 07-09)
+#   HierEGNN atom tower + LoRA adapters             (2026-08-31; see _ATOM_LORA_KWARGS below)
 _DROPPED_KWARGS = ("use_ab_plm", "ab_plm_dim", "ab_plm_model",
-                   "use_esm", "esm_dim", "esm_only", "esm_hidden", "esm_layers")
-_TORSION_KWARGS = ("use_torsion", "torsion_dim")    # EGNN-only (plain-EGNN node feature)
-_BPF_KWARGS = ("use_bpf", "bpf_groups", "bpf_dim")  # EGNN-only (plain-EGNN biophysical node feature)
-_DG_ONLY_KWARGS = ("use_dg_head", "dg_pool", "dg_att_dim")   # EGNN-only (graph-level dG head)
-_POOL_RO_KWARGS = ("pool_readout", "pool_readout_pool")     # EGNN-only (pooled readout)
+                   "use_esm", "esm_dim", "esm_only", "esm_hidden", "esm_layers",
+                   "use_atom_graph", "use_lora")
+# Hyperparameters of those two removed arms. Unlike the switches above these are dropped
+# unconditionally: they carry a value (d_atom=64, lora_rank=8) even when the arm is off, so
+# raising on truthiness would reject a perfectly ordinary plain-EGNN checkpoint. The switch in
+# _DROPPED_KWARGS is what decides whether the checkpoint is rebuildable.
+_ATOM_LORA_KWARGS = ("d_atom", "atom_layers", "atom_edge_dim", "att_dim", "atom_pool",
+                     "n_elements", "lora_rank", "lora_alpha", "lora_dropout", "lora_targets")
 
 
-def build_model(model_kwargs: dict) -> nn.Module:
-    """Dispatch the architecture from a (checkpoint) model_kwargs dict. `use_atom_graph` -> HierEGNN;
-    otherwise plain EGNN (optionally with the dG head / LoRA adapters). Keeps eval scripts architecture-agnostic via the
-    saved model_kwargs."""
+def strip_removed_kwargs(model_kwargs: dict) -> dict:
+    """model_kwargs with every removed-option key dropped, raising if one is actually ON.
+
+    Used by build_model AND by the trainer's warm-start equality check. Both must agree: every
+    checkpoint in runs/ was written with `use_atom_graph: False` in its model_kwargs, so a new run
+    whose model_kwargs no longer has that key would fail a raw `prev_kw != model_kwargs` comparison
+    and refuse to warm-start -- from checkpoints that are architecturally identical. Compare the
+    stripped dicts instead."""
     kw = dict(model_kwargs)
     for k in _DROPPED_KWARGS:                    # tolerate removed options on an old ckpt
         if kw.pop(k, None):
             raise ValueError(f"checkpoint sets removed option {k!r}; that feature was deleted "
                              "from this tree -- the checkpoint can no longer be rebuilt")
-    if kw.pop("use_atom_graph", False):
-        for k in _DG_ONLY_KWARGS + _TORSION_KWARGS + _BPF_KWARGS + _POOL_RO_KWARGS:  # HierEGNN takes none
-            kw.pop(k, None)
-        for k in ("lws", "use_ifddg", "use_sgn_head", "use_lora",       # HierEGNN doesn't accept these
-                  "lora_rank", "lora_alpha", "lora_dropout", "lora_targets",
-                  "use_crowd_layer", "crowd_transform", "crowd_pertarget", "num_teachers"):
-            kw.pop(k, None)
-        return HierEGNN(**kw)                         # keeps use_if/if_unbound -> HierEGNN(use_if=...)
-    for k in _ATOM_ONLY_KWARGS:                  # tolerate atom keys on a plain-EGNN ckpt
+    for k in _ATOM_LORA_KWARGS:                  # their switch is off; the values are inert
         kw.pop(k, None)
-    # LoRA adapters (Hu et al. 2021): pop the lora kwargs (not EGNN.__init__ args) and, if enabled,
-    # inject after construction. Round-trips via model_kwargs so eval rebuilds the LoRA model too.
-    _lora = kw.pop("use_lora", False)
-    _lr, _la = kw.pop("lora_rank", 8), kw.pop("lora_alpha", 16.0)
-    _ld, _lt = kw.pop("lora_dropout", 0.0), kw.pop("lora_targets", "all")
-    m = EGNN(**kw)
-    if _lora:
-        n = inject_lora(m, r=_lr, alpha=_la, dropout=_ld, targets=_lt)
-        print(f"[lora] injected {n} LoRALinear (r={_lr}, alpha={_la}, targets={_lt})", flush=True)
-    return m
+    return kw
+
+
+def build_model(model_kwargs: dict) -> nn.Module:
+    """Build the EGNN from a (checkpoint) model_kwargs dict, tolerating keys left behind by removed
+    options. There is one architecture now; the dispatch that used to pick HierEGNN is gone. Keeps
+    eval scripts architecture-agnostic via the saved model_kwargs.
+
+    NOTE `use_atom_graph` is present in EVERY shipped checkpoint (train.py always wrote it), always
+    as False -- so it must keep being accepted here. It is only rejected when True, which no
+    checkpoint in the repo is."""
+    return EGNN(**strip_removed_kwargs(model_kwargs))

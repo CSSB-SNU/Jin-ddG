@@ -366,21 +366,6 @@ IS_SCORE_THRESHOLD = 0.3
 ANTIGEN_SEQID_MIN = 0.4
 
 # --------------------------------------------------------------------------- #
-# Atom-level graph (hierarchical GatorAffinity-style tower). Atom node feature =
-# element only. Companion caches mirror the residue graphs' EXACT node order, so
-# atom_to_residue indexes straight into the residue graph it was built against.
-# Two caches because train (GRAPH_CACHE) and eval (DMS_GRAPH_CACHE) have different
-# node sets for the same cid.
-# --------------------------------------------------------------------------- #
-ATOM_GRAPH_CACHE = CACHE_DIR / "atom_graphs"          # aligned to GRAPH_CACHE (train)
-ATOM_DMS_GRAPH_CACHE = CACHE_DIR / "atom_dms_graphs"  # aligned to DMS_GRAPH_CACHE (eval)
-ATOM_GRAPH_VERSION = 1
-ATOM_EDGE_CUTOFF = 5.0                                 # connect two atoms if dist < 5 A
-ELEMENT_VOCAB = ["C", "N", "O", "S", "P", "X"]         # X = Se / metals / unknown
-ELEMENT_TO_IDX = {e: i for i, e in enumerate(ELEMENT_VOCAB)}
-N_ELEMENTS = len(ELEMENT_VOCAB)
-
-# --------------------------------------------------------------------------- #
 
 # Per-node TORSION-ANGLE features (build_torsion_node_feats.py): sin/cos of backbone
 # phi/psi/omega + sidechain chi1..chi4 = 14 dims; undefined angles (chain termini / absent
@@ -742,20 +727,6 @@ def dms_graph_path(cid: str) -> Path:
     return p if p.exists() else GRAPH_CACHE / f"{cid}.pt"
 
 
-def atom_graph_path(cid: str) -> Path:
-    """Companion atom graph aligned to the TRAIN residue graph (GRAPH_CACHE)."""
-    return ATOM_GRAPH_CACHE / f"{cid}.pt"
-
-
-def atom_dms_graph_path(cid: str) -> Path:
-    """Companion atom graph aligned to the DMS eval residue graph; falls back to the
-    train-aligned atom cache when dms_graph_path itself fell back to GRAPH_CACHE."""
-    p = ATOM_DMS_GRAPH_CACHE / f"{cid}.pt"
-    if p.exists():
-        return p
-    return ATOM_GRAPH_CACHE / f"{cid}.pt"
-
-
 def torsion_node_path(cid: str) -> Path:
     """Companion per-node torsion features aligned to the TRAIN residue graph."""
     return TORSION_NODE_CACHE / f"{cid}.pt"
@@ -922,14 +893,6 @@ class ModelCfg:
     n_targets: int = N_TARGETS          # 20-AA mutation axis
     n_classes: int = N_CLASSES
     target_aware_head: bool = False
-    # --- hierarchical atom tower (GatorAffinity-style); use_atom_graph=False -> plain EGNN ---
-    use_atom_graph: bool = False        # True -> HierEGNN (atom GNN -> pool -> fuse -> residue GNN)
-    d_atom: int = 64                    # atom-tower hidden dim
-    atom_layers: int = 2                # # of atom message-passing layers
-    atom_edge_dim: int = 2              # atom edge attr = [dist, is_inter]
-    att_dim: int = 32                   # cross-attention key/query dim (atom_pool="attn")
-    atom_pool: str = "attn"             # atom->residue pooling: {"attn","mean"}
-    n_elements: int = N_ELEMENTS        # atom element vocab size
     # --- per-node torsion-angle features added to the node init (additive, projected) ---
     use_torsion: bool = False           # True -> add tors_proj(tors_feat[N,14]) to node init
     torsion_dim: int = TORSION_DIM      # sin/cos of phi/psi/omega/chi1..chi4 = 14
@@ -964,15 +927,6 @@ class ModelCfg:
     # -RT*((bound-unbound)[aa] - (bound-unbound)[WT]) computed on-the-fly from the if_logits already
     # attached; added ALONGSIDE if_proj (raw logits). Requires use_if=true AND if_unbound=true.
     use_ifddg: bool = False            # True -> add the eq.(8) ΔΔG node feature (EGNN.ddg_proj)
-    # LoRA adapters (Hu et al. 2021) on nn.Linear: base weight/bias FROZEN, only low-rank lora_A/B
-    # train -> preserves the pretrained representation (catastrophic-forgetting mitigation) when
-    # fine-tuning on a small/shifted set (e.g. real DMS+SKEMPI ΔΔG). Injected in build_model; requires
-    # train.init_ckpt (warm-start). Round-trips in model_kwargs so eval rebuilds the LoRA model.
-    use_lora: bool = False
-    lora_rank: int = 8
-    lora_alpha: float = 16.0
-    lora_dropout: float = 0.0
-    lora_targets: str = "all"          # "all" (every nn.Linear) | comma name-prefixes (e.g. "layers,head")
     # Crowd layer (Rodrigues & Pereira, AAAI-18) regression variant: instead of per-(epoch,cid) teacher
     # SWITCHING, all 4 teachers supervise every cell simultaneously through a per-teacher affine that
     # aligns their scale/bias to a shared bottleneck (LABEL-side inverse form; soft-bin distogram CE).
@@ -1243,7 +1197,6 @@ _ENUMS = {
     "train.meta_method": {"l2rw", "mwnet", "ieg"},
     "train.ieg_relabel_unit": {"entry", "node", "complex"},
     "train.select_on": {"val", "test"},
-    "model.atom_pool": {"attn", "mean"},
     "model.crowd_transform": {"S", "B", "SB"},
     "model.dg_pool": {"attn", "sum", "mean"},
     "eval.split": {"val", "test", "both"},

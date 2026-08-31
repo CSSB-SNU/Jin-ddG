@@ -34,6 +34,7 @@ from torch.utils.data import DataLoader, Sampler
 from jinddg import config as C
 from jinddg.dataset import (GraphDataset, build_dms_val_items, class_counts, collate,
                      mode_mask, to_device)
+from jinddg.egnn.model import strip_removed_kwargs
 from jinddg.egnn import (build_model, masked_emd_loss, masked_focal_loss, masked_huber_loss,
                   masked_distribution_ce_loss, masked_distribution_ce_soft,
                   masked_distribution_emd_loss,
@@ -279,10 +280,10 @@ def match_intra_pairs(group_cids: dict, group_ag: dict, value: dict, min_gap: fl
 
 
 @torch.no_grad()
-def score_complexes(model, cids, device, batch_size, with_atoms) -> dict:
+def score_complexes(model, cids, device, batch_size) -> dict:
     """Per-graph scalar dG score for each cid (model in eval mode)."""
     model.eval()
-    ds = GraphDataset(cids, with_atoms=with_atoms)
+    ds = GraphDataset(cids)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate)
     out = {}
     for batch in loader:
@@ -295,14 +296,14 @@ def score_complexes(model, cids, device, batch_size, with_atoms) -> dict:
 
 @torch.no_grad()
 def dg_rank_eval(model, groups, value, device, rng, *, min_gap, rounds,
-                 batch_size, with_atoms):
+                 batch_size):
     """Spearman(score, value) over one rep per (ab,ag) group + pairwise ranking accuracy
     on the matched cross-cluster pairs. `value` maps cid -> affinity value (log10 Kd).
     Scores ALL complexes in `groups` so any rep that match_pairs re-draws is covered."""
     if len(groups) < 3:
         return {"spearman": float("nan"), "rank_acc": float("nan"), "n": len(groups), "n_pairs": 0}
     all_cids = sorted({c for cids in groups.values() for c in cids})
-    scores = score_complexes(model, all_cids, device, batch_size, with_atoms)
+    scores = score_complexes(model, all_cids, device, batch_size)
     reps = {g: cids[int(rng.integers(len(cids)))] for g, cids in groups.items()}
     xs = [value[reps[g]] for g in reps]
     ys = [scores[reps[g]] for g in reps]
@@ -320,7 +321,7 @@ def dg_rank_eval(model, groups, value, device, rng, *, min_gap, rounds,
 
 
 def dg_ranking_pass(model, pairs, value, device, opt, *, margin, batch_pairs,
-                    with_atoms, epoch, weight=1.0):
+                    epoch, weight=1.0):
     """One epoch of margin-ranking on `pairs` (list of (cidA, cidB)). Target sign = the
     order of `value` (score should increase with value). Updates the shared model in place.
     Returns mean loss. Fail-fast on non-finite loss (matching the ddG pass)."""
@@ -334,11 +335,6 @@ def dg_ranking_pass(model, pairs, value, device, opt, *, margin, batch_pairs,
         cids = [c for pr in chunk for c in pr]               # 2P graphs (A0,B0,A1,B1,...)
         graphs = [torch.load(C.GRAPH_CACHE / f"{c}.pt", map_location="cpu",
                              weights_only=False) for c in cids]
-        if with_atoms:
-            from jinddg.dataset import attach_atoms
-            for g in graphs:
-                if with_atoms:
-                    attach_atoms(g, g["cid"], dms=False, required=True)
         b = to_device(collate(graphs), device)
         _, s = model(b, return_dg=True)                      # [2P]
         ai = torch.arange(0, 2 * len(chunk), 2, device=device)
@@ -921,14 +917,7 @@ def main() -> int:
             print(f"[train] crowd layer ON ({cfg.model.crowd_transform}, "
                   f"pertarget={cfg.model.crowd_pertarget}): K={len(crowd_teachers)} teachers "
                   f"{[str(c) for c in crowd_teachers]} supervise every cell via per-teacher affine", flush=True)
-    if cfg.model.use_atom_graph:            # atom tower: keep only cids with a built atom graph
-        _n0 = len(train_cids)
-        train_cids = [c for c in train_cids if C.atom_graph_path(c).exists()]
-        if len(train_cids) < _n0:
-            print(f"[train] atom-graph filter: {_n0} -> {len(train_cids)} train cids "
-                  f"({_n0 - len(train_cids)} lack atom graphs)", flush=True)
     ds = GraphDataset(train_cids, cache_dir=train_cache_dir, source=train_source,
-                      with_atoms=cfg.model.use_atom_graph,
                       with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
                       with_if=with_if, if_unbound=if_unbound,
                       cache_map=cache_map, source_map=source_map,  # foldx+gp union (else None)
@@ -1036,12 +1025,7 @@ def main() -> int:
                         edge_dim=cfg.model.edge_dim,
                         update_coords=cfg.model.update_coords, dropout=cfg.model.dropout,
                         n_targets=cfg.model.n_targets, n_classes=cfg.model.n_classes,
-                        target_aware_head=cfg.model.target_aware_head,
-                        use_atom_graph=cfg.model.use_atom_graph)
-    if cfg.model.use_atom_graph:            # atom-tower hyperparams (HierEGNN); round-trips in ckpt
-        model_kwargs.update(d_atom=cfg.model.d_atom, atom_layers=cfg.model.atom_layers,
-                            atom_edge_dim=cfg.model.atom_edge_dim, att_dim=cfg.model.att_dim,
-                            atom_pool=cfg.model.atom_pool, n_elements=cfg.model.n_elements)
+                        target_aware_head=cfg.model.target_aware_head)
     if cfg.model.use_torsion:               # torsion node features (EGNN.tors_proj); round-trips in ckpt
         model_kwargs.update(use_torsion=True, torsion_dim=cfg.model.torsion_dim)
     if cfg.model.use_bpf:                    # biophysical node features (EGNN.bpf_proj); round-trips in ckpt
@@ -1052,22 +1036,10 @@ def main() -> int:
             model_kwargs.update(use_ifddg=True)
     elif cfg.model.use_ifddg:               # guard: ifddg needs base bound+unbound IF logits
         raise ValueError("model.use_ifddg requires model.use_if=true and model.if_unbound=true")
-    if cfg.model.use_lora:                   # LoRA adapters (build_model injects); round-trips in ckpt
-        if not cfg.train.init_ckpt:
-            raise ValueError("model.use_lora requires train.init_ckpt (LoRA fine-tunes a warm-started base)")
-        model_kwargs.update(use_lora=True, lora_rank=cfg.model.lora_rank,
-                            lora_alpha=cfg.model.lora_alpha, lora_dropout=cfg.model.lora_dropout,
-                            lora_targets=cfg.model.lora_targets)
     if cfg.model.use_dg_head:               # graph-level dG head (EGNN only); round-trips in ckpt
-        if cfg.model.use_atom_graph:
-            raise ValueError("model.use_dg_head is only supported on the plain EGNN "
-                             "(use_atom_graph=false); HierEGNN dG head is out of scope.")
         model_kwargs.update(use_dg_head=True, dg_pool=cfg.model.dg_pool,
                             dg_att_dim=cfg.model.dg_att_dim)
     if cfg.model.pool_readout:              # pooled readout (EGNN only); round-trips in ckpt
-        if cfg.model.use_atom_graph:
-            raise ValueError("model.pool_readout is only supported on the plain EGNN "
-                             "(use_atom_graph=false).")
         model_kwargs.update(pool_readout=True, pool_readout_pool=cfg.model.pool_readout_pool)
     if cfg.model.use_sgn_head:              # SGN per-cell log-variance head (round-trips in ckpt)
         model_kwargs.update(use_sgn_head=True)
@@ -1112,18 +1084,21 @@ def main() -> int:
                   f"generation matches MLGRAPH_NS={C.GRAPH_NS!r}", flush=True)
         ck = torch.load(cfg.train.init_ckpt, map_location=device, weights_only=False)
         prev_kw = ck.get("model_kwargs", {})
-        if cfg.train.freeze_encoder or cfg.model.use_lora or cfg.train.init_ckpt_partial:
+        if cfg.train.freeze_encoder or cfg.train.init_ckpt_partial:
             # decoupled phase-2 OR LoRA OR partial (super-set arch, e.g. an extra node-feature projection): the base ckpt
             # lacks the new params, so load matching weights by NAME (new params keep their init) and skip
             # the strict kwargs check. For LoRA the base weight/bias load in; missing = only the new params.
             miss, unexp = model.load_state_dict(ck["model_state"], strict=False)
-            _tag = ("LoRA base" if cfg.model.use_lora
-                    else "partial-warmstart" if cfg.train.init_ckpt_partial else "decouple")
+            _tag = "partial-warmstart" if cfg.train.init_ckpt_partial else "decouple"
             print(f"[train] {_tag} init from {cfg.train.init_ckpt} (strict=False; "
                   f"missing={len(miss)} unexpected={len(unexp)}; epoch {ck.get('epoch')}, "
                   f"score {ck.get('score')})", flush=True)
         else:
-            if prev_kw and prev_kw != model_kwargs:
+            # Compare through strip_removed_kwargs, NOT raw. Every checkpoint in runs/ was written
+            # with `use_atom_graph: False` (and older ones with use_esm/esm_dim); those options no
+            # longer exist, so a raw comparison would refuse to warm-start from an architecturally
+            # IDENTICAL pretrain -- which is every pretrain in the repo.
+            if prev_kw and strip_removed_kwargs(prev_kw) != strip_removed_kwargs(model_kwargs):
                 raise ValueError(
                     f"init_ckpt model_kwargs != current:\n  ckpt={prev_kw}\n  cur ={model_kwargs}")
             model.load_state_dict(ck["model_state"])
@@ -1146,24 +1121,9 @@ def main() -> int:
         _ntr = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print(f"[train] DECOUPLE phase-2: frozen encoder; training {_trainable_desc} "
               f"= {_ntr:,} params", flush=True)
-    if cfg.model.use_lora:
-        # LoRA fine-tune: freeze ALL base params (incl. head, norms, embeddings); train ONLY the
-        # low-rank adapters -> pretrained representation preserved (catastrophic-forgetting mitigation).
-        for p in model.parameters():
-            p.requires_grad_(False)
-        for n, p in model.named_parameters():
-            if "lora_" in n:
-                p.requires_grad_(True)
-        _ntr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        _ntot = sum(p.numel() for p in model.parameters())
-        print(f"[train] LoRA fine-tune: base FROZEN; training only lora_A/lora_B = {_ntr:,} / "
-              f"{_ntot:,} params ({100*_ntr/max(_ntot,1):.2f}%)", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
-    arch = "HierEGNN" if cfg.model.use_atom_graph else "EGNN"
-    print(f"[train] {arch} params: {n_params:,}  head: ({cfg.model.n_targets},{cfg.model.n_classes})"
-          + (f"  atom(d={cfg.model.d_atom},L={cfg.model.atom_layers},pool={cfg.model.atom_pool})"
-             if cfg.model.use_atom_graph else "")
-          )
+    print(f"[train] EGNN params: {n_params:,}  head: ({cfg.model.n_targets},{cfg.model.n_classes})",
+          flush=True)
 
     if cfg.train.loss == "huber":
         loss_fn = functools.partial(masked_huber_loss, delta=cfg.train.huber_delta,
@@ -1424,8 +1384,7 @@ def main() -> int:
     meta_cell_sampler = None              # (skempi) per-step balanced cell re-sampler
     refshift_sampler = None               # per-step DMS meta-val reference-shift augmentation
     if use_metalearn:
-        _bd = dict(mode=mode, with_atoms=cfg.model.use_atom_graph,
-                   with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
+        _bd = dict(mode=mode,                   with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
                    with_if=with_if, if_unbound=if_unbound,
                    reg=cont_mode)  # reg/distribution: y = continuous ΔΔG
         if meta_source == "dms+skempi":
@@ -1889,7 +1848,6 @@ def main() -> int:
             dg_train_loss_val = dg_ranking_pass(
                 model, pairs, dg_train_value, device, opt,
                 margin=cfg.train.dg_margin, batch_pairs=cfg.train.dg_batch_pairs,
-                with_atoms=cfg.model.use_atom_graph,
                 epoch=epoch, weight=cfg.train.dg_loss_weight)
         sched.step()
 
@@ -1936,15 +1894,13 @@ def main() -> int:
             rng = np.random.default_rng(cfg.train.seed * 100003 + epoch)
             dgv = dg_rank_eval(model, dg_val_groups, dg_val_value, device, rng,
                                min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
-                               batch_size=cfg.train.batch_size,
-                               with_atoms=cfg.model.use_atom_graph)
+                               batch_size=cfg.train.batch_size)
             rec.update(val_dg_spearman=dgv["spearman"], val_dg_rank_acc=dgv["rank_acc"],
                        val_dg_rank_acc_intra=dgv["rank_acc_intra"], val_dg_n=dgv["n"])
             if dg_test_groups:                     # leak-free held-out dG, watched each epoch
                 dgt = dg_rank_eval(model, dg_test_groups, dg_val_value, device, rng,
                                    min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
-                                   batch_size=cfg.train.batch_size,
-                                   with_atoms=cfg.model.use_atom_graph)
+                                   batch_size=cfg.train.batch_size)
                 rec.update(test_dg_spearman=dgt["spearman"], test_dg_rank_acc=dgt["rank_acc"],
                            test_dg_rank_acc_intra=dgt["rank_acc_intra"])
         skempi_rho = None
@@ -2148,8 +2104,7 @@ def main() -> int:
         rng = np.random.default_rng(cfg.train.seed)
         dgv = dg_rank_eval(model, dg_val_groups, dg_val_value, device, rng,
                            min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
-                           batch_size=cfg.train.batch_size,
-                           with_atoms=cfg.model.use_atom_graph)
+                           batch_size=cfg.train.batch_size)
         print(f"\n=== best model on dG (affinity ranking) ===\n[dG val]  "
               f"Spearman {dgv['spearman']:+.3f}  rankAcc inter {dgv['rank_acc']:.3f} "
               f"(p={dgv['n_pairs']}) / intra {dgv['rank_acc_intra']:.3f} "
@@ -2157,8 +2112,7 @@ def main() -> int:
         if dg_test_groups:
             dgt = dg_rank_eval(model, dg_test_groups, dg_val_value, device, rng,
                                min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
-                               batch_size=cfg.train.batch_size,
-                               with_atoms=cfg.model.use_atom_graph)
+                               batch_size=cfg.train.batch_size)
             print(f"[dG HELDOUT-test]  Spearman {dgt['spearman']:+.3f}  "
                   f"rankAcc inter {dgt['rank_acc']:.3f} (p={dgt['n_pairs']}) / "
                   f"intra {dgt['rank_acc_intra']:.3f} (p={dgt['n_pairs_intra']})  "

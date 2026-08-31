@@ -18,30 +18,6 @@ from jinddg import config as C
 import jinddg.data_prep.ddg_sources as D    # src_*_path: route IF/mpnn to the ddg_sources namespace
 
 
-def attach_atoms(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
-    """Merge the companion atom graph (built by data_prep/build_atom_graphs.py) into a
-    residue-graph dict IN PLACE. No-op if the atom cache is missing, unless `required`.
-    The atom file is aligned to the residue graph's node order, so atom_to_residue
-    indexes straight into it."""
-    p = C.atom_dms_graph_path(cid) if dms else C.atom_graph_path(cid)
-    if not p.exists():
-        if required:
-            raise FileNotFoundError(
-                f"atom graph missing for {cid} (dms={dms}): {p}; run "
-                f"data_prep/build_atom_graphs.py")
-        return d
-    a = torch.load(p, map_location="cpu", weights_only=False)
-    na = int(a["num_atoms"])
-    assert na == int(a["atom_to_residue"].numel()), f"{cid}: atom count mismatch"
-    if na:
-        assert int(a["atom_to_residue"].max()) < int(d["num_nodes"]), (
-            f"{cid}: atom graph misaligned with residue graph (dms={dms})")
-    for k in ("atom_pos", "atom_elem", "atom_to_residue",
-              "atom_edge_index", "atom_edge_attr", "num_atoms"):
-        d[k] = a[k]
-    return d
-
-
 def attach_torsion(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
     """Merge per-node torsion-angle features (build_torsion_node_feats.py) into a
     residue-graph dict IN PLACE as `tors_feat[N, 14]` (sin/cos of phi/psi/omega/chi1..chi4),
@@ -178,7 +154,6 @@ def _sat_reg_map() -> dict:
 
 class GraphDataset(Dataset):
     def __init__(self, cids: list[str], cache_dir: Path = C.GRAPH_CACHE,
-                 with_atoms: bool = False,
                  source_map: "dict | None" = None,
                  with_torsion: bool = False, with_bpf: bool = False, source: str = "foldx",
                  reg_target: bool = False, with_mpnn: bool = False,
@@ -229,7 +204,6 @@ class GraphDataset(Dataset):
             for p in self.paths:
                 cid = p.stem
                 self.crowd_avail[cid] = [(cd / f"{cid}.pt").exists() for cd in crowd_teachers]
-        self.with_atoms = with_atoms
         self.with_torsion = with_torsion
         self.with_bpf = with_bpf        # per-node biophysical features (EGNN.bpf_proj)
         self.source_map = source_map
@@ -293,8 +267,6 @@ class GraphDataset(Dataset):
                     ym[:, k, :] = g["y"].float()
                     mm[:, k, :] = g["mask"].float()
             d = dict(d); d["y_multi"] = ym; d["mask_multi"] = mm
-        if self.with_atoms:
-            attach_atoms(d, d["cid"], dms=False, required=True)
         if self.with_torsion:
             attach_torsion(d, d["cid"], dms=False, required=True)
         if self.with_bpf:
@@ -315,9 +287,6 @@ class GraphDataset(Dataset):
 def collate(items: list[dict]) -> dict:
     aa, side, pos, y, mask, batch = [], [], [], [], [], []
     eis, eas, cids = [], [], []
-    # atom-level graph is optional and all-or-nothing within a batch (with_atoms is a
-    # per-run global, so this is always uniform in practice).
-    has_atoms = len(items) > 0 and all("atom_pos" in d for d in items)
     has_torsion = len(items) > 0 and all("tors_feat" in d for d in items)
     has_bpf = len(items) > 0 and all("bpf_feat" in d for d in items)
     has_mpnn = len(items) > 0 and all("mpnn_X" in d for d in items)
@@ -327,7 +296,6 @@ def collate(items: list[dict]) -> dict:
     has_rank = len(items) > 0 and any("rank_mask" in d for d in items)  # ddgsrc within-complex ranking cells
     y_multi, mask_multi = [], []
     rmask, bind = [], []
-    a_pos, a_elem, a_eis, a_eas, a2r, a_batch = [], [], [], [], [], []
     tors = []
     bpf = []
     if_b, if_u = [], []
@@ -335,7 +303,7 @@ def collate(items: list[dict]) -> dict:
     # indexes into each graph's OWN full structure, so no flat offsetting). The model loops
     # graphs in this same order, so gathered features align with the flat node arrays.
     m_X, m_ridx, m_cenc, m_mask, m_n2f = [], [], [], [], []
-    off = atom_off = 0
+    off = 0
     for k, d in enumerate(items):
         n = int(d["num_nodes"])
         aa.append(d["aa_idx"]); side.append(d["side"]); pos.append(d["pos"])
@@ -345,15 +313,6 @@ def collate(items: list[dict]) -> dict:
         eas.append(d["edge_attr"])
         batch.append(torch.full((n,), k, dtype=torch.long))
         cids.append(d["cid"])
-        if has_atoms:
-            na = int(d["num_atoms"])
-            a_pos.append(d["atom_pos"]); a_elem.append(d["atom_elem"])
-            if d["atom_edge_index"].numel():
-                a_eis.append(d["atom_edge_index"] + atom_off)     # offset atom node ids
-            a_eas.append(d["atom_edge_attr"])
-            a2r.append(d["atom_to_residue"] + off)                # offset by residue base
-            a_batch.append(torch.full((na,), k, dtype=torch.long))
-            atom_off += na
         if has_torsion:
             tors.append(d["tors_feat"])
         if has_bpf:
@@ -392,22 +351,6 @@ def collate(items: list[dict]) -> dict:
     if has_rank:                                     # ddgsrc: within-complex ranking cells + binding [Ntot,20]
         out["rank_mask"] = torch.cat(rmask, dim=0).float()
         out["binding"] = torch.cat(bind, dim=0).float()
-    if has_atoms:
-        out.update(
-            atom_pos=torch.cat(a_pos).float() if a_pos
-            else torch.zeros((0, 3), dtype=torch.float32),
-            atom_elem=torch.cat(a_elem) if a_elem
-            else torch.zeros((0,), dtype=torch.long),
-            atom_edge_index=torch.cat(a_eis, dim=1) if a_eis
-            else torch.zeros((2, 0), dtype=torch.long),
-            atom_edge_attr=torch.cat(a_eas, dim=0).float() if a_eas
-            else torch.zeros((0, 2), dtype=torch.float32),
-            atom_to_residue=torch.cat(a2r) if a2r
-            else torch.zeros((0,), dtype=torch.long),
-            atom_batch=torch.cat(a_batch) if a_batch
-            else torch.zeros((0,), dtype=torch.long),
-            num_atoms=atom_off,
-        )
     if has_torsion:
         out["tors_feat"] = (torch.cat(tors).float() if tors
                             else torch.zeros((0, C.TORSION_DIM), dtype=torch.float32))
@@ -431,8 +374,6 @@ def collate(items: list[dict]) -> dict:
 
 _TENSOR_KEYS = ("aa_idx", "side", "pos", "y", "mask", "edge_index",
                 "edge_attr", "batch",
-                "atom_pos", "atom_elem", "atom_edge_index", "atom_edge_attr",
-                "atom_to_residue", "atom_batch",
                 "tors_feat", "bpf_feat", "if_bound", "if_unbound", "y_multi", "mask_multi",
                 "rank_mask", "binding")
 # ProteinMPNN encoder inputs are PER-GRAPH lists of tensors (see collate) -> moved element-wise.
@@ -465,7 +406,7 @@ def mode_mask(mask: torch.Tensor, mode: str = "all") -> torch.Tensor:
 
 def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
                         mode: str = "all", n_targets: int = C.N_TARGETS,
-                        verbose: bool = True, with_atoms: bool = False,
+                        verbose: bool = True,
                         with_torsion: bool = False,
                         with_bpf: bool = False,
                         with_mpnn: bool = False, with_if: bool = False, if_unbound: bool = False,
@@ -515,8 +456,6 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
         item = dict(d)                 # shallow copy; replace supervision only
         item["y"] = y_dms
         item["mask"] = mask_dms
-        if with_atoms:                 # atoms needed by HierEGNN under functional_call
-            attach_atoms(item, cid, dms=True, required=True)
         if with_torsion:               # torsion feats needed by EGNN(use_torsion)
             attach_torsion(item, cid, dms=not skempi, required=True)
         if with_bpf:                   # biophysical feats needed by EGNN(use_bpf)
