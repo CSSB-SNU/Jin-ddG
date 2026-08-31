@@ -5,7 +5,7 @@ head can be FINE-TUNED on DMS (train_source=dms + cont label_mode), under antige
 For each DMS complex we copy cache/dms_graphs/<cid>.pt VERBATIM (nodes/edges/ESM-alignment identical
 to the eval graph) and replace ONLY y[N,20] (= continuous DMS ΔΔG at the scanned cells) and mask
 (1 where reg.json has a finite ddg). Same schema as cache/graphs_reg (continuous y baked in) so
-GraphDataset loads it with reg_target=False and attach_esm(dms=True) aligns to esm_node_dms cache.
+GraphDataset loads it with reg_target=False.
 DMS = the held-out eval set, so train_source=dms is ONLY ever used inside a CV fold (train on the
 non-held-out folds, select+eval on the held-out fold) -- never train+test the same DMS.
 

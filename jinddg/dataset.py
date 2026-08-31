@@ -42,33 +42,6 @@ def attach_atoms(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
     return d
 
 
-def attach_esm(d: dict, cid: str, dms: bool, required: bool = False,
-               source: str = "foldx") -> dict:
-    """Merge per-node ESM2 features (built by data_prep/build_esm_node_feats.py) into a
-    residue-graph dict IN PLACE as `esm_feat[N, esm_dim]`, aligned to node order.
-    source='skempi' reads the SKEMPI-aligned cache (cache/skempi/esm_graphs);
-    source='general_protein' reads the general-PPI cache (cache/general_protein/esm_graphs);
-    default/'dms' -> the train/DMS-eval node caches."""
-    if source == "skempi":
-        p = C.skempi_esm_node_path(cid)
-    elif source == "general_protein":
-        p = C.gp_esm_node_path(cid)
-    else:
-        p = C.esm_node_dms_path(cid) if dms else C.esm_node_path(cid)
-    if not p.exists():
-        if required:
-            raise FileNotFoundError(
-                f"ESM node features missing for {cid} (dms={dms}, source={source}): {p}; "
-                f"run data_prep/build_esm_node_feats.py")
-        return d
-    a = torch.load(p, map_location="cpu", weights_only=False)
-    assert int(a["esm_feat"].shape[0]) == int(d["num_nodes"]), (
-        f"{cid}: ESM feat rows {a['esm_feat'].shape[0]} != num_nodes {d['num_nodes']} "
-        f"(dms={dms})")
-    d["esm_feat"] = a["esm_feat"]
-    return d
-
-
 def attach_torsion(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
     """Merge per-node torsion-angle features (build_torsion_node_feats.py) into a
     residue-graph dict IN PLACE as `tors_feat[N, 14]` (sin/cos of phi/psi/omega/chi1..chi4),
@@ -160,7 +133,7 @@ def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False, path=None)
 def attach_if(d: dict, cid: str, dms: bool, required: bool = False,
               want_unbound: bool = True, path=None) -> dict:
     """Merge ProteinMPNN inverse-folding per-residue log-probs (data_prep/build_if_logits.py)
-    into a residue-graph dict IN PLACE, gathered to GRAPH-NODE order like esm_feat:
+    into a residue-graph dict IN PLACE, gathered to GRAPH-NODE order:
       if_bound[N,20]    log P(aa | full-complex structure)  (partner context included)
       if_unbound[N,20]  log P(aa | chain-alone structure)   (optional; want_unbound)
     Column j == log P(AA_ORDER[j]) (ProteinMPNN's first 20 letters == config.AA_ORDER). Nodes
@@ -205,18 +178,21 @@ def _sat_reg_map() -> dict:
 
 class GraphDataset(Dataset):
     def __init__(self, cids: list[str], cache_dir: Path = C.GRAPH_CACHE,
-                 with_atoms: bool = False, with_esm: bool = False,
+                 with_atoms: bool = False,
+                 source_map: "dict | None" = None,
                  with_torsion: bool = False, with_bpf: bool = False, source: str = "foldx",
                  reg_target: bool = False, with_mpnn: bool = False,
                  with_if: bool = False, if_unbound: bool = False,
                  cache_map: "dict | None" = None,
-                 esm_source_map: "dict | None" = None,
                  mix_cache: "Path | None" = None, mix_prob: float = 0.0, mix_seed: int = 0,
                  mix_caches: "list | None" = None, crowd_teachers: "list | None" = None,
                  src_route_map: "dict | None" = None):
         # cache_map (cid -> graph dir) overrides the single cache_dir, so a UNION of graph
         # sources (e.g. SAbDab graphs_reg + general_protein graphs_reg) can be loaded; cids are
-        # disjoint. esm_source_map (cid -> attach_esm source) routes ESM per cid for the union.
+        # disjoint. source_map (cid -> "foldx"/"gp"/"dms"/"skempi") routes the PER-CID cache for the
+        # union. It was called esm_source_map, but ESM was never its only consumer -- the IF-logit
+        # path reads it too, to decide whether a cid's logits come from the DMS cache. ESM went away
+        # on 2026-08-31; this did not.
         if cache_map is not None:
             self.paths = [cache_map[c] / f"{c}.pt" for c in cids
                           if (cache_map[c] / f"{c}.pt").exists()]
@@ -254,14 +230,13 @@ class GraphDataset(Dataset):
                 cid = p.stem
                 self.crowd_avail[cid] = [(cd / f"{cid}.pt").exists() for cd in crowd_teachers]
         self.with_atoms = with_atoms
-        self.with_esm = with_esm
         self.with_torsion = with_torsion
         self.with_bpf = with_bpf        # per-node biophysical features (EGNN.bpf_proj)
+        self.source_map = source_map
         self.with_mpnn = with_mpnn      # ProteinMPNN-encoder backbone: attach full-complex struct
         self.with_if = with_if          # ProteinMPNN inverse-folding log-prob node feature
         self.if_unbound = if_unbound    # also attach chain-alone (unbound) log-probs
         self.source = source            # "foldx" | "skempi" -> which ESM node cache
-        self.esm_source_map = esm_source_map   # cid -> source (union); None -> use self.source
         self.src_route_map = src_route_map     # cid -> "ddgsrc" routes IF/mpnn to the ddg_sources namespace
         self.reg_target = reg_target    # regression: replace class y with continuous ΔΔG
 
@@ -320,10 +295,6 @@ class GraphDataset(Dataset):
             d = dict(d); d["y_multi"] = ym; d["mask_multi"] = mm
         if self.with_atoms:
             attach_atoms(d, d["cid"], dms=False, required=True)
-        if self.with_esm:
-            src = (self.esm_source_map.get(d["cid"], self.source)
-                   if self.esm_source_map else self.source)
-            attach_esm(d, d["cid"], dms=(src == "dms"), required=True, source=src)
         if self.with_torsion:
             attach_torsion(d, d["cid"], dms=False, required=True)
         if self.with_bpf:
@@ -333,8 +304,8 @@ class GraphDataset(Dataset):
             mp = D.src_mpnn_path(d["cid"]) if route == "ddgsrc" else None
             attach_mpnn(d, d["cid"], dms=False, required=True, path=mp)
         if self.with_if:
-            src = (self.esm_source_map.get(d["cid"], self.source)
-                   if self.esm_source_map else self.source)
+            src = (self.source_map.get(d["cid"], self.source)
+                   if self.source_map else self.source)
             ip = D.src_if_path(d["cid"]) if route == "ddgsrc" else None
             attach_if(d, d["cid"], dms=(src == "dms"), required=True,
                       want_unbound=self.if_unbound, path=ip)
@@ -347,7 +318,6 @@ def collate(items: list[dict]) -> dict:
     # atom-level graph is optional and all-or-nothing within a batch (with_atoms is a
     # per-run global, so this is always uniform in practice).
     has_atoms = len(items) > 0 and all("atom_pos" in d for d in items)
-    has_esm = len(items) > 0 and all("esm_feat" in d for d in items)
     has_torsion = len(items) > 0 and all("tors_feat" in d for d in items)
     has_bpf = len(items) > 0 and all("bpf_feat" in d for d in items)
     has_mpnn = len(items) > 0 and all("mpnn_X" in d for d in items)
@@ -358,7 +328,6 @@ def collate(items: list[dict]) -> dict:
     y_multi, mask_multi = [], []
     rmask, bind = [], []
     a_pos, a_elem, a_eis, a_eas, a2r, a_batch = [], [], [], [], [], []
-    esm = []
     tors = []
     bpf = []
     if_b, if_u = [], []
@@ -385,8 +354,6 @@ def collate(items: list[dict]) -> dict:
             a2r.append(d["atom_to_residue"] + off)                # offset by residue base
             a_batch.append(torch.full((na,), k, dtype=torch.long))
             atom_off += na
-        if has_esm:
-            esm.append(d["esm_feat"])
         if has_torsion:
             tors.append(d["tors_feat"])
         if has_bpf:
@@ -441,9 +408,6 @@ def collate(items: list[dict]) -> dict:
             else torch.zeros((0,), dtype=torch.long),
             num_atoms=atom_off,
         )
-    if has_esm:
-        out["esm_feat"] = (torch.cat(esm).float() if esm
-                           else torch.zeros((0, C.ESM_DIM), dtype=torch.float32))
     if has_torsion:
         out["tors_feat"] = (torch.cat(tors).float() if tors
                             else torch.zeros((0, C.TORSION_DIM), dtype=torch.float32))
@@ -468,7 +432,7 @@ def collate(items: list[dict]) -> dict:
 _TENSOR_KEYS = ("aa_idx", "side", "pos", "y", "mask", "edge_index",
                 "edge_attr", "batch",
                 "atom_pos", "atom_elem", "atom_edge_index", "atom_edge_attr",
-                "atom_to_residue", "atom_batch", "esm_feat",
+                "atom_to_residue", "atom_batch",
                 "tors_feat", "bpf_feat", "if_bound", "if_unbound", "y_multi", "mask_multi",
                 "rank_mask", "binding")
 # ProteinMPNN encoder inputs are PER-GRAPH lists of tensors (see collate) -> moved element-wise.
@@ -502,7 +466,7 @@ def mode_mask(mask: torch.Tensor, mode: str = "all") -> torch.Tensor:
 def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
                         mode: str = "all", n_targets: int = C.N_TARGETS,
                         verbose: bool = True, with_atoms: bool = False,
-                        with_esm: bool = False, with_torsion: bool = False,
+                        with_torsion: bool = False,
                         with_bpf: bool = False,
                         with_mpnn: bool = False, with_if: bool = False, if_unbound: bool = False,
                         source: str = "dms", reg: bool = False) -> list[dict]:
@@ -553,9 +517,6 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
         item["mask"] = mask_dms
         if with_atoms:                 # atoms needed by HierEGNN under functional_call
             attach_atoms(item, cid, dms=True, required=True)
-        if with_esm:                   # ESM feats needed by EGNN(use_esm) under functional_call
-            attach_esm(item, cid, dms=not skempi, required=True,
-                       source="skempi" if skempi else "foldx")
         if with_torsion:               # torsion feats needed by EGNN(use_torsion)
             attach_torsion(item, cid, dms=not skempi, required=True)
         if with_bpf:                   # biophysical feats needed by EGNN(use_bpf)

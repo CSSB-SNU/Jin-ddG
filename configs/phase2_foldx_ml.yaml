@@ -33,8 +33,6 @@ model:
   n_classes: 32
   target_aware_head: false
   use_atom_graph: false
-  use_esm: true
-  esm_dim: 1280
 
 train:
   epochs: 60

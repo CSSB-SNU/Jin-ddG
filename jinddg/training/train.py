@@ -279,10 +279,10 @@ def match_intra_pairs(group_cids: dict, group_ag: dict, value: dict, min_gap: fl
 
 
 @torch.no_grad()
-def score_complexes(model, cids, device, batch_size, with_atoms, with_esm) -> dict:
+def score_complexes(model, cids, device, batch_size, with_atoms) -> dict:
     """Per-graph scalar dG score for each cid (model in eval mode)."""
     model.eval()
-    ds = GraphDataset(cids, with_atoms=with_atoms, with_esm=with_esm)
+    ds = GraphDataset(cids, with_atoms=with_atoms)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, collate_fn=collate)
     out = {}
     for batch in loader:
@@ -295,14 +295,14 @@ def score_complexes(model, cids, device, batch_size, with_atoms, with_esm) -> di
 
 @torch.no_grad()
 def dg_rank_eval(model, groups, value, device, rng, *, min_gap, rounds,
-                 batch_size, with_atoms, with_esm):
+                 batch_size, with_atoms):
     """Spearman(score, value) over one rep per (ab,ag) group + pairwise ranking accuracy
     on the matched cross-cluster pairs. `value` maps cid -> affinity value (log10 Kd).
     Scores ALL complexes in `groups` so any rep that match_pairs re-draws is covered."""
     if len(groups) < 3:
         return {"spearman": float("nan"), "rank_acc": float("nan"), "n": len(groups), "n_pairs": 0}
     all_cids = sorted({c for cids in groups.values() for c in cids})
-    scores = score_complexes(model, all_cids, device, batch_size, with_atoms, with_esm)
+    scores = score_complexes(model, all_cids, device, batch_size, with_atoms)
     reps = {g: cids[int(rng.integers(len(cids)))] for g, cids in groups.items()}
     xs = [value[reps[g]] for g in reps]
     ys = [scores[reps[g]] for g in reps]
@@ -320,7 +320,7 @@ def dg_rank_eval(model, groups, value, device, rng, *, min_gap, rounds,
 
 
 def dg_ranking_pass(model, pairs, value, device, opt, *, margin, batch_pairs,
-                    with_atoms, with_esm, epoch, weight=1.0):
+                    with_atoms, epoch, weight=1.0):
     """One epoch of margin-ranking on `pairs` (list of (cidA, cidB)). Target sign = the
     order of `value` (score should increase with value). Updates the shared model in place.
     Returns mean loss. Fail-fast on non-finite loss (matching the ddG pass)."""
@@ -334,13 +334,11 @@ def dg_ranking_pass(model, pairs, value, device, opt, *, margin, batch_pairs,
         cids = [c for pr in chunk for c in pr]               # 2P graphs (A0,B0,A1,B1,...)
         graphs = [torch.load(C.GRAPH_CACHE / f"{c}.pt", map_location="cpu",
                              weights_only=False) for c in cids]
-        if with_atoms or with_esm:
-            from jinddg.dataset import attach_atoms, attach_esm
+        if with_atoms:
+            from jinddg.dataset import attach_atoms
             for g in graphs:
                 if with_atoms:
                     attach_atoms(g, g["cid"], dms=False, required=True)
-                if with_esm:
-                    attach_esm(g, g["cid"], dms=False, required=True)
         b = to_device(collate(graphs), device)
         _, s = model(b, return_dg=True)                      # [2P]
         ai = torch.arange(0, 2 * len(chunk), 2, device=device)
@@ -603,7 +601,7 @@ def main() -> int:
     if cont_mode:
         print(f"[train] {label_mode} TRAIN label source = {label_source} ({train_cache_dir})",
               flush=True)
-    cache_map = esm_source_map = src_route_map = None  # set for foldx+gp / dms+ddgsrc unions (else None)
+    cache_map = source_map = src_route_map = None  # set for foldx+gp / dms+ddgsrc unions (else None)
     if train_source == "skempi":
         if cont_mode:
             # continuous-ΔΔG, DMS-leak-free SKEMPI train set (graphs_reg cache + metaval manifest)
@@ -635,7 +633,7 @@ def main() -> int:
         # Phase-I DIRECT supervision on REAL ΔΔG: in-fold DMS (antigen-cluster CV, held-out fold
         # EXCLUDED -> leak-free) UNION the leak-free SKEMPI pool (already DMS-40%-clustered out, so it
         # never leaks into ANY held-out DMS fold). Each cid routes to its OWN continuous-ΔΔG graph
-        # cache + ESM source via cache_map/esm_source_map (same mechanism as label_source=foldx+gp).
+        # cache source via cache_map/source_map (same mechanism as label_source=foldx+gp).
         if not cont_mode:
             raise ValueError("train_source=dms+skempi requires a continuous-ΔΔG label_mode "
                              "(distribution or reg)")
@@ -659,8 +657,8 @@ def main() -> int:
         sab_cache, gp_cache = C.DMS_REG_GRAPH_CACHE, C.SKEMPI_REG_GRAPH_CACHE
         cache_map = {c: sab_cache for c in dms_train_cids}
         cache_map.update({c: gp_cache for c in sk_train_cids})
-        esm_source_map = {c: "dms" for c in dms_train_cids}
-        esm_source_map.update({c: "skempi" for c in sk_train_cids})
+        source_map = {c: "dms" for c in dms_train_cids}
+        source_map.update({c: "skempi" for c in sk_train_cids})
         # interleave so a max_graphs smoke cap spans both sources (loader shuffles anyway)
         train_cids = [c for pair in zip_longest(dms_train_cids, sk_train_cids) for c in pair if c]
         train_cache_dir = C.DMS_REG_GRAPH_CACHE     # default; cache_map overrides per cid
@@ -676,7 +674,7 @@ def main() -> int:
         # THIS fold iff it leaks a held-out DMS antigen (iAlign+seqid ialign_dms_exclude if built, else
         # the mmseqs ddgsrc_dms_exclude bootstrap). Each cid routes to its own graph cache (cache_map) +
         # IF/mpnn namespace (src_route_map). ddg-kind DB cells -> CE (mask); ranking-kind -> within-
-        # complex ranking (rank_mask). No ESM.
+        # complex ranking (rank_mask).
         if not cont_mode:
             raise ValueError("train_source=dms+ddgsrc requires a continuous-ΔΔG label_mode "
                              "(distribution or reg)")
@@ -734,7 +732,7 @@ def main() -> int:
         # selects {all | abag_tcr}: 'abag_tcr' keeps ONLY abag + tcr_pmhc complexes (drops general PPI --
         # but abag/tcr SKEMPI complexes STAY); 'all' keeps every source incl. SKEMPI PPI. ddg-kind DB
         # cells -> distribution-CE (mask, L2RW-reweighted); ranking-kind (apparent_kd/enrichment/
-        # proxy_ratio) -> within-complex ranking (rank_mask, ddgsrc_rank_weight). No ESM.
+        # proxy_ratio) -> within-complex ranking (rank_mask, ddgsrc_rank_weight).
         if not cont_mode:
             raise ValueError("train_source=ddgsrc requires a continuous-ΔΔG label_mode "
                              "(distribution or reg)")
@@ -800,7 +798,7 @@ def main() -> int:
         train_cids = list(split["train"])
         if label_source in ("foldx+gp", "foldx+gp+proteinmpnn+bacycle"):
             # UNION: SAbDab + general_protein FoldX pseudo-labels (dedicated caches). cids disjoint;
-            # route each cid's graph + ESM to its own cache. Interleave so a train.max_graphs cap
+            # route each cid's graph to its own cache. Interleave so a train.max_graphs cap
             # (smoke) spans both sources (the loader shuffles anyway). cont_mode -> continuous-ΔΔG
             # graphs_reg caches; ord3/class mode -> the 3-class graphs caches (kept at -0.85/0.85).
             from itertools import zip_longest
@@ -809,8 +807,8 @@ def main() -> int:
             gp_cids = sorted(p.stem for p in gp_cache.glob("*.pt"))
             cache_map = {c: sab_cache for c in train_cids}
             cache_map.update({c: gp_cache for c in gp_cids})
-            esm_source_map = {c: "foldx" for c in train_cids}
-            esm_source_map.update({c: "general_protein" for c in gp_cids})
+            source_map = {c: "foldx" for c in train_cids}
+            source_map.update({c: "general_protein" for c in gp_cids})
             train_cids = [c for pair in zip_longest(train_cids, gp_cids) for c in pair if c]
             print(f"[train] label_source=foldx+gp ({'reg' if cont_mode else 'ord3/class'} caches): "
                   f"{len(split['train'])} SAbDab + {len(gp_cids)} gp = {len(train_cids)} train graphs",
@@ -828,7 +826,6 @@ def main() -> int:
         print(f"[train] DMS val 40%-leak exclusion: dropped {len(dropped)} cids "
               f"{sorted(dropped)}; {len(val_cids)} DMS val complexes remain", flush=True)
 
-    with_esm = cfg.model.use_esm or cfg.model.esm_only   # esm_only needs esm_feat attached too
     with_torsion = cfg.model.use_torsion                 # per-node torsion-angle features
     with_bpf = cfg.model.use_bpf                         # per-node biophysical features
     with_mpnn = False   # MPNNDist backbone removed 2026-08-31; attach_mpnn stays for the eps head
@@ -932,10 +929,9 @@ def main() -> int:
                   f"({_n0 - len(train_cids)} lack atom graphs)", flush=True)
     ds = GraphDataset(train_cids, cache_dir=train_cache_dir, source=train_source,
                       with_atoms=cfg.model.use_atom_graph,
-                      with_esm=with_esm,
                       with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
                       with_if=with_if, if_unbound=if_unbound,
-                      cache_map=cache_map, esm_source_map=esm_source_map,  # foldx+gp union (else None)
+                      cache_map=cache_map, source_map=source_map,  # foldx+gp union (else None)
                       src_route_map=src_route_map,  # dms+ddgsrc: route IF/mpnn per cid (else None)
                       mix_cache=mix_cache, mix_prob=mix_prob, mix_seed=mix_seed,  # foldx+baddg (else off)
                       mix_caches=mix_caches,  # foldx+baddg+promptddg 3-source uniform mix (else None)
@@ -1046,8 +1042,6 @@ def main() -> int:
         model_kwargs.update(d_atom=cfg.model.d_atom, atom_layers=cfg.model.atom_layers,
                             atom_edge_dim=cfg.model.atom_edge_dim, att_dim=cfg.model.att_dim,
                             atom_pool=cfg.model.atom_pool, n_elements=cfg.model.n_elements)
-    if cfg.model.use_esm:                   # ESM2 node features (EGNN.esm_proj); round-trips in ckpt
-        model_kwargs.update(use_esm=True, esm_dim=cfg.model.esm_dim)
     if cfg.model.use_torsion:               # torsion node features (EGNN.tors_proj); round-trips in ckpt
         model_kwargs.update(use_torsion=True, torsion_dim=cfg.model.torsion_dim)
     if cfg.model.use_bpf:                    # biophysical node features (EGNN.bpf_proj); round-trips in ckpt
@@ -1064,12 +1058,6 @@ def main() -> int:
         model_kwargs.update(use_lora=True, lora_rank=cfg.model.lora_rank,
                             lora_alpha=cfg.model.lora_alpha, lora_dropout=cfg.model.lora_dropout,
                             lora_targets=cfg.model.lora_targets)
-    if cfg.model.esm_only:                  # structure-free MLP on the WT ESM2 embedding (ESMOnly)
-        if cfg.model.use_atom_graph or cfg.model.use_dg_head:
-            raise ValueError("model.esm_only is the structure-free ESM2 MLP baseline; it is "
-                             "incompatible with use_atom_graph / use_dg_head.")
-        model_kwargs.update(esm_only=True, esm_dim=cfg.model.esm_dim,
-                            esm_hidden=cfg.model.esm_hidden, esm_layers=cfg.model.esm_layers)
     if cfg.model.use_dg_head:               # graph-level dG head (EGNN only); round-trips in ckpt
         if cfg.model.use_atom_graph:
             raise ValueError("model.use_dg_head is only supported on the plain EGNN "
@@ -1077,9 +1065,9 @@ def main() -> int:
         model_kwargs.update(use_dg_head=True, dg_pool=cfg.model.dg_pool,
                             dg_att_dim=cfg.model.dg_att_dim)
     if cfg.model.pool_readout:              # pooled readout (EGNN only); round-trips in ckpt
-        if cfg.model.use_atom_graph or cfg.model.esm_only:
+        if cfg.model.use_atom_graph:
             raise ValueError("model.pool_readout is only supported on the plain EGNN "
-                             "(use_atom_graph=false, esm_only=false).")
+                             "(use_atom_graph=false).")
         model_kwargs.update(pool_readout=True, pool_readout_pool=cfg.model.pool_readout_pool)
     if cfg.model.use_sgn_head:              # SGN per-cell log-variance head (round-trips in ckpt)
         model_kwargs.update(use_sgn_head=True)
@@ -1105,7 +1093,7 @@ def main() -> int:
         print(f"[train] SGN ON: heteroscedastic NLL (var head) + EMA label correction "
               f"(decay={cfg.train.sgn_ema_decay}, alpha={cfg.train.sgn_alpha}); eval uses EMA net",
               flush=True)
-    # Fine-tune init: load weights from a prior best.pt (e.g. the full-data esm_noml base).
+    # Fine-tune init: load weights from a prior best.pt (e.g. the full-data no-meta base).
     # Requires identical architecture (same model_kwargs); load fails loud on mismatch.
     if cfg.train.init_ckpt:
         # A warm start only transfers if the base saw the SAME graph generation: the context-shell
@@ -1125,7 +1113,7 @@ def main() -> int:
         ck = torch.load(cfg.train.init_ckpt, map_location=device, weights_only=False)
         prev_kw = ck.get("model_kwargs", {})
         if cfg.train.freeze_encoder or cfg.model.use_lora or cfg.train.init_ckpt_partial:
-            # decoupled phase-2 OR LoRA OR partial (super-set arch, e.g. +ESM esm_proj): the base ckpt
+            # decoupled phase-2 OR LoRA OR partial (super-set arch, e.g. an extra node-feature projection): the base ckpt
             # lacks the new params, so load matching weights by NAME (new params keep their init) and skip
             # the strict kwargs check. For LoRA the base weight/bias load in; missing = only the new params.
             miss, unexp = model.load_state_dict(ck["model_state"], strict=False)
@@ -1171,14 +1159,11 @@ def main() -> int:
         print(f"[train] LoRA fine-tune: base FROZEN; training only lora_A/lora_B = {_ntr:,} / "
               f"{_ntot:,} params ({100*_ntr/max(_ntot,1):.2f}%)", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
-    arch = ("ESMOnly" if cfg.model.esm_only
-            else "HierEGNN" if cfg.model.use_atom_graph else "EGNN")
+    arch = "HierEGNN" if cfg.model.use_atom_graph else "EGNN"
     print(f"[train] {arch} params: {n_params:,}  head: ({cfg.model.n_targets},{cfg.model.n_classes})"
           + (f"  atom(d={cfg.model.d_atom},L={cfg.model.atom_layers},pool={cfg.model.atom_pool})"
              if cfg.model.use_atom_graph else "")
-          + (f"  MLP(esm{cfg.model.esm_dim}->h{cfg.model.esm_hidden}x{cfg.model.esm_layers})"
-             if cfg.model.esm_only else
-             f"  +ESM({cfg.model.esm_dim})" if cfg.model.use_esm else ""))
+          )
 
     if cfg.train.loss == "huber":
         loss_fn = functools.partial(masked_huber_loss, delta=cfg.train.huber_delta,
@@ -1439,13 +1424,13 @@ def main() -> int:
     meta_cell_sampler = None              # (skempi) per-step balanced cell re-sampler
     refshift_sampler = None               # per-step DMS meta-val reference-shift augmentation
     if use_metalearn:
-        _bd = dict(mode=mode, with_atoms=cfg.model.use_atom_graph, with_esm=with_esm,
+        _bd = dict(mode=mode, with_atoms=cfg.model.use_atom_graph,
                    with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
                    with_if=with_if, if_unbound=if_unbound,
                    reg=cont_mode)  # reg/distribution: y = continuous ΔΔG
         if meta_source == "dms+skempi":
             # UNION: DMS meta folds (full mask) + SKEMPI leak-free pool (full mask; AB/AG or
-            # all-PPI per meta_val_skempi_abag). Built in two calls (different graph/ESM caches),
+            # all-PPI per meta_val_skempi_abag). Built in two calls (different graph caches),
             # then concatenated; collate just stacks items so one batch carries both.
             dms_items = build_dms_val_items(meta_cids, by_cid, source="dms", **_bd)
             sk_items = build_dms_val_items(sk_cids, sk_by_cid, source="skempi", **_bd)
@@ -1904,7 +1889,7 @@ def main() -> int:
             dg_train_loss_val = dg_ranking_pass(
                 model, pairs, dg_train_value, device, opt,
                 margin=cfg.train.dg_margin, batch_pairs=cfg.train.dg_batch_pairs,
-                with_atoms=cfg.model.use_atom_graph, with_esm=cfg.model.use_esm,
+                with_atoms=cfg.model.use_atom_graph,
                 epoch=epoch, weight=cfg.train.dg_loss_weight)
         sched.step()
 
@@ -1952,20 +1937,20 @@ def main() -> int:
             dgv = dg_rank_eval(model, dg_val_groups, dg_val_value, device, rng,
                                min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
                                batch_size=cfg.train.batch_size,
-                               with_atoms=cfg.model.use_atom_graph, with_esm=cfg.model.use_esm)
+                               with_atoms=cfg.model.use_atom_graph)
             rec.update(val_dg_spearman=dgv["spearman"], val_dg_rank_acc=dgv["rank_acc"],
                        val_dg_rank_acc_intra=dgv["rank_acc_intra"], val_dg_n=dgv["n"])
             if dg_test_groups:                     # leak-free held-out dG, watched each epoch
                 dgt = dg_rank_eval(model, dg_test_groups, dg_val_value, device, rng,
                                    min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
                                    batch_size=cfg.train.batch_size,
-                                   with_atoms=cfg.model.use_atom_graph, with_esm=cfg.model.use_esm)
+                                   with_atoms=cfg.model.use_atom_graph)
                 rec.update(test_dg_spearman=dgt["spearman"], test_dg_rank_acc=dgt["rank_acc"],
                            test_dg_rank_acc_intra=dgt["rank_acc_intra"])
         skempi_rho = None
         if cfg.train.select_skempi:                # eval on the leak-free SKEMPI AB/AG set (643)
             from bench.skempi_eval import skempi_pooled_spearman
-            skempi_rho = skempi_pooled_spearman(model, device, want_esm=cfg.model.use_esm)
+            skempi_rho = skempi_pooled_spearman(model, device)
             rec.update(skempi_spearman=skempi_rho)
         # checkpoint-selection score (also drives early-stop): dG-affinity Spearman when the
         # dG head is on -- held-out TEST fold if select_on=="test" (else VAL fold); else the
@@ -2164,7 +2149,7 @@ def main() -> int:
         dgv = dg_rank_eval(model, dg_val_groups, dg_val_value, device, rng,
                            min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
                            batch_size=cfg.train.batch_size,
-                           with_atoms=cfg.model.use_atom_graph, with_esm=cfg.model.use_esm)
+                           with_atoms=cfg.model.use_atom_graph)
         print(f"\n=== best model on dG (affinity ranking) ===\n[dG val]  "
               f"Spearman {dgv['spearman']:+.3f}  rankAcc inter {dgv['rank_acc']:.3f} "
               f"(p={dgv['n_pairs']}) / intra {dgv['rank_acc_intra']:.3f} "
@@ -2173,7 +2158,7 @@ def main() -> int:
             dgt = dg_rank_eval(model, dg_test_groups, dg_val_value, device, rng,
                                min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
                                batch_size=cfg.train.batch_size,
-                               with_atoms=cfg.model.use_atom_graph, with_esm=cfg.model.use_esm)
+                               with_atoms=cfg.model.use_atom_graph)
             print(f"[dG HELDOUT-test]  Spearman {dgt['spearman']:+.3f}  "
                   f"rankAcc inter {dgt['rank_acc']:.3f} (p={dgt['n_pairs']}) / "
                   f"intra {dgt['rank_acc_intra']:.3f} (p={dgt['n_pairs_intra']})  "

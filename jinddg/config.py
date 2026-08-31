@@ -216,7 +216,7 @@ def mpnn_struct_path(cid: str) -> "Path":
 #   bound[L,20]   : whole complex (partner-chain context included)
 #   unbound[L,20] : each chain run isolated (bound coords reused, partners removed from kNN; NO
 #                   refolding). ΔLLR(bound-unbound) isolates the binding contribution.
-# Leak-free fixed featurizer (no labels) -> built once, shared across all CV folds (like ESM2).
+# Leak-free fixed featurizer (no labels) -> built once, shared across all CV folds.
 # Stores seq_map (same as mpnn_struct) so dataset.attach_if maps graph nodes -> full rows.
 IF_LOGITS_CACHE = CACHE_DIR / "if_logits"
 
@@ -259,12 +259,6 @@ GP_COMPLEX_DIR = GENERAL_PROTEIN_DIR / "complexes"     # <cid>.pdb + <cid>.json 
 GP_DDG_SAT_TSV = GENERAL_PROTEIN_DIR / "ddg_saturation.tsv"  # continuous ΔΔG (exists)
 GP_GRAPH_CACHE = GENERAL_PROTEIN_DIR / f"graphs{GRAPH_NS}"        # prepared graphs (to build)
 GP_REG_GRAPH_CACHE = GENERAL_PROTEIN_DIR / f"graphs_reg{GRAPH_NS}"  # continuous-ΔΔG graphs (to build)
-GP_ESM_CACHE = GENERAL_PROTEIN_DIR / "esm2"            # chain-hash ESM store + manifest.json
-GP_ESM_NODE_CACHE = GENERAL_PROTEIN_DIR / "esm_graphs"  # per-node ESM aligned to GP_GRAPH_CACHE
-
-
-def gp_esm_node_path(cid: str) -> "Path":
-    return GP_ESM_NODE_CACHE / f"{cid}.pt"
 
 
 
@@ -387,16 +381,6 @@ ELEMENT_TO_IDX = {e: i for i, e in enumerate(ELEMENT_VOCAB)}
 N_ELEMENTS = len(ELEMENT_VOCAB)
 
 # --------------------------------------------------------------------------- #
-# ESM2 per-residue embeddings. cache/esm2/ holds chain-hash <sha16>.pt (Tensor[L,1280])
-# + manifest.json {cid:{chain:{hash,length,label_seq}}} (built by build_esm2_embeddings.py).
-# We precompute per-NODE features aligned to each residue graph into companion caches
-# (mirrors the atom caches), so the model just reads esm_feat[N,1280].
-# --------------------------------------------------------------------------- #
-ESM_CACHE = CACHE_DIR / "esm2"
-ESM_NODE_CACHE = CACHE_DIR / "esm_graphs"             # aligned to GRAPH_CACHE (train)
-ESM_NODE_DMS_CACHE = CACHE_DIR / "esm_dms_graphs"     # aligned to DMS_GRAPH_CACHE (eval)
-ESM_NODE_VERSION = 1
-ESM_DIM = 1280                                         # esm2_t33_650M_UR50D
 
 # Per-node TORSION-ANGLE features (build_torsion_node_feats.py): sin/cos of backbone
 # phi/psi/omega + sidechain chi1..chi4 = 14 dims; undefined angles (chain termini / absent
@@ -407,7 +391,7 @@ TORSION_NODE_VERSION = 1
 TORSION_DIM = 14                                       # [sin,cos] x (phi,psi,omega,chi1..chi4)
 
 # Per-node BIOPHYSICAL features (build_bpf_node_feats.py): structure-derived per-residue context,
-# aligned to each residue graph's node order (SAME join contract as torsion/ESM: row j <-> node j).
+# aligned to each residue graph's node order (SAME join contract as the other node-feature caches: row j <-> node j).
 # ONE 16-channel cache is baked once (leak-free, no labels); model.bpf_groups slices the active
 # columns per experiment arm. Channels (fixed order = BPF_CHANNELS; each pre-normalised to ~O(1)):
 #   0-2  SASA/burial : rSASA in complex, rSASA isolated-side, dSASA_rel (fraction buried on binding)
@@ -475,9 +459,7 @@ SKEMPI_GRAPH_CACHE = SKEMPI_DIR / f"graphs{GRAPH_NS}"   # <#Pdb>.pt train graphs
 SKEMPI_REG_GRAPH_CACHE = SKEMPI_DIR / f"graphs_reg{GRAPH_NS}"  # leak-free SKEMPI graphs, CONTINUOUS y
                                                       # (build_skempi_reg_labels.py) -> finetune dist/reg
                                                       # head on SKEMPI (train_source=skempi + cont mode)
-SKEMPI_EXTRA_DIR = SKEMPI_DIR / "extra"               # <#Pdb>.json residue_map (for ESM manifest)
-SKEMPI_ESM_NODE_CACHE = SKEMPI_DIR / "esm_graphs"     # per-node ESM feats aligned to SKEMPI graphs
-SKEMPI_ESM_MANIFEST = SKEMPI_DIR / "esm2_manifest.json"   # {cid:{chain:{hash,length,label_seq}}}
+SKEMPI_EXTRA_DIR = SKEMPI_DIR / "extra"               # <#Pdb>.json residue_map 
 SKEMPI_MANIFEST = SKEMPI_DIR / "manifest.txt"         # kept #Pdb cids, one per line
 SKEMPI_DMS_EXCLUDE_JSON = SKEMPI_DIR / "dms_exclude.json"  # DMS cids to drop from val (40% leak)
 # L2RW meta-val pools (build_skempi_metaval.py): full leak-free pool (all PPI types) and
@@ -494,9 +476,6 @@ SKEMPI_DMS_IDS_TXT = SKEMPI_OVERLAP_DIR / "dms_ids.txt"            # "ANTIGEN|pd
 def skempi_graph_path(cid: str) -> Path:
     return SKEMPI_GRAPH_CACHE / f"{cid}.pt"
 
-
-def skempi_esm_node_path(cid: str) -> Path:
-    return SKEMPI_ESM_NODE_CACHE / f"{cid}.pt"
 
 # --------------------------------------------------------------------------- #
 # Label thresholds (ddG in kcal/mol). raw -1/0/+1 -> CE class 0/1/2.
@@ -776,20 +755,6 @@ def atom_dms_graph_path(cid: str) -> Path:
     return ATOM_GRAPH_CACHE / f"{cid}.pt"
 
 
-def esm_node_path(cid: str) -> Path:
-    """Companion per-node ESM features aligned to the TRAIN residue graph."""
-    return ESM_NODE_CACHE / f"{cid}.pt"
-
-
-def esm_node_dms_path(cid: str) -> Path:
-    """Companion per-node ESM features aligned to the DMS eval residue graph; falls back
-    to the train-aligned cache when dms_graph_path fell back to GRAPH_CACHE."""
-    p = ESM_NODE_DMS_CACHE / f"{cid}.pt"
-    if p.exists():
-        return p
-    return ESM_NODE_CACHE / f"{cid}.pt"
-
-
 def torsion_node_path(cid: str) -> Path:
     """Companion per-node torsion features aligned to the TRAIN residue graph."""
     return TORSION_NODE_CACHE / f"{cid}.pt"
@@ -964,9 +929,6 @@ class ModelCfg:
     att_dim: int = 32                   # cross-attention key/query dim (atom_pool="attn")
     atom_pool: str = "attn"             # atom->residue pooling: {"attn","mean"}
     n_elements: int = N_ELEMENTS        # atom element vocab size
-    # --- ESM2 per-residue embeddings added to the node init (additive, projected) ---
-    use_esm: bool = False               # True -> add esm_proj(esm_feat[N,1280]) to node init
-    esm_dim: int = ESM_DIM              # ESM2-650M = 1280
     # --- per-node torsion-angle features added to the node init (additive, projected) ---
     use_torsion: bool = False           # True -> add tors_proj(tors_feat[N,14]) to node init
     torsion_dim: int = TORSION_DIM      # sin/cos of phi/psi/omega/chi1..chi4 = 14
@@ -977,10 +939,6 @@ class ModelCfg:
     use_bpf: bool = False               # True -> add bpf_proj(bpf_feat[:, sel_cols]) to node init
     bpf_groups: str = "all"             # which BPF channel groups to use (config.bpf_select_cols)
     bpf_dim: int = BPF_DIM              # full cache width (16); the model slices to bpf_groups' cols
-    # --- ESM2-only baseline: a plain MLP on the WT embedding, NO structure/EGNN ---
-    esm_only: bool = False              # True -> ESMOnly(esm_feat[N,1280]) MLP; ignores all structural kwargs
-    esm_hidden: int = 512               # ESMOnly MLP width
-    esm_layers: int = 2                 # ESMOnly MLP depth (>=1; 1 = linear probe)
     # --- graph-level dG head (jointly trained with the residue ddG head) ---
     use_dg_head: bool = False           # True -> add attention-pooled graph-level dG 3-class head
     dg_pool: str = "attn"               # node->graph dG pooling: {"attn","sum","mean"}
@@ -996,9 +954,9 @@ class ModelCfg:
     #     rare stabilizing bins without touching the bulk representation. distribution head only. ---
     lws: bool = False                   # True -> add lws_scale[n_classes]; logits *= lws_scale
     # --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
-    #     attached like ESM2 (-m jinddg.data_prep.build_if_logits -> cache/if_logits; dataset.attach_if). The
+    #     attached per node (-m jinddg.data_prep.build_if_logits -> cache/if_logits; dataset.attach_if). The
     #     [N,20] structure-conditioned log P(aa|structure) is projected and added to the node init,
-    #     then the shared LayerNorm normalises it together with ESM (same path, no separate scaling). ---
+    #     then the shared LayerNorm normalises it with the rest of the node init (no separate scaling). ---
     use_if: bool = False               # True -> add IF-logit node feature (EGNN.if_proj)
     if_unbound: bool = False           # True -> also feed the chain-alone (unbound) log-probs -> 40-d input
     # eq.(8) IF-derived binding ΔΔG [N,20] node feature (EGNN.ddg_proj): ΔΔG(res,aa) =
@@ -1121,8 +1079,9 @@ class TrainCfg:
                                         # (fine-tune); "" = train from scratch
     init_ckpt_partial: bool = False     # True -> load init_ckpt by NAME (strict=False) and SKIP the
                                         # model_kwargs-equality check, so a SUPER-SET architecture (e.g.
-                                        # +ESM esm_proj) can warm-start its shared EGNN from a no-ESM
-                                        # pretrain (new params keep their init). For adding a feature axis.
+                                        # an extra node-feature projection) can warm-start its shared EGNN
+                                        # from a pretrain that lacks it (new params keep their init).
+                                        # For adding a feature axis.
     # --- decoupled phase-2 (Kang et al. 2020 cRT/LWS): freeze the phase-1 representation, retrain
     #     only the classifier (final head Linear, cRT) or only model.lws scale (LWS) with a
     #     class-balanced bin loss, to re-surface the rare stabilizing tail without moving bulk. ---

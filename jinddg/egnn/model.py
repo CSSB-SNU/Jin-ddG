@@ -145,7 +145,6 @@ class EGNN(nn.Module):
                  update_coords: bool = True, dropout: float = 0.1,
                  n_targets: int = C.N_TARGETS, n_classes: int = C.N_CLASSES,
                  target_aware_head: bool = False,
-                 use_esm: bool = False, esm_dim: int = C.ESM_DIM,
                  use_torsion: bool = False, torsion_dim: int = C.TORSION_DIM,
                  use_bpf: bool = False, bpf_groups: str = "all", bpf_dim: int = C.BPF_DIM,
                  use_if: bool = False, if_unbound: bool = False,
@@ -161,7 +160,6 @@ class EGNN(nn.Module):
         self.n_classes = n_classes
         self.lws = lws                                # LWS (Kang 2020): per-bin logit scale
         self.target_aware_head = target_aware_head    # reserved; plain head for now
-        self.use_esm = use_esm
         self.use_torsion = use_torsion
         self.use_bpf = use_bpf
         self.bpf_groups = bpf_groups                  # which BPF channel groups (eval-time metadata)
@@ -175,8 +173,6 @@ class EGNN(nn.Module):
         self.use_sgn_head = use_sgn_head
         self.aa_embed = nn.Embedding(C.N_AA, dim)
         self.side_embed = nn.Embedding(2, dim)
-        if use_esm:                                   # ESM2 per-residue features -> node init
-            self.esm_proj = nn.Linear(esm_dim, dim)
         if use_torsion:                             # per-node backbone+sidechain torsion feats
             self.tors_proj = nn.Linear(torsion_dim, dim)
         if use_bpf:                                   # per-node biophysical feats, sliced to bpf_groups
@@ -272,11 +268,9 @@ class EGNN(nn.Module):
         return (y - b) / s
 
     def _node_init(self, batch: dict) -> torch.Tensor:
-        """Pre-EGNN per-node encoding [N, dim]: aa/side embedding + optional ESM/torsion
+        """Pre-EGNN per-node encoding [N, dim]: aa/side embedding + optional torsion
         features, layer-normed. This is the per-residue identity (no message passing yet)."""
         h = self.aa_embed(batch["aa_idx"]) + self.side_embed(batch["side"])
-        if self.use_esm:
-            h = h + self.esm_proj(batch["esm_feat"])
         if self.use_torsion:                          # additive torsion-angle node features
             h = h + self.tors_proj(batch["tors_feat"])
         if self.use_bpf:                              # additive biophysical node features (sliced cols)
@@ -454,71 +448,31 @@ class HierEGNN(nn.Module):
         return self.head(h).view(-1, self.n_targets, self.n_classes)  # [N, T, C]
 
 
-class ESMOnly(nn.Module):
-    """Sequence-only baseline: a plain MLP on the WT ESM2 per-residue embedding, with NO
-    structure (no coords, edges, or EGNN message passing). Maps esm_feat[N, esm_dim] ->
-    [N, n_targets, n_classes], trained with the SAME masked ordinal objective as EGNN, so
-    it isolates "how much of the ddG signal is in the ESM2 embedding alone?".
-
-    Carries `esm_proj` (the input layer) so eval scripts that auto-attach esm_feat via
-    `hasattr(model, 'esm_proj')` work unchanged. `hidden` is the MLP width and `n_layers`
-    its depth (>=1; n_layers=1 = a bare linear probe on the embedding)."""
-
-    def __init__(self, esm_dim: int = C.ESM_DIM, hidden: int = 512, n_layers: int = 2,
-                 dropout: float = 0.1, n_targets: int = C.N_TARGETS,
-                 n_classes: int = C.N_CLASSES):
-        super().__init__()
-        self.n_targets = n_targets
-        self.n_classes = n_classes
-        self.esm_proj = nn.Linear(esm_dim, hidden)          # input layer (name -> eval detect)
-        body: list[nn.Module] = []
-        for _ in range(max(n_layers - 1, 0)):
-            body += [nn.SiLU(), nn.Dropout(dropout), nn.LayerNorm(hidden),
-                     nn.Linear(hidden, hidden)]
-        self.body = nn.Sequential(*body)
-        self.head = nn.Sequential(
-            nn.SiLU(), nn.Dropout(dropout), nn.LayerNorm(hidden),
-            nn.Linear(hidden, n_targets * n_classes),
-        )
-
-    def forward(self, batch: dict, return_dg: bool = False) -> torch.Tensor:
-        h = self.body(self.esm_proj(batch["esm_feat"]))     # [N, hidden]
-        return self.head(h).view(-1, self.n_targets, self.n_classes)  # [N, T, C]
-
-
 _ATOM_ONLY_KWARGS = ("d_atom", "atom_layers", "atom_edge_dim", "att_dim",
                      "atom_pool", "n_elements")
-_ESM_ONLY_KWARGS = ("use_esm", "esm_dim")
 # kwargs of REMOVED options that old checkpoints may still carry in model_kwargs; dropped so a
 # pre-cleanup ckpt still rebuilds (the options themselves no longer exist -- ab-PLM node features).
-_DROPPED_KWARGS = ("use_ab_plm", "ab_plm_dim", "ab_plm_model")
+# ESM2 node features and the sequence-only ESMOnly baseline joined this list on 2026-08-31: the
+# shipped recipe has been no-ESM since 2026-07-09, and no checkpoint in runs/ carries either kwarg.
+_DROPPED_KWARGS = ("use_ab_plm", "ab_plm_dim", "ab_plm_model",
+                   "use_esm", "esm_dim", "esm_only", "esm_hidden", "esm_layers")
 _TORSION_KWARGS = ("use_torsion", "torsion_dim")    # EGNN-only (plain-EGNN node feature)
 _BPF_KWARGS = ("use_bpf", "bpf_groups", "bpf_dim")  # EGNN-only (plain-EGNN biophysical node feature)
 _DG_ONLY_KWARGS = ("use_dg_head", "dg_pool", "dg_att_dim")   # EGNN-only (graph-level dG head)
 _POOL_RO_KWARGS = ("pool_readout", "pool_readout_pool")     # EGNN-only (pooled readout)
-_ESMONLY_KWARGS = ("esm_dim", "esm_hidden", "esm_layers", "dropout",
-                   "n_targets", "n_classes")
 
 
 def build_model(model_kwargs: dict) -> nn.Module:
-    """Dispatch the architecture from a (checkpoint) model_kwargs dict. `esm_only` -> structure-free MLP on the WT
-    ESM2 embedding; `use_atom_graph` -> HierEGNN; otherwise plain EGNN (optionally with
-    use_esm / dG head / LoRA adapters). Keeps eval scripts architecture-agnostic via the
+    """Dispatch the architecture from a (checkpoint) model_kwargs dict. `use_atom_graph` -> HierEGNN;
+    otherwise plain EGNN (optionally with the dG head / LoRA adapters). Keeps eval scripts architecture-agnostic via the
     saved model_kwargs."""
     kw = dict(model_kwargs)
     for k in _DROPPED_KWARGS:                    # tolerate removed options on an old ckpt
         if kw.pop(k, None):
-            raise ValueError(f"checkpoint sets removed option {k!r}; that feature (ab-PLM node "
-                             "features) was deleted -- this checkpoint can no longer be rebuilt")
-    if kw.pop("esm_only", False):                # sequence-only MLP: ignore all structural kwargs
-        return ESMOnly(esm_dim=kw.get("esm_dim", C.ESM_DIM),
-                       hidden=kw.get("esm_hidden", 512),
-                       n_layers=kw.get("esm_layers", 2),
-                       dropout=kw.get("dropout", 0.1),
-                       n_targets=kw.get("n_targets", C.N_TARGETS),
-                       n_classes=kw.get("n_classes", C.N_CLASSES))
+            raise ValueError(f"checkpoint sets removed option {k!r}; that feature was deleted "
+                             "from this tree -- the checkpoint can no longer be rebuilt")
     if kw.pop("use_atom_graph", False):
-        for k in _ESM_ONLY_KWARGS + _DG_ONLY_KWARGS + _TORSION_KWARGS + _BPF_KWARGS + _POOL_RO_KWARGS:  # HierEGNN takes none
+        for k in _DG_ONLY_KWARGS + _TORSION_KWARGS + _BPF_KWARGS + _POOL_RO_KWARGS:  # HierEGNN takes none
             kw.pop(k, None)
         for k in ("lws", "use_ifddg", "use_sgn_head", "use_lora",       # HierEGNN doesn't accept these
                   "lora_rank", "lora_alpha", "lora_dropout", "lora_targets",

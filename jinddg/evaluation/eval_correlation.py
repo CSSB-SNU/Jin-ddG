@@ -26,7 +26,7 @@ import torch.nn.functional as F
 from scipy.stats import pearsonr, spearmanr
 
 from jinddg import config as C
-from jinddg.dataset import attach_atoms, attach_esm, collate, to_device
+from jinddg.dataset import attach_atoms, collate, to_device
 from jinddg.egnn import build_model, expected_ddg_from_logits
 
 
@@ -184,7 +184,6 @@ def main() -> int:
     is_dist = cfg.data.label_mode == "distribution"
     d_lo, d_hi = float(cfg.data.dist_lo), float(cfg.data.dist_hi)
     want_atoms = hasattr(model, "elem_embed")        # HierEGNN -> needs atom inputs
-    want_esm = hasattr(model, "esm_proj")            # EGNN(use_esm) -> needs esm_feat
     want_torsion = hasattr(model, "tors_proj")       # EGNN(use_torsion) -> needs tors_feat
 
     labels = json.loads(C.DMS_LABELS_JSON.read_text())["labels"]
@@ -213,8 +212,6 @@ def main() -> int:
         g = torch.load(C.dms_graph_path(cid), map_location="cpu", weights_only=False)
         if want_atoms:
             attach_atoms(g, cid, dms=True, required=True)
-        if want_esm:
-            attach_esm(g, cid, dms=True, required=True)
         if want_torsion:
             from jinddg.dataset import attach_torsion
             attach_torsion(g, cid, dms=True, required=True)
