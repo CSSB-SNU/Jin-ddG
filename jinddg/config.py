@@ -195,15 +195,19 @@ def consensus_cache(kind: str, fold) -> "Path":
 
 # Per-cid FULL-complex backbone structure. Built for the retired MPNNDist backbone; still built and
 # still read, because dataset.attach_mpnn feeds it to the Pairformer epsilon head.
-# parsed by -m jinddg.data_prep.build_mpnn_struct (BA-DDG parse_biopython_structure) -> X[L,4,3]
+# parsed by -m jinddg.data.build_mpnn_struct (BA-DDG parse_biopython_structure) -> X[L,4,3]
 # (N/CA/C/O), aa[L], residue_idx[L], chain_enc[L], mask[L], seq_map{(chain,label_seq):full_idx}.
 # `node_to_full` is computed at load time from each graph's node_chain/node_label_seq, so ONE
 # struct cache serves both train (graphs_reg) and DMS-eval graph node orders.
 MPNN_STRUCT_CACHE = CACHE_DIR / "mpnn_struct"
-# pretrained soluble ProteinMPNN encoder weights (k_neighbors=48, 0.20 train backbone noise);
-# only the encoder subset (features/W_e/encoder_layers) is loaded; the weights themselves are still
-# needed by data_prep/build_if_logits.py, which is the IF-logit node feature the default model uses.
-MPNN_WEIGHTS = HERE / "bench" / "repos" / "ProteinMPNN" / "soluble_model_weights" / "v_48_020.pt"
+# Pretrained soluble ProteinMPNN (k_neighbors=48, 0.20 train backbone noise). It produces the
+# IF-logit node feature the default model depends on, and it is NOT part of this package -- it is a
+# third-party repo + weights. The default location is the clone used on this machine; a deployed
+# user points JINDDG_MPNN_REPO at their own clone instead. dataset.compute_if_logits loads it and
+# raises with these paths named when it is absent.
+MPNN_REPO = Path(os.environ.get("JINDDG_MPNN_REPO", "")) if os.environ.get("JINDDG_MPNN_REPO") \
+    else HERE / "bench" / "repos" / "ProteinMPNN"
+MPNN_WEIGHTS = MPNN_REPO / "soluble_model_weights" / "v_48_020.pt"
 
 
 def mpnn_struct_path(cid: str) -> "Path":
@@ -241,7 +245,7 @@ def bacycle_path(cid: str) -> "Path":
 
 
 # RDE-Network (luost26/RDE-PPI) pseudo-label caches: cache/graphs_reg drop-ins whose y = RDE-Network
-# ΔΔG over both partners (antibody-side + antigen-side merged; built by -m jinddg.data_prep.build_rde_labels
+# ΔΔG over both partners (antibody-side + antigen-side merged; built by -m jinddg.data.build_rde_labels
 # from cache/rde_foldx*.csv shards). SKEMPI variant = saturation RDE labels on the leak-free SKEMPI
 # graphs. RDE only mutates the "ligand" partner, so both-sides coverage = a default pass + a --swap
 # pass merged. Another pseudo-label source for the mix (label_source=...+rde).
@@ -827,6 +831,11 @@ CONFIG_DIR = HERE / "configs"
 
 @dataclass
 class DataCfg:
+    # When a complex has no cached ProteinMPNN IF logits, run ProteinMPNN at load time and write
+    # the cache (dataset.compute_if_logits), instead of failing. OFF here because on this machine a
+    # missing cache means something is wrong and should be loud; a deployed user who has structures
+    # but no precomputed features turns it on. Needs a ProteinMPNN clone -- see config.MPNN_REPO.
+    if_autobuild: bool = False
     mutation_mode: str = "ala"          # {"ala","all"} -- which AA columns to use
     train_source: str = "foldx"         # {"foldx","skempi","dms","dms+skempi"} -- which graphs/labels
                                         # to TRAIN on (val/eval is always DMS; "skempi" = fine-tune on
@@ -880,7 +889,7 @@ class ModelCfg:
     pool_readout: bool = False          # True -> pooled-graph readout (vs per-node residue readout)
     pool_readout_pool: str = "mean"     # node->graph pooling for the readout: {"mean","sum","attn"}
     # --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
-    #     attached per node (-m jinddg.data_prep.build_if_logits -> cache/if_logits; dataset.attach_if). The
+    #     attached per node (-m jinddg.data.build_if_logits -> cache/if_logits; dataset.attach_if). The
     #     [N,20] structure-conditioned log P(aa|structure) is projected and added to the node init,
     #     then the shared LayerNorm normalises it with the rest of the node init (no separate scaling). ---
     use_if: bool = False               # True -> add IF-logit node feature (EGNN.if_proj)

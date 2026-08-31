@@ -104,3 +104,10 @@ assets/
 # Pairformer blocks the multi-mutation head is built from. See .gitmodules.
 .scratch/
 .quarantine/
+
+# jinddg/data/ -- the cache BUILDERS (FoldX/DMS/SKEMPI -> graphs, labels, IF logits, CV splits).
+# Excluded from the shipped package on 2026-08-31: jinddg/dataset.py now trains and infers on its
+# own (it inlines the FoldX ΔΔG reader and runs ProteinMPNN itself when data.if_autobuild is on),
+# so nothing in the package imports this directory -- verified by running training and inference
+# with it moved off disk. It stays here for reproducing the paper's caches from raw input.
+jinddg/data/

@@ -179,7 +179,7 @@ def load_skempi_aug_multi(path):
 def load_foldx_multi_labels(path, max_per_cid=0):
     """cid -> [(nodes, aas, ddg)] for the FoldX double/triple DISTILLATION set.
 
-    Source = -m jinddg.data_prep.build_multimut_labels over cache/foldx_multi.sALL.csv joined to
+    Source = -m jinddg.data.build_multimut_labels over cache/foldx_multi.sALL.csv joined to
     cache/multimut_candidates.jsonl (8.28M combos over 4967 SAbDab complexes; ~50/50 double/triple).
     `ddg` is a FoldX PSEUDO-label, never an experimental measurement -- which is exactly why this
     source needs no antigen fold split (STANDING: leakage-experimental-only-and-deferred).
@@ -258,61 +258,6 @@ def load_skempi_complex(cid: str, device):
     return d, b, cb
 
 
-def load_ddg_sources_multi(kinds, drop_nonbinders=True, max_load=0, rng=None, include_skempi=False,
-                           interactions=("abag", "ppi")):
-    """bare cid -> {'kind': label_kind, 'variants': [(nodes, aas, ddg_exp, binding)]} for the
-    ddg_sources MULTI subset (n_mut>=2) whose interaction is in `interactions`. By default EXCLUDES
-    src=skempi (handled by --use-skempi in the supervised trainer to avoid double-count); pass
-    include_skempi=True to KEEP the DB's skempi records (the meta trainer includes ALL DBs and has no
-    separate SKEMPI path). Asserts ONE label_kind per cid. For HUBER_KINDS, censored non-binders
-    (binding==0, lower-bound ddg) are dropped when drop_nonbinders; for proxy kinds they are kept
-    (binder/non-binder order is informative). max_load caps variants/complex (dense apparent_kd/enrichment)."""
-    import jinddg.data_prep.ddg_sources as D
-    raw = json.loads(D.DDG_LABELS_JSON.read_text())
-    recs = raw["records"] if isinstance(raw, dict) and "records" in raw else raw
-    out, seen_kind = {}, {}
-    for r in recs:
-        if r.get("interaction") not in interactions or int(r["n_mut"]) < 2:
-            continue
-        if r.get("src") == "skempi" and not include_skempi:
-            continue
-        lk = r.get("label_kind", "ddg")
-        if lk not in kinds:
-            continue
-        b = int(r.get("binding", 1))
-        if drop_nonbinders and lk in HUBER_KINDS and b == 0:
-            continue
-        cid = r["cid"]
-        if cid in seen_kind and seen_kind[cid] != lk:
-            raise ValueError(f"{cid}: mixed label_kind {seen_kind[cid]} vs {lk}")
-        seen_kind[cid] = lk
-        nodes = [int(m["node_idx"]) for m in r["muts"]]
-        aas = [int(m["aa_idx"]) for m in r["muts"]]
-        out.setdefault(cid, {"kind": lk, "variants": []})["variants"].append(
-            (nodes, aas, float(r["ddg_exp"]), b))
-    if max_load:
-        for cid, e in out.items():
-            if len(e["variants"]) > max_load:
-                e["variants"] = rng.sample(e["variants"], max_load)
-    return out
-
-
-def load_ddg_sources_complex(cid, device):
-    """ddg_sources src graph + mpnn/if(bound+unbound)/geom from D.src_* paths -> (d,b,cb) or None.
-    Mirrors load_skempi_complex but reads the ddg_sources namespace via attach_*(path=...)."""
-    import jinddg.data_prep.ddg_sources as D
-    p = D.src_graph_path(cid)
-    if not p.exists():
-        return None
-    d = torch.load(p, map_location="cpu", weights_only=False)
-    attach_mpnn(d, cid, dms=False, required=True, path=D.src_mpnn_path(cid))
-    attach_if(d, cid, dms=False, required=True, want_unbound=True, path=D.src_if_path(cid))
-    attach_geom(d)
-    b = to_device(collate([d]), device)
-    cb = d["cb_pos"].to(device).float()
-    return d, b, cb
-
-
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--fold", type=int, default=0, help="held-out CV fold (0..k-1); ignored if --no-split")
@@ -382,24 +327,6 @@ def main() -> None:
     ap.add_argument("--skempi-aug-only", type=int, default=0,
                     help="1 = train ONLY on SKEMPI-aug (skip DMS train complexes) and eval on ALL 9 DMS "
                          "(validation==eval, no CV). The SKEMPI-aug distillation experiment.")
-    # ---- ddg_sources aug (abag + general-PPI combinatorial, leak-safe per fold; label-kind losses) ----
-    ap.add_argument("--use-ddgsrc", type=int, default=0,
-                    help="1 = add the ddg_sources abag+ppi MULTI subset (excl src=skempi), dropping any "
-                         "complex whose antigen leaks this fold's held-out DMS antigens (ddgsrc-exclude).")
-    ap.add_argument("--ddgsrc-exclude", default=str(C.DDGSRC_DMS_EXCLUDE_JSON),
-                    help="leak map {ddg_cid: [DMS antigen names]} from build_ddgsrc_dms_exclude.py.")
-    ap.add_argument("--ddgsrc-interactions", default="abag,ppi",
-                    help="which ddg_sources interaction classes to use (e.g. 'abag' = antibody-antigen only, "
-                         "domain-closest to DMS; default both abag+ppi).")
-    ap.add_argument("--ddgsrc-kinds", default="ddg,apparent_kd,enrichment",
-                    help="comma list of label_kinds to include (ddg->Huber; others->within-complex rank).")
-    ap.add_argument("--rank-weight-proxy", type=float, default=1.0,
-                    help="weight of the within-complex ranking loss (PRIMARY loss for RANK_KINDS complexes).")
-    ap.add_argument("--ddgsrc-drop-nonbinders", type=int, default=1,
-                    help="1 = drop binding==0 (censored lower-bound) variants for ddg-kind ddg_sources complexes.")
-    ap.add_argument("--ddgsrc-max-load", type=int, default=0,
-                    help="cap variants LOADED per ddg_sources complex (0=all; bounds dense apparent_kd/enrichment).")
-    ap.add_argument("--ddgsrc-repeat", type=int, default=1, help="oversample ddg_sources complexes/epoch.")
     ap.add_argument("--rank-gap", type=float, default=0.25,
                     help="default target-gap δ for the within-complex rank loss (per-kind override via GAP_BY_KIND).")
     ap.add_argument("--rank-tau", type=float, default=1.0, help="logistic temperature on Δpred in the rank loss.")
@@ -745,53 +672,16 @@ def main() -> None:
                 cache[f"SA:{cid}"] = (d, b, cb, variants); n_sa_c += 1; n_sa_v += len(variants)
         print(f"[pfepi] + SKEMPI-AUG: {n_sa_c} complexes, {n_sa_v} variants "
               f"(from {a.skempi_aug_path})", flush=True)
-    if a.use_ddgsrc:
-        ds = load_ddg_sources_multi({x.strip() for x in a.ddgsrc_kinds.split(",") if x.strip()},
-                                    drop_nonbinders=bool(a.ddgsrc_drop_nonbinders),
-                                    max_load=a.ddgsrc_max_load, rng=rng,
-                                    interactions=tuple(x.strip() for x in a.ddgsrc_interactions.split(",") if x.strip()))
-        exp = Path(a.ddgsrc_exclude)
-        leak = json.loads(exp.read_text()).get("leak", {}) if exp.exists() else {}
-        if not exp.exists():
-            print(f"[pfepi] WARN: ddgsrc-exclude {exp} missing -> NO leak filtering (run "
-                  f"build_ddgsrc_dms_exclude.py first!)", flush=True)
-        held = set() if a.no_split else set(fold.get("test_antigens", []))
-        n_c = n_v = n_excl = 0
-        by_kind = defaultdict(int)
-        for cid in sorted(ds):
-            if held & set(leak.get(cid, [])):
-                n_excl += 1; continue
-            try:
-                got = load_ddg_sources_complex(cid, dev)
-            except Exception as e:  # noqa: BLE001
-                print(f"[skip-load] DDGSRC {cid}: {e}", flush=True); got = None
-            if got is None:
-                continue
-            d, b, cb = got
-            L = int(b["num_nodes"])
-            if L > a.max_l:
-                print(f"[skip-large] DDGSRC {cid}: L={L} > max_l={a.max_l}", flush=True); continue
-            lk = ds[cid]["kind"]
-            variants = [(ns, ax, g, bd) for (ns, ax, g, bd) in ds[cid]["variants"]
-                        if all(0 <= n < L for n in ns) and all(0 <= x < N_AA for x in ax)]
-            if lk in RANK_KINDS and len(variants) < 3:       # need >=3 variants to form a ranking
-                continue
-            if variants:
-                cache[f"DS:{cid}"] = (d, b, cb, variants); kind_of[f"DS:{cid}"] = lk
-                n_c += 1; n_v += len(variants); by_kind[lk] += 1
-        print(f"[pfepi] + DDGSRC: {n_c} complexes ({dict(by_kind)}), {n_v} variants "
-              f"(excluded {n_excl} leaky for held antigens {sorted(held)})", flush=True)
+
     sa_keys = [k for k in cache if str(k).startswith("SA:")]
     sk_keys = [k for k in cache if str(k).startswith("SK:")]
-    ds_keys = [k for k in cache if str(k).startswith("DS:")]
-    multi_keys = [k for k in cache if not str(k).startswith(("SK:", "DS:", "SA:")) and cache[k][3]]
-    so_keys = [k for k in cache if not str(k).startswith(("SK:", "DS:", "SA:")) and not cache[k][3]]  # single-only
-    use_cids = (multi_keys * max(1, a.dms_repeat) + so_keys + sk_keys + sa_keys
-                + ds_keys * max(1, a.ddgsrc_repeat))       # oversample DMS multi vs SKEMPI/DDGSRC/AUG
+    multi_keys = [k for k in cache if not str(k).startswith(("SK:", "SA:")) and cache[k][3]]
+    so_keys = [k for k in cache if not str(k).startswith(("SK:", "SA:")) and not cache[k][3]]  # single-only
+    use_cids = (multi_keys * max(1, a.dms_repeat) + so_keys + sk_keys + sa_keys)
     n_var = sum(len(cache[k][3]) for k in cache)
     print(f"[pfepi] complexes: {len(multi_keys)} DMS-multi (x{max(1,a.dms_repeat)}) + {len(so_keys)} "
-          f"single-only + {len(sk_keys)} SKEMPI + {len(sa_keys)} SKEMPI-AUG + {len(ds_keys)} DDGSRC "
-          f"(x{max(1,a.ddgsrc_repeat)}) => {len(use_cids)} update-steps/epoch | "
+          f"single-only + {len(sk_keys)} SKEMPI + {len(sa_keys)} SKEMPI-AUG "
+          f"=> {len(use_cids)} update-steps/epoch | "
           f"total variants(n>=2)={n_var}", flush=True)
     if not use_cids:
         raise RuntimeError("no usable training complexes for this fold")

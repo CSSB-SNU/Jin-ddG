@@ -33,6 +33,7 @@ from torch.utils.data import DataLoader
 
 from jinddg import config as C
 from jinddg.dataset import (GraphDataset, build_dms_val_items, class_counts, collate,
+                            set_if_autobuild,
                      mode_mask, to_device)
 from jinddg.model import (build_model, masked_distribution_ce_loss,
                   masked_distribution_emd_loss, expected_ddg_from_logits,
@@ -266,6 +267,9 @@ def main() -> int:
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     cfg = C.apply_overrides(C.load_config(a.config), a.overrides)
+    # One process-wide switch: with it on, a complex whose IF logits are not cached gets them
+    # computed by ProteinMPNN at load time instead of raising (dataset.compute_if_logits).
+    set_if_autobuild(cfg.data.if_autobuild)
     device = a.device
     mode = cfg.data.mutation_mode
     C.ensure_dirs()
@@ -377,7 +381,7 @@ def main() -> int:
         if not reg_cache.exists():
             raise FileNotFoundError(
                 f"label_source=selfdistill needs {reg_cache} (run "
-                f"-m jinddg.data_prep.build_selfdistill_labels --fold {cfg.train.cv_fold}) -- it is PER-FOLD")
+                f"-m jinddg.data.build_selfdistill_labels --fold {cfg.train.cv_fold}) -- it is PER-FOLD")
     elif label_source in ("mean", "gls"):
         # Stage-0 teacher-CONSENSUS (build_teacher_consensus.py): the 4 teachers scale-aligned and
         # combined per cell into ONE target (mean=equal / gls=reliability-weighted). Per-fold (P1pred
@@ -385,13 +389,13 @@ def main() -> int:
         reg_cache = C.consensus_cache(label_source, cfg.train.cv_fold)
         if not reg_cache.exists():
             raise FileNotFoundError(f"label_source={label_source} needs {reg_cache} "
-                                    f"(run -m jinddg.data_prep.build_teacher_consensus --folds {cfg.train.cv_fold})")
+                                    f"(run -m jinddg.data.build_teacher_consensus --folds {cfg.train.cv_fold})")
     else:
         reg_cache = {"baddg": C.BADDG_GRAPH_CACHE, "promptddg": C.PROMPTDDG_GRAPH_CACHE,
                      "modelpred": C.MODELPRED_GRAPH_CACHE}.get(
             label_source, C.REG_GRAPH_CACHE)
     # DIAGNOSTIC density control: swap the FoldX train graphs for a mask-SPARSIFIED copy (same nodes/y,
-    # fewer supervised cells) to test whether the ddgsrc<FoldX gap is caused by coverage DENSITY.
+    # fewer supervised cells) to test whether the gap is caused by coverage DENSITY.
     _fx_override = getattr(cfg.data, "foldx_cache_override", "")
     if _fx_override and label_source == "foldx" and cont_mode:
         from pathlib import Path as _Path
@@ -404,7 +408,7 @@ def main() -> int:
     if cont_mode:
         print(f"[train] {label_mode} TRAIN label source = {label_source} ({train_cache_dir})",
               flush=True)
-    cache_map = source_map = src_route_map = None  # set for foldx+gp / dms+ddgsrc unions (else None)
+    cache_map = source_map = None          # set for the foldx+gp union (else None)
     if train_source == "skempi":
         if cont_mode:
             # continuous-ΔΔG, DMS-leak-free SKEMPI train set (graphs_reg cache + metaval manifest)
@@ -468,110 +472,6 @@ def main() -> int:
               f"{cfg.train.cv_folds}-fold, held-out fold {kf} EXCLUDED): {len(dms_train_cids)} "
               f"in-fold DMS + {len(sk_train_cids)} leak-free SKEMPI "
               f"{len(train_cids)} graphs", flush=True)
-    elif train_source == "dms+ddgsrc":
-        # Single-mut fine-tune on REAL ΔΔG: in-fold DMS (mmseqs antigen-cluster CV, held-out fold
-        # EXCLUDED) UNION the integrated-DB (ddg_sources) SINGLES. DMS split = existing mmseqs
-        # DMS_ANTIGEN_CLUSTER_JSON (UNCHANGED -> comparable). DB is train-only; a DB cid is dropped for
-        # THIS fold iff it leaks a held-out DMS antigen (iAlign+seqid ialign_dms_exclude if built, else
-        # the mmseqs ddgsrc_dms_exclude bootstrap). Each cid routes to its own graph cache (cache_map) +
-        # IF/mpnn namespace (src_route_map). ddg-kind DB cells -> CE (mask); ranking-kind -> within-
-        # complex ranking (rank_mask).
-        if not cont_mode:
-            raise ValueError("train_source=dms+ddgsrc requires a continuous-ΔΔG label_mode "
-                             "(distribution or reg)")
-        if cfg.train.cv_folds <= 0:
-            raise ValueError("train_source=dms+ddgsrc requires cv_folds>0 (DMS is leak-free OOF only)")
-        if not (C.DMS_REG_GRAPH_CACHE.exists() and C.DDGSRC_REG_GRAPH_CACHE.exists()):
-            raise FileNotFoundError("train_source=dms+ddgsrc needs BOTH continuous-ΔΔG caches "
-                                    f"{C.DMS_REG_GRAPH_CACHE} (build_dms_reg_labels) and "
-                                    f"{C.DDGSRC_REG_GRAPH_CACHE} (build_ddgsrc_reg_labels)")
-        from itertools import zip_longest
-        all_dms = C.dms_reg_cids()
-        _dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
-        folds = group_kfold_by_cluster({c: _dac.get(c, f"local:{c}") for c in all_dms},
-                                       cfg.train.cv_folds)
-        kf = cfg.train.cv_fold % cfg.train.cv_folds
-        dms_train_cids = [c for c in all_dms if folds[c] != kf]
-        held_dms = [c for c in all_dms if folds[c] == kf]
-        # held-out DMS antigen NAMES (leak map is name-keyed, same as build_ddgsrc_dms_exclude)
-        _ab_by_cid = {cid: ab for ab, cid in C.dms_antibody_cids().items()}
-        held_names = {C.DMS_TARGET.get(_ab_by_cid.get(c, ""), _ab_by_cid.get(c, c)) for c in held_dms}
-        # DB augmented SINGLES: drop cids leaking a held-out antigen (iAlign+seqid if built, else mmseqs)
-        all_db = sorted(p.stem for p in C.DDGSRC_REG_GRAPH_CACHE.glob("*.pt"))
-        leak_path = (C.IALIGN_DMS_EXCLUDE_JSON if C.IALIGN_DMS_EXCLUDE_JSON.exists()
-                     else C.DDGSRC_DMS_EXCLUDE_JSON)
-        leak = json.loads(leak_path.read_text()).get("leak", {}) if leak_path.exists() else {}
-        db_train_cids = [c for c in all_db if not (set(leak.get(c, [])) & held_names)]
-        n_db_excl = len(all_db) - len(db_train_cids)
-        cache_map = {c: C.DMS_REG_GRAPH_CACHE for c in dms_train_cids}
-        cache_map.update({c: C.DDGSRC_REG_GRAPH_CACHE for c in db_train_cids})
-        src_route_map = {c: "sabdab" for c in dms_train_cids}
-        src_route_map.update({c: "ddgsrc" for c in db_train_cids})
-        # optional FoldX replay (anti-forgetting): add a fraction of SAbDab FoldX saturation graphs
-        fx_sel: list = []
-        train_cids = [c for tup in zip_longest(dms_train_cids, db_train_cids, fx_sel)
-                      for c in tup if c]
-        train_cache_dir = C.DMS_REG_GRAPH_CACHE     # default; cache_map overrides per cid
-        print(f"[train] TRAIN source = DMS+ddgsrc single-mut FT ({label_mode}, CV "
-              f"{cfg.train.cv_folds}-fold, held-out fold {kf} EXCLUDED): {len(dms_train_cids)} in-fold "
-              f"DMS + {len(db_train_cids)} DB singles (dropped {n_db_excl} leaking; {leak_path.name}) "
-              f"+ {len(fx_sel)} FoldX replay = {len(train_cids)} graphs", flush=True)
-    elif train_source == "ddgsrc":
-        # L2RW TRAIN set = the integrated-DB (ddg_sources) EXPERIMENTAL SINGLES ONLY -- NO DMS, NO FoldX
-        # in the training loop. DMS is the L2RW meta-val PROBE (meta_val_source=dms) + the held-out OOF
-        # eval (both built below, independent of train_cids). Leak-free: a DB cid is dropped for THIS
-        # fold iff it leaks a held-out DMS antigen (epitope-aware iAlign IS-score>=0.3 AND seqid>=40% if
-        # ddgsrc_dms_exclude_ialign built, else the mmseqs seqid-only bootstrap). data.ddgsrc_interactions
-        # selects {all | abag_tcr}: 'abag_tcr' keeps ONLY abag + tcr_pmhc complexes (drops general PPI --
-        # but abag/tcr SKEMPI complexes STAY); 'all' keeps every source incl. SKEMPI PPI. ddg-kind DB
-        # cells -> distribution-CE (mask, L2RW-reweighted); ranking-kind (apparent_kd/enrichment/
-        # proxy_ratio) -> within-complex ranking (rank_mask, ddgsrc_rank_weight).
-        if not cont_mode:
-            raise ValueError("train_source=ddgsrc requires a continuous-ΔΔG label_mode "
-                             "(distribution or reg)")
-        if cfg.train.cv_folds <= 0:
-            raise ValueError("train_source=ddgsrc requires cv_folds>0 (DMS is the leak-free OOF probe/eval)")
-        if not (C.DDGSRC_REG_GRAPH_CACHE.exists() and C.DMS_REG_GRAPH_CACHE.exists()):
-            raise FileNotFoundError("train_source=ddgsrc needs the DB singles cache "
-                                    f"{C.DDGSRC_REG_GRAPH_CACHE} (build_ddgsrc_reg_labels) and the DMS "
-                                    f"cont cache {C.DMS_REG_GRAPH_CACHE} (build_dms_reg_labels) for the "
-                                    "held-out antigen fold map")
-        # held-out DMS antigen NAMES for THIS fold (SAME antigen-cluster CV as the OOF eval below, so the
-        # train-drop and the eval hold-out agree; identical construction to the dms+ddgsrc branch)
-        all_dms = C.dms_reg_cids()
-        _dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
-        folds = group_kfold_by_cluster({c: _dac.get(c, f"local:{c}") for c in all_dms},
-                                       cfg.train.cv_folds)
-        kf = cfg.train.cv_fold % cfg.train.cv_folds
-        held_dms = [c for c in all_dms if folds[c] == kf]
-        _ab_by_cid = {cid: ab for ab, cid in C.dms_antibody_cids().items()}
-        held_names = {C.DMS_TARGET.get(_ab_by_cid.get(c, ""), _ab_by_cid.get(c, c)) for c in held_dms}
-        # DB augmented SINGLES, optional interaction filter (variant B = abag_tcr)
-        all_db = sorted(p.stem for p in C.DDGSRC_REG_GRAPH_CACHE.glob("*.pt"))
-        n_all_db = len(all_db)
-        # drop cids leaking a held-out antigen (iAlign+seqid if built, else mmseqs bootstrap)
-        leak_path = (C.IALIGN_DMS_EXCLUDE_JSON if C.IALIGN_DMS_EXCLUDE_JSON.exists()
-                     else C.DDGSRC_DMS_EXCLUDE_JSON)
-        leak = json.loads(leak_path.read_text()).get("leak", {}) if leak_path.exists() else {}
-        db_train_cids = [c for c in all_db if not (set(leak.get(c, [])) & held_names)]
-        n_db_excl = len(all_db) - len(db_train_cids)
-        cache_map = {c: C.DDGSRC_REG_GRAPH_CACHE for c in db_train_cids}
-        src_route_map = {c: "ddgsrc" for c in db_train_cids}
-        # optional FoldX UNION (anti-forgetting / joint train): add a fraction of the CANONICAL SAbDab
-        # FoldX saturation train set (split['train'], the same set the l2rwsr_l3 default trains on).
-        # frac=1.0 -> full FoldX ∪ ddgsrc (the joint-training experiment). FoldX are PSEUDO-labels so
-        # no per-fold DMS-leak drop ([[leakage-experimental-only-and-deferred]]); only the ddgsrc
-        # EXPERIMENTAL cids above are leak-filtered. cids route to graphs_reg + "sabdab" IF namespace.
-        fx_sel: list = []
-        # interleave DB singles with FoldX so a shuffle/max_graphs cap spans both sources
-        from itertools import zip_longest
-        train_cids = [c for tup in zip_longest(db_train_cids, fx_sel) for c in tup if c]
-        train_cache_dir = C.DDGSRC_REG_GRAPH_CACHE     # default; cache_map overrides per cid
-        print(f"[train] TRAIN source = ddgsrc DB SINGLES{' + FoldX UNION' if fx_sel else ''} ("
-              f"[{len(all_db)}/{n_all_db} cids], {label_mode}, CV {cfg.train.cv_folds}-fold, held-out "
-              f"DMS fold {kf} EXCLUDED): {len(db_train_cids)} DB singles (dropped {n_db_excl} leaking "
-              f"held-out {sorted(held_names)}; {leak_path.name}) + {len(fx_sel)} FoldX replay "
-              f"= {len(train_cids)} graphs", flush=True)
     else:
         train_cids = list(split["train"])
         if label_source in ("foldx+gp", "foldx+gp+proteinmpnn+bacycle"):
@@ -608,8 +508,7 @@ def main() -> int:
     ds = GraphDataset(train_cids, cache_dir=train_cache_dir, source=train_source,
                       with_mpnn=with_mpnn,
                       with_if=with_if, if_unbound=if_unbound,
-                      cache_map=cache_map, source_map=source_map,  # foldx+gp union (else None)
-                      src_route_map=src_route_map)  # dms+ddgsrc: route IF/mpnn per cid (else None)
+                      cache_map=cache_map, source_map=source_map)  # foldx+gp union (else None)
     loader = DataLoader(ds, batch_size=cfg.train.batch_size, shuffle=True,
                         collate_fn=collate, num_workers=cfg.train.num_workers,
                         drop_last=False)
@@ -766,7 +665,7 @@ def main() -> int:
         if not C.DMS_ANTIGEN_CLUSTER_JSON.exists():
             raise FileNotFoundError(
                 f"{C.DMS_ANTIGEN_CLUSTER_JSON} missing (cv_folds>0); run "
-                f"`python -m jinddg.data_prep.build_dg_labels` first.")
+                f"`python -m jinddg.data.build_dg_labels` first.")
         dms_antigen_cluster = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
 
     # Held-out TEST set: pull complexes OUT of the meta-loop AND model selection entirely

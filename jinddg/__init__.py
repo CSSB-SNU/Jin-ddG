@@ -6,7 +6,7 @@ Layout (2026-08-31). Everything here used to sit loose at the repository root, w
     jinddg.config       paths, namespaces, the generation guards
     jinddg.dataset      graph loading, collation, feature attachment
     jinddg.model         the model, its losses and the Pairformer epistasis head
-    jinddg.data_prep    everything that builds a cache from raw FoldX / DMS / SKEMPI input
+    jinddg.data    everything that builds a cache from raw FoldX / DMS / SKEMPI input
     jinddg.train     train.py, the epsilon-head trainer, the meta-learning reweighters
     jinddg.evaluation   the DMS / double / epsilon-head evaluators
 

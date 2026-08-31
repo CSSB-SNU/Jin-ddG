@@ -8,7 +8,7 @@ DoubleMutModel-specific. They are what the DEPLOYED multi-mutation path reads:
     jinddg/train/train_model_multi_mut.py    trains the epsilon head
     jinddg/evaluation/eval_pairformer_epi.py   evaluates it
     analysis/multi_epi_ens_ef.py               produces the manuscript's multi-mutation numbers
-    jinddg/data_prep/build_mutant_seqs.py      materialises the variant sequences
+    jinddg/data/build_mutant_seqs.py      materialises the variant sequences
 
 so they were moved here rather than deleted with the model that happened to share their file.
 
