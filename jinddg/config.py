@@ -287,20 +287,30 @@ THREE_TO_ONE = {
 # These are DATA, not code: fitted bin edges and the DMS roster. They were ~130 lines of literals
 # in the middle of this file, which is what made it unreadable. Loaded once at import; a consumer
 # still just reads C.DIST_BIN_SCHEMES / C.DMS_PDB as before.
-def _table(name: str) -> dict:
-    import yaml
-    p = CONFIG_DIR / f"{name}.yaml"
-    if not p.exists():
-        raise FileNotFoundError(f"{p} missing -- it holds the {name} tables config.py used to inline")
-    return yaml.safe_load(p.read_text()) or {}
+# Data tables live INSIDE the config file of the domain they belong to -- the bin layouts in
+# model.yaml, the DMS roster in data.yaml -- so there is one file per domain and no extra ones.
+# load_config() pops these keys before validating, since they are tables rather than fields.
+TABLE_KEYS = {"model": "bins", "data": "dms"}
 
-DIST_BIN_SCHEMES = _table("bins")
+
+def _table(section: str) -> dict:
+    import yaml
+    p = CONFIG_DIR / f"{section}.yaml"
+    if not p.exists():
+        raise FileNotFoundError(f"{p} missing")
+    key = TABLE_KEYS[section]
+    raw = yaml.safe_load(p.read_text()) or {}
+    if key not in raw:
+        raise KeyError(f"{p} has no {key!r} block (it holds the {key} tables)")
+    return raw[key]
+
+DIST_BIN_SCHEMES = _table("model")
 
 def dist_bins(scheme: str, lo: float, hi: float, n_classes: int):
     """Return (edges, centers) for a distogram bin scheme.
       "uniform": edges = linspace(lo,hi,n_classes+1), centers = bin midpoints  (edges=None sentinel
                  for the loss so it keeps the fast floor-binning path).
-      "nu24"/"nu15": the hardcoded non-uniform arrays above (edges is a real list -> bucketize path).
+      "nu15": the non-uniform table from model.yaml (edges is a real list -> bucketize path).
     Returns edges as None for uniform (loss uses lo/hi floor), else a list of len n_classes+1."""
     if scheme == "uniform":
         w = (hi - lo) / n_classes
@@ -322,7 +332,7 @@ MULTI_MAX_NMUT = 9
 # Which antibodies exist, what they bind, which are excluded (configs/dms.yaml).
 # ============================================================================
 
-_DMS = _table("dms")
+_DMS = _table("data")
 
 DMS_PDB: dict = _DMS["pdb"]                   # antibody dir -> PDB id (None = no structure)
 
@@ -574,10 +584,6 @@ class TrainCfg:
     dms_keep_clusters: str
 
 @dataclass
-class EvalCfg:
-    split: str
-
-@dataclass
 class WandbCfg:
     enabled: bool
     project: str
@@ -588,14 +594,13 @@ class Config:
     data: DataCfg = field(default_factory=DataCfg)
     model: ModelCfg = field(default_factory=ModelCfg)
     train: TrainCfg = field(default_factory=TrainCfg)
-    eval: EvalCfg = field(default_factory=EvalCfg)
     wandb: WandbCfg = field(default_factory=WandbCfg)
 
 _ENUMS = {
     "data.mutation_mode": {"ala", "all"},
     "data.train_source": {"foldx", "skempi", "dms", "dms+skempi"},
     "data.label_mode": {"distribution"},
-    "data.bin_scheme": {"uniform", "nu24", "nu15"},
+    "data.bin_scheme": {"uniform", "nu15"},
     "data.label_source": {"foldx", "foldx+gp"},
     "train.loss": {"distribution_ce", "distribution_emd"},
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "auroc_stab", "mean_auroc",
@@ -605,12 +610,11 @@ _ENUMS = {
     "train.meta_weight_mode": {"l2rw", "softmax"},
     "train.meta_method": {"l2rw"},
     "train.select_on": {"val", "test"},
-    "eval.split": {"val", "test", "both"},
     "wandb.mode": {"online", "offline", "disabled"},
 }
 
 _SECTIONS = {"data": "DataCfg", "model": "ModelCfg", "train": "TrainCfg",
-             "eval": "EvalCfg", "wandb": "WandbCfg"}
+             "wandb": "WandbCfg"}
 
 def _build_section(cls, d: dict, where: str):
     """Construct one config section, requiring the YAML to supply EVERY field.
@@ -648,6 +652,7 @@ def load_config(path=None) -> "Config":
                 f"{f} missing. The config lives in configs/{{data,model,train,eval,wandb}}.yaml; "
                 f"all five are required.")
         raw[sec] = _read(f)
+        raw[sec].pop(TABLE_KEYS.get(sec, ""), None)   # tables, not fields -- see TABLE_KEYS
     src = {sec: str(CONFIG_DIR / f"{sec}.yaml") for sec in _SECTIONS}
     if path:                                     # experiment overlay: any subset of sections/keys
         p = Path(path)

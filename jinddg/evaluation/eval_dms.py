@@ -223,8 +223,8 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
                 efs[str(c)] = float((ddg[order][:k] < T).mean() / base)
             return efs
         # tracked EVERY epoch: EF@ratio% at the stabilizing thresholds the user watches. -0.55 is the
-        # nu24/nu15 strong-stab bin-0 edge -> the class-balance comparison threshold (true ΔΔG<-0.55 =
-        # bin 0; ranked by P[ΔΔG<-0.55], same hit definition across uniform/nu24/nu15 for a fair EF).
+        # nu15 strong-stab bin-0 edge -> the class-balance comparison threshold (true ΔΔG<-0.55 =
+        # bin 0; ranked by P[ΔΔG<-0.55], same hit definition across uniform and nu15 for a fair EF).
         for T, key in ((-0.5, "05"), (-1.0, "10"), (-0.55, "055")):
             efs = _ef_at(T)
             m[f"enrich_ef10_{key}"] = float(np.mean(list(efs.values()))) if efs else float("nan")
@@ -288,7 +288,8 @@ def main() -> int:
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--config", default=None)
     ap.add_argument("--set", dest="overrides", action="append", default=[])
-    ap.add_argument("--split", choices=["val", "test", "both"], default=None)
+    ap.add_argument("--split", choices=["val", "test", "both"], default=None,
+                    help="which split to report (val == test; default both)")
     ap.add_argument("--exclude-json", default=None,
                     help="JSON with {'exclude_cids':[...]} (e.g. cache/skempi/dms_exclude.json) "
                          "-- drop those cids so base/finetuned are scored on the SAME DMS set")
@@ -296,7 +297,11 @@ def main() -> int:
     a = ap.parse_args()
     cfg = C.apply_overrides(C.load_config(a.config), a.overrides)
     mode = cfg.data.mutation_mode
-    split_sel = a.split or cfg.eval.split
+    # val and test are the SAME set (splits.py assigns every DMS complex to both -- there is no
+    # holdout; the leak-free split is the antigen-cluster CV, not this one), so "both" reports the
+    # identical numbers twice. Kept as a CLI flag only; the eval config section it used to read was
+    # a single knob with no other effect and was removed.
+    split_sel = a.split or "both"
 
     split = json.loads(C.SPLIT_JSON.read_text())
     if a.exclude_json:
