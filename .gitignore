@@ -27,6 +27,13 @@ __pycache__/
 cache/
 /cache
 runs/
+# ckpt/ = a COPY of the default model (analysis/export_default_ckpts.py), 623 MB. It IS meant to
+# be published; HOW is undecided (release asset / LFS / direct commit), so the weights stay out of
+# the index for now -- one accidental `git add -A` would put them in history for good. The manifest
+# is 3 KB of provenance and is tracked. Note `ckpt/*`, not `ckpt/`: git cannot re-include a file
+# whose parent DIRECTORY is excluded.
+ckpt/*
+!ckpt/MANIFEST.json
 figures/
 
 # Large binaries and per-run artifacts, wherever they appear.
