@@ -38,13 +38,13 @@ node — always wrap in `srun`/`sbatch`.
 ## Run
 ```bash
 # 1. augment graphs (CA coords + features + labels + mask)  [~5 min, 16 procs]
-srun -p h100 --qos=cssb_h100 -c 16 --mem=32G pixi run python -m data_prep.prepare_graphs --procs 16
+srun -p h100 --qos=cssb_h100 -c 16 --mem=32G pixi run python -m jinddg.data_prep.prepare_graphs --procs 16
 # 2. split with CDR-cluster leakage control, and DMS node labels
-srun -p h100 --qos=cssb_h100 -c 4 --mem=16G pixi run python -m data_prep.splits
-srun -p h100 --qos=cssb_h100 -c 4 --mem=16G pixi run python -m data_prep.dms_mapping --verbose
+srun -p h100 --qos=cssb_h100 -c 4 --mem=16G pixi run python -m jinddg.data_prep.splits
+srun -p h100 --qos=cssb_h100 -c 4 --mem=16G pixi run python -m jinddg.data_prep.dms_mapping --verbose
 # 3. train (GPU) then evaluate on DMS test
-srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 8 --mem=32G pixi run python train.py --run-name v1
-srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 4 --mem=16G pixi run python eval_dms.py --ckpt runs/v1/best.pt --split test
+srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 8 --mem=32G pixi run python -m jinddg.training.train --run-name v1
+srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 4 --mem=16G pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/v1/best.pt --split test
 ```
 `run.slurm` wraps these: `bash run.slurm {prepare|splits|dmsmap|overfit|train <name>|eval <name>}`.
 

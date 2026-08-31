@@ -156,7 +156,7 @@ spearman_violin, paired vs FT+sr, vs no-ML); judge bulk by AVERAGE per-antibody 
 **MULTIPLE-mutation head DEFAULT (STANDING, user 2026-08-23) = distributional-ε PairformerEpi on the
 DEFAULT MEMBER ONLY (d128×L4) — A SINGLE MODEL END TO END, no ensembling anywhere in the multi path:
 the singles it composes AND the ε it composes them with both come from `default_nu15` alone**
-(`train_pairformer_epi.py --epi-output distogram`; eval `analysis/multi_epi_ens_ef.py`). This is the
+(`-m jinddg.training.train_pairformer_epi --epi-output distogram`; eval `analysis/multi_epi_ens_ef.py`). This is the
 one place the pipeline does NOT ensemble — the single-mutation read-out still ships the 4-member mean,
 so "our model" means two different objects in the two tables and the distinction is load-bearing.
 The ε is a RESIDUAL DISTOGRAM (not scalar): `--epi-output
@@ -346,14 +346,14 @@ this order; rerun the whole chain after FoldX data changes:
 
 ```bash
 export MLGRAPH_NS=_ctx6                          # the DEFAULT generation; never omit it
-python -m data_prep.prepare_graphs --procs 16 [--force] [--sat|--no-sat]
-python -m data_prep.build_dms_eval_graphs
-python -m data_prep.dms_mapping --verbose
-python -m data_prep.splits
+python -m jinddg.data_prep.prepare_graphs --procs 16 [--force] [--sat|--no-sat]
+python -m jinddg.data_prep.build_dms_eval_graphs
+python -m jinddg.data_prep.dms_mapping --verbose
+python -m jinddg.data_prep.splits
 # continuous-ΔΔG targets (needed by reg + distribution label modes = every current model)
-python data_prep/build_binary_labels.py --reg    # cache/graphs_reg  (--reg is its ONLY mode now)
-python -m data_prep.dms_mapping --reg            # cache/dms_labels_reg.json
-python data_prep/build_if_logits.py              # cache/if_logits (bound + unbound; default model)
+python -m jinddg.data_prep.build_binary_labels --reg    # cache/graphs_reg  (--reg is its ONLY mode now)
+python -m jinddg.data_prep.dms_mapping --reg            # cache/dms_labels_reg.json
+python -m jinddg.data_prep.build_if_logits              # cache/if_logits (bound + unbound; default model)
 # then train: see scripts/sbatch_ctx6_l2rwsr.sh for the full default-arm --set list
 ```
 
