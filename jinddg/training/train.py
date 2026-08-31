@@ -525,9 +525,6 @@ def main() -> int:
                               or cfg.train.loss not in ("distribution_ce", "distribution_emd")):
         raise ValueError("data.label_mode=distribution requires model.n_classes>=2 (= #bins) "
                          "and train.loss in {distribution_ce, distribution_emd}")
-    if cfg.model.use_mpnn and not (distribution_mode and cfg.model.use_esm):
-        raise ValueError("model.use_mpnn requires data.label_mode=distribution and model.use_esm=true "
-                         "(MPNNDist = pretrained ProteinMPNN encoder + ESM2 fusion -> distribution head)")
     if cont_mode and cfg.train.meta_val_source not in ("dms", "skempi", "dms+skempi"):
         raise ValueError(f"data.label_mode={label_mode} is only wired for meta_val_source in "
                          "{dms, skempi, dms+skempi} (the SKEMPI meta-val pools now carry continuous ΔΔG)")
@@ -834,7 +831,7 @@ def main() -> int:
     with_esm = cfg.model.use_esm or cfg.model.esm_only   # esm_only needs esm_feat attached too
     with_torsion = cfg.model.use_torsion                 # per-node torsion-angle features
     with_bpf = cfg.model.use_bpf                         # per-node biophysical features
-    with_mpnn = cfg.model.use_mpnn                       # MPNNDist: full-complex backbone struct
+    with_mpnn = False   # MPNNDist backbone removed 2026-08-31; attach_mpnn stays for the eps head
     with_if = cfg.model.use_if                           # inverse-folding log-prob node feature
     if_unbound = cfg.model.if_unbound                    # also feed chain-alone (unbound) log-probs
     # foldx+baddg: per-(epoch,cid) random FoldX-vs-BA-DDG label mix. train_cache_dir stays FoldX
@@ -1093,11 +1090,6 @@ def main() -> int:
             raise ValueError("model.use_crowd_layer requires a continuous-ΔΔG label_mode (distribution)")
         model_kwargs.update(use_crowd_layer=True, crowd_transform=cfg.model.crowd_transform,
                             crowd_pertarget=cfg.model.crowd_pertarget, num_teachers=4)
-    if cfg.model.use_mpnn:                  # ProteinMPNN-encoder backbone (MPNNDist); round-trips in ckpt
-        model_kwargs.update(use_mpnn=True, mpnn_hidden=cfg.model.mpnn_hidden,
-                            mpnn_layers=cfg.model.mpnn_layers, mpnn_k=cfg.model.mpnn_k,
-                            mpnn_noise=cfg.model.mpnn_noise, mpnn_weights=cfg.model.mpnn_weights,
-                            mpnn_freeze=cfg.model.mpnn_freeze)
     if cfg.model.lws:                       # LWS per-ΔΔG-bin logit scale (decoupled phase-2)
         model_kwargs.update(lws=True)
     model = build_model(model_kwargs).to(device)
@@ -1179,8 +1171,7 @@ def main() -> int:
         print(f"[train] LoRA fine-tune: base FROZEN; training only lora_A/lora_B = {_ntr:,} / "
               f"{_ntot:,} params ({100*_ntr/max(_ntot,1):.2f}%)", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
-    arch = ("MPNNDist" if cfg.model.use_mpnn
-            else "ESMOnly" if cfg.model.esm_only
+    arch = ("ESMOnly" if cfg.model.esm_only
             else "HierEGNN" if cfg.model.use_atom_graph else "EGNN")
     print(f"[train] {arch} params: {n_params:,}  head: ({cfg.model.n_targets},{cfg.model.n_classes})"
           + (f"  atom(d={cfg.model.d_atom},L={cfg.model.atom_layers},pool={cfg.model.atom_pool})"

@@ -560,7 +560,7 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
             attach_torsion(item, cid, dms=not skempi, required=True)
         if with_bpf:                   # biophysical feats needed by EGNN(use_bpf)
             attach_bpf(item, cid, dms=not skempi, required=True)
-        if with_mpnn:                  # full-complex struct needed by MPNNDist
+        if with_mpnn:                  # full-complex struct (the eps head still asks for it)
             attach_mpnn(item, cid, dms=not skempi, required=True)
         if with_if:                    # IF log-probs needed by EGNN(use_if)
             attach_if(item, cid, dms=not skempi, required=True, want_unbound=if_unbound)

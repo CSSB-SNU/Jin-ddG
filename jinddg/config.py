@@ -193,14 +193,16 @@ def consensus_cache(kind: str, fold) -> "Path":
     return CACHE_DIR / f"graphs_{kind}_f{int(fold)}"
 
 
-# ProteinMPNN-encoder backbone (MPNNDist, egnn/mpnn.py): per-cid FULL-complex backbone structure
+# Per-cid FULL-complex backbone structure. Built for the retired MPNNDist backbone; still built and
+# still read, because dataset.attach_mpnn feeds it to the Pairformer epsilon head.
 # parsed by -m jinddg.data_prep.build_mpnn_struct (BA-DDG parse_biopython_structure) -> X[L,4,3]
 # (N/CA/C/O), aa[L], residue_idx[L], chain_enc[L], mask[L], seq_map{(chain,label_seq):full_idx}.
 # `node_to_full` is computed at load time from each graph's node_chain/node_label_seq, so ONE
 # struct cache serves both train (graphs_reg) and DMS-eval graph node orders.
 MPNN_STRUCT_CACHE = CACHE_DIR / "mpnn_struct"
 # pretrained soluble ProteinMPNN encoder weights (k_neighbors=48, 0.20 train backbone noise);
-# only the encoder subset (features/W_e/encoder_layers) is loaded into MPNNDist.
+# only the encoder subset (features/W_e/encoder_layers) is loaded; the weights themselves are still
+# needed by data_prep/build_if_logits.py, which is the IF-logit node feature the default model uses.
 MPNN_WEIGHTS = HERE / "bench" / "repos" / "ProteinMPNN" / "soluble_model_weights" / "v_48_020.pt"
 
 
@@ -993,16 +995,6 @@ class ModelCfg:
     #     backbone+head; only this [n_classes] scale is trained (class-balanced) to re-surface the
     #     rare stabilizing bins without touching the bulk representation. distribution head only. ---
     lws: bool = False                   # True -> add lws_scale[n_classes]; logits *= lws_scale
-    # --- ProteinMPNN-encoder backbone (MPNNDist): replaces the EGNN backbone with the pretrained
-    #     ProteinMPNN encoder over the full-complex backbone + ESM2 fusion -> distribution head.
-    #     Requires use_esm=true (WT identity comes from ESM2) + label_mode=distribution. ---
-    use_mpnn: bool = False              # True -> MPNNDist (egnn/mpnn.py); ignores EGNN/atom kwargs
-    mpnn_weights: str = ""              # path to pretrained ProteinMPNN ckpt; "" -> C.MPNN_WEIGHTS
-    mpnn_hidden: int = 128             # encoder hidden dim (= model.dim; v_48_020 = 128)
-    mpnn_layers: int = 3              # encoder message-passing layers (v_48_020 = 3)
-    mpnn_k: int = 48                   # kNN neighbours (v_48_020 = 48)
-    mpnn_noise: float = 0.0            # encoder backbone Gaussian augmentation (augment_eps)
-    mpnn_freeze: bool = False          # True -> freeze encoder (head-only); default = full finetune
     # --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
     #     attached like ESM2 (-m jinddg.data_prep.build_if_logits -> cache/if_logits; dataset.attach_if). The
     #     [N,20] structure-conditioned log P(aa|structure) is projected and added to the node init,

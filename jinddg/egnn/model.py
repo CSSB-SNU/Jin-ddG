@@ -501,8 +501,7 @@ _ESMONLY_KWARGS = ("esm_dim", "esm_hidden", "esm_layers", "dropout",
 
 
 def build_model(model_kwargs: dict) -> nn.Module:
-    """Dispatch the architecture from a (checkpoint) model_kwargs dict. `use_mpnn` ->
-    ProteinMPNN-encoder backbone (MPNNDist); `esm_only` -> structure-free MLP on the WT
+    """Dispatch the architecture from a (checkpoint) model_kwargs dict. `esm_only` -> structure-free MLP on the WT
     ESM2 embedding; `use_atom_graph` -> HierEGNN; otherwise plain EGNN (optionally with
     use_esm / dG head / LoRA adapters). Keeps eval scripts architecture-agnostic via the
     saved model_kwargs."""
@@ -511,16 +510,6 @@ def build_model(model_kwargs: dict) -> nn.Module:
         if kw.pop(k, None):
             raise ValueError(f"checkpoint sets removed option {k!r}; that feature (ab-PLM node "
                              "features) was deleted -- this checkpoint can no longer be rebuilt")
-    if kw.pop("use_mpnn", False):                # ProteinMPNN-encoder backbone (MPNNDist)
-        from .mpnn import MPNNDist                # local import (avoids any import-order issues)
-        return MPNNDist(
-            dim=kw.get("dim", 128), n_targets=kw.get("n_targets", C.N_TARGETS),
-            n_classes=kw.get("n_classes", 32), dropout=kw.get("dropout", 0.1),
-            esm_dim=kw.get("esm_dim", C.ESM_DIM),
-            mpnn_hidden=kw.get("mpnn_hidden", 128), mpnn_layers=kw.get("mpnn_layers", 3),
-            mpnn_k=kw.get("mpnn_k", 48), mpnn_noise=kw.get("mpnn_noise", 0.0),
-            mpnn_weights=kw.get("mpnn_weights", "") or str(C.MPNN_WEIGHTS),
-            mpnn_freeze=kw.get("mpnn_freeze", False))
     if kw.pop("esm_only", False):                # sequence-only MLP: ignore all structural kwargs
         return ESMOnly(esm_dim=kw.get("esm_dim", C.ESM_DIM),
                        hidden=kw.get("esm_hidden", 512),

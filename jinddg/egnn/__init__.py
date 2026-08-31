@@ -1,5 +1,4 @@
 from .model import EGNN, HierEGNN, ESMOnly, build_model, LoRALinear, inject_lora
-from .mpnn import MPNNDist
 from .losses import (masked_focal_loss, masked_emd_loss, masked_huber_loss,
                      masked_distribution_ce_loss, masked_distribution_ce_soft,
                      masked_distribution_emd_loss,
@@ -9,7 +8,7 @@ from .losses import (masked_focal_loss, masked_emd_loss, masked_huber_loss,
                      masked_stab_rank_loss, within_complex_rank_loss,
                      masked_within_complex_rank_loss, within_position_pair_loss)
 
-__all__ = ["EGNN", "HierEGNN", "ESMOnly", "MPNNDist", "build_model",
+__all__ = ["EGNN", "HierEGNN", "ESMOnly", "build_model",
            "LoRALinear", "inject_lora",
            "masked_focal_loss", "masked_emd_loss", "masked_huber_loss",
            "masked_distribution_ce_loss", "masked_distribution_ce_soft",
