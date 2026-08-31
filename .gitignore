@@ -52,11 +52,14 @@ figures/
 # Proteinbase dataset dump (regenerable; large CSV + extracted tables)
 data_proteinbase/
 
-# Scratch. `.tmp_*` are working dirs for figure/PDF/analysis one-offs (385M,
-# ~22k files) that must never reach a commit; tmp/ and scratch_pres/ predate them.
-.tmp_*/
-tmp/
-scratch_pres/
+# work/ = every non-source working tree, consolidated 2026-08-28 out of the
+# root (.tmp_pdf/.tmp_fig/.tmp_scratch/scratch_pres/tmp). NOT disposable:
+#   manuscript/  = paper drafts (Discussion_KO_*.md, Introduction_EN_*.md)
+#   backups/     = CLAUDE.md / Methods / Results snapshots
+#   scratch/     = one-off .py, several of which still produce figures
+#   tmp/         = working dirs read back by analysis/plot_generation_violin.py
+#                  and the pdl1 dockq/tmscore scripts
+work/
 
 # One-off analysis code and launchers. These directories hold hundreds of
 # scratch_*.py / plot_*.py / sbatch_*.sh files with no stable interface; a
@@ -99,3 +102,5 @@ assets/
 /team-ab/
 # team-gm/ is a tracked SUBMODULE, not ignorable: egnn/_teamgm_import.py loads the
 # Pairformer blocks the multi-mutation head is built from. See .gitmodules.
+.scratch/
+.quarantine/

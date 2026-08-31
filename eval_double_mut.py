@@ -18,13 +18,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 from collections import defaultdict
 
 import numpy as np
 import torch
 from scipy.stats import spearmanr
 
-sys.path.insert(0, "/home/psh/MetaLearning")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as C
 from dataset import attach_if, attach_mpnn, collate, to_device
 from egnn.losses import expected_ddg_from_logits
@@ -67,16 +68,28 @@ def load_dms_double(binders_only: bool = True) -> dict:
     return out
 
 
-def load_dms_multi(min_nmut: int = 3, binders_only: bool = True) -> dict:
+def load_dms_multi(min_nmut: int = 3, binders_only: bool = True,
+                   max_nmut: int | None = -1) -> dict:
     """cid -> list of (ab, nodes[list], aas[list], ddg_exp) for binder n_mut>=min_nmut eval records
     (composed multi-mut path). src in DOUBLE_SRC (design/multi/adali_landscape), binders only.
 
+    `max_nmut` is INCLUSIVE and defaults to config.MULTI_MAX_NMUT (user 2026-08-29: multi-mutation
+    training AND evaluation are bounded at 9). This is the single choke point -- the trainer
+    (train_pairformer_epi.gather_variants), the deployed evaluator (analysis/multi_epi_ens_ef) and
+    eval_pairformer_epi all come through here, so the bound cannot hold in one path and not another.
+    Pass `max_nmut=None` to opt out explicitly; the sentinel -1 means "use the config default".
+
     `binders_only=False`: see load_dms_double -- non-binders kept, `binding` appended as a 5th
     tuple element."""
+    if max_nmut == -1:
+        max_nmut = C.MULTI_MAX_NMUT
     d = json.loads((C.CACHE_DIR / "epistasis_labels.json").read_text())
     out: dict[str, list] = defaultdict(list)
     for r in d.get("train_val", []) + d.get("eval", []):
-        if int(r["n_mut"]) < min_nmut or r["src"] not in DOUBLE_SRC:
+        n = int(r["n_mut"])
+        if n < min_nmut or (max_nmut is not None and n > max_nmut):
+            continue
+        if r["src"] not in DOUBLE_SRC:
             continue
         bind = int(r.get("binding", 1))
         if binders_only and bind != 1:                    # binders only (standing rule)

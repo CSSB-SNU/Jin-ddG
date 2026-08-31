@@ -27,7 +27,7 @@ from collections import defaultdict
 
 os.environ["MLGRAPH_NS"] = "_ctx6"          # pinned: see docstring
 
-sys.path.insert(0, "/home/psh/MetaLearning")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import numpy as np
 import config as C
 from train import group_kfold_by_cluster     # REUSED, never reimplemented: the fold map must be the
@@ -63,7 +63,11 @@ def main() -> None:
             n_lab[x["cid"]] += 1
     split = json.loads(C.SPLIT_JSON.read_text())
     meta_universe = sorted(c for c in split.get("val", []) if n_lab.get(c))
-    ft_universe = sorted(p.stem for p in C.DMS_REG_GRAPH_CACHE.glob("*.pt"))
+    # C.dms_reg_cids(), not the raw cache glob: the graph of an EXCLUDED antibody is still on disk
+    # (the exclusion is a data decision, not a cache rebuild), so the glob would put anti-GIPR in the
+    # finetune universe while split["val"] keeps it out of the meta one -- the mismatch guard below
+    # would fire, correctly, but the fix belongs here.
+    ft_universe = C.dms_reg_cids()
     fm_meta = fold_map(meta_universe, dac, a.cv_folds)
     fm_ft = fold_map(ft_universe, dac, a.cv_folds)
     if set(meta_universe) != set(ft_universe):
@@ -133,7 +137,10 @@ def main() -> None:
             if k - 1 in ks and not ks[k] > ks[k - 1]:
                 raise SystemExit(f"[FATAL] non-nested chain at fold {f} seed {s}, k={k}")
 
-    out = C.CACHE_DIR / "dms_size_arms.json" if a.out is None else Path(a.out)
+    # NAMESPACED: the arms name antigen clusters, and the cluster set differs between data revisions
+    # (12 with anti-GIPR, 11 without). One shared filename would let a live array read the other
+    # revision's keep-lists -- every task reads the TSV when it starts.
+    out = C.CACHE_DIR / f"dms_size_arms{C.GEN_NS}.json" if a.out is None else Path(a.out)
     payload = {"graph_ns": C.GRAPH_NS, "cv_folds": a.cv_folds, "k_min": a.k_min,
                "seeds": list(a.seeds), "universe": universe, "cluster_of": cl_of,
                "n_labels_per_cid": {c: int(n_lab[c]) for c in universe},

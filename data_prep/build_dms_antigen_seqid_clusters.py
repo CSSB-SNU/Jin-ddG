@@ -48,7 +48,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, "/home/psh/MetaLearning")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config as C  # noqa: E402
 
 OUT_JSON = C.CACHE_DIR / "dms_antigen_cluster_seqid.json"

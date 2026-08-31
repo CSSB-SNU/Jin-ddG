@@ -622,7 +622,7 @@ def main() -> int:
         # DMS finetune under antigen-cluster CV: TRAIN on the non-held-out folds; the held-out
         # fold (cv_fold) is set aside for selection+eval (select_on=test). Deterministic group_kfold
         # over the SAME (cid -> antigen-cluster) map as the val-side CV -> identical fold assignment.
-        all_dms = sorted(p.stem for p in C.DMS_REG_GRAPH_CACHE.glob("*.pt"))
+        all_dms = C.dms_reg_cids()
         _dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
         folds = group_kfold_by_cluster({c: _dac.get(c, f"local:{c}") for c in all_dms},
                                        cfg.train.cv_folds)
@@ -649,7 +649,7 @@ def main() -> int:
                                     f"{C.DMS_REG_GRAPH_CACHE} (build_dms_reg_labels) and "
                                     f"{C.SKEMPI_REG_GRAPH_CACHE} (build_skempi_reg_labels)")
         from itertools import zip_longest
-        all_dms = sorted(p.stem for p in C.DMS_REG_GRAPH_CACHE.glob("*.pt"))
+        all_dms = C.dms_reg_cids()
         _dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
         folds = group_kfold_by_cluster({c: _dac.get(c, f"local:{c}") for c in all_dms},
                                        cfg.train.cv_folds)
@@ -690,7 +690,7 @@ def main() -> int:
                                     f"{C.DMS_REG_GRAPH_CACHE} (build_dms_reg_labels) and "
                                     f"{C.DDGSRC_REG_GRAPH_CACHE} (build_ddgsrc_reg_labels)")
         from itertools import zip_longest
-        all_dms = sorted(p.stem for p in C.DMS_REG_GRAPH_CACHE.glob("*.pt"))
+        all_dms = C.dms_reg_cids()
         _dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
         folds = group_kfold_by_cluster({c: _dac.get(c, f"local:{c}") for c in all_dms},
                                        cfg.train.cv_folds)
@@ -750,7 +750,7 @@ def main() -> int:
                                     "held-out antigen fold map")
         # held-out DMS antigen NAMES for THIS fold (SAME antigen-cluster CV as the OOF eval below, so the
         # train-drop and the eval hold-out agree; identical construction to the dms+ddgsrc branch)
-        all_dms = sorted(p.stem for p in C.DMS_REG_GRAPH_CACHE.glob("*.pt"))
+        all_dms = C.dms_reg_cids()
         _dac = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
         folds = group_kfold_by_cluster({c: _dac.get(c, f"local:{c}") for c in all_dms},
                                        cfg.train.cv_folds)

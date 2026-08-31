@@ -12,14 +12,17 @@ from the cached (s, z).
 Leak-free protocol (epistasis_cv_bb_folds.json, k=4 backbone-aligned folds):
   * held-out fold = folds[fold]['test_cids'] (the DMS antibodies of the held-out antigen clusters)
     -> the eval probe. TRAIN = DMS multi of the NON-held-out antibodies.
-  * frozen backbone = the FOLD-MATCHED l2rwsr_l3 checkpoint (--init-ckpt) whose training/meta-val did
-    NOT see the held-out fold's antigens.
+  * frozen backbone = the FOLD-MATCHED single-mutation checkpoint (--init-ckpt) whose training and
+    meta-val did NOT see the held-out fold's antigens.
 
-    srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=48G -t 12:00:00 \
-      pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
+Use scripts/sbatch_ctx6_pfepi.sh rather than the line below -- it pins MLGRAPH_NS and reads the
+member's selected epoch instead of hardcoding one. Shown here only to name the arguments:
+
+    MLGRAPH_NS=_ctx6 srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=48G -t 12:00:00 \
+      pixi run --manifest-path "$PWD/pixi.toml" \
       python -u train_pairformer_epi.py --fold 0 \
-        --init-ckpt ckpt/l2rwsr_l3_cv_f0_*/ep5.pt --run-name pfepi_f0 \
-        > runs/pfepi_f0.log 2>&1
+        --init-ckpt 'runs/ctx6/l2rwsr_default_nu15_cv_f0_*/ep7.pt' \
+        --run-name ctx6/pfepiDIST_default_nu15_f0 --epi-output distogram --epi-reweight 3
 """
 from __future__ import annotations
 
@@ -36,7 +39,7 @@ import torch
 import torch.nn.functional as F
 from scipy.stats import spearmanr
 
-sys.path.insert(0, "/home/psh/MetaLearning")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as C
 from collections import defaultdict
 from dataset import attach_if, attach_mpnn, collate, to_device
@@ -341,7 +344,7 @@ def main() -> None:
                          "OTHER folds and validate on --fold's held-out SKEMPI complexes. NO DMS is "
                          "trained on or evaluated. Complexes missing from the split's fold_of are "
                          "DROPPED from both sides (never silently trained on an unassigned complex).")
-    ap.add_argument("--max-nmut", type=int, default=0,
+    ap.add_argument("--max-nmut", type=int, default=C.MULTI_MAX_NMUT,
                     help="0 = off; else keep only variants with n_mut <= this in BOTH train and eval.")
     ap.add_argument("--select-metric", default="mean_double_multi",
                     choices=["mean_double_multi", "all_avg", "all_pooled"],

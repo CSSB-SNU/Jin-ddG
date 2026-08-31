@@ -18,13 +18,14 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 from collections import defaultdict
 
 import numpy as np
 import torch
 from scipy.stats import spearmanr
 
-sys.path.insert(0, "/home/psh/MetaLearning")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config as C
 from dataset import attach_if, attach_mpnn, collate, to_device
 from egnn.pairformer_epi import PairformerEpi, N_AA

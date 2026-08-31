@@ -52,9 +52,18 @@ OUT = C.CACHE_DIR / "epistasis_cv_bb_folds.json"
 # a property of the agseq40 SPLIT, not of the graphs -- verified 2026-08-28: the base and ctx6
 # lineages print byte-identical "held-out TEST" lines for all 5 folds. Reading it from the live
 # generation anyway, because the base generation's runs/agseq40/ has been deleted.
-BACKBONE_RUN_GLOB = ("runs/ctx6/l2rwsr_default_nu15_cv_f{f}_*" if C.GRAPH_NS == "_ctx6"
-                     else "runs/agseq40/l2rwsr_l3_cv_f{f}_*")
-BACKBONE_NAME = "l2rwsr_default_nu15_cv" if C.GRAPH_NS == "_ctx6" else "l2rwsr_l3_cv"
+if C.GRAPH_NS != "_ctx6":
+    raise SystemExit(
+        "build_epistasis_cv_folds: MLGRAPH_NS must be '_ctx6'. The base generation's backbone runs "
+        "(runs/agseq40/) were deleted 2026-08-28, so the no-context branch can only produce a "
+        "FileNotFoundError -- exiting here says why instead.")
+# Derived from C.RUNS_GEN so it follows BOTH namespace axes: MLGRAPH_NS picks the graph
+# generation and MLRUN_NS picks the results generation (_nogipr = the anti-GIPR-free retrain).
+# Hardcoding "runs/ctx6/..." here is what made the first nogipr rebuild record the PREVIOUS
+# generation's backbone lineage in the output JSON -- the fold assignment happened to come out
+# identical, so nothing failed and nothing said so.
+BACKBONE_RUN_GLOB = str(C.RUNS_GEN.relative_to(C.HERE)) + "/l2rwsr_default_nu15_cv_f{f}_*"
+BACKBONE_NAME = "l2rwsr_default_nu15_cv"
 
 
 def in_train(v) -> bool:

@@ -12,6 +12,51 @@ real **DMS** point mutations. Classes are ordinal: `ΔΔG < −0.85` stabilizing
 
 ## DEFAULT SPLIT + DEFAULT GENERATION — read this before anything else
 
+**STANDING (user 2026-08-29): the default MODEL is the `ctx6_nogipr` generation —
+`MLGRAPH_NS=_ctx6 MLRUN_NS=_nogipr`.** Two namespace axes, both required: `MLGRAPH_NS` picks the
+GRAPHS (unchanged ctx6 caches) and `MLRUN_NS` picks the RESULTS revision (`runs/ctx6_nogipr/`,
+`figures/agseq40_wcontext_nogipr/`, `bench/per_model_ctx6_nogipr/`). Retrained after three data
+corrections: **ABC173 anti-GIPR dropped from single AND multi** (22→21 DMS antibodies, 9→8
+epistasis antibodies), **multi capped at n_mut ≤ 9** (inclusive; `C.MULTI_MAX_NMUT`), and
+**Pembrolizumab AbFlow de-novo designs excluded** (`Origin_Struct=sample_*`). Gate:
+`analysis/verify_nogipr_multi_data.py` (25/25). Note the AbFlow exclusion is belt-and-braces —
+all 208 AbFlow signatures are n_mut ≥ 10, so the cap alone would already remove them.
+
+**SINGLE-mutation read-out = the 4-member ENSEMBLE mean at USER-FIXED epochs (user 2026-08-29).**
+The epochs were chosen by hand off the epoch-tracking OOF curves, NOT by argmax, and live in
+`figures/agseq40_wcontext_nogipr/size_sweep/<sweep>/oof_report.json` — ask
+`config.member_epochs("e_spearman")`, never hardcode:
+
+| member | epoch | avg per-ab ρ | pooled ρ | EF@10 <−0.5 / <−1 |
+|---|---|---|---|---|
+| `default_nu15` (d128×L4) | **5** | 0.5342 | 0.5515 | 2.15 / 2.33 |
+| `d128L12` | **0** | 0.5487 | 0.5648 | 2.08 / 3.30 |
+| `d256L12` | **0** | 0.5394 | 0.5485 | 1.70 / 2.20 |
+| `d384L12` | **0** | 0.5510 | 0.5730 | 1.89 / 2.52 |
+| **4-member ensemble (SHIPPED)** | — | **0.5617** | **0.5762** | **2.16 / 2.35** |
+
+Ensemble Δ+0.0275 over `default_nu15` alone, paired Wilcoxon p=0.0014 over 21 antibodies
+(`figures/agseq40_wcontext_nogipr/ensemble_oof/ensemble_report.json`). The retired ctx6 ensemble was
+0.5674/0.5826 over 22 — the small drop is anti-GIPR leaving, not a regression.
+
+**MULTI-mutation read-out = the ε head at e\* = 1** (`runs/ctx6_nogipr/pfepiDIST_default_nu15_f{0-4}_*/ep1.pt`),
+selected over all 120 epochs by the standing criterion — highest **avg per-antibody Spearman**
+(double+multi combined), leak-free 5-fold OOF, ONE shared epoch for all folds
+(`figures/agseq40_wcontext_nogipr/pfepi_oof/oof_k5.json`). Combined **0.3180 vs additive 0.3010**
+(Δ+0.0170, Wilcoxon p=0.46, n_ab=8); doubles 0.4134 vs 0.4073 (a tie, as in every generation);
+n≥3 avg 0.2341 vs 0.2264, pooled 0.3250 vs 0.2722. Per-antibody the ε wins where additive is blind
+(Adalimumab 0.120→0.225, Ipilimumab 0.172→0.235, Avelumab 0.203→0.257) and loses on Bamlanivimab
+(0.549→0.496) and Trastuzumab (0.351→0.316). Still **the default member ONLY** end to end — the
+singles it composes and the ε it composes them with are both `default_nu15`; the 4-member mean is
+the SINGLE-mutation read-out only. **SKEMPI is not used anywhere in this path** — verified: all four
+gates (`skempi_cv`, `use_skempi`, `use_skempi_aug`, `skempi_aug_only`) are off in every fold's
+`config.json`, the trainer's own accounting prints `0 SKEMPI + 0 SKEMPI-AUG + 0 DDGSRC`, and the
+frozen backbone is `label_source=foldx` with a DMS meta-val.
+
+**STILL PENDING in this generation** (do not quote retired numbers for these): every benchmark in
+`bench_v2/`, the multi-mutation dumps, and the `docs/results/figs_nogipr/` figure set. Only the
+tables above and the two OOF reports they cite are current.
+
 **STANDING (user 2026-08-17): the default GRAPH GENERATION is `ctx6` — `MLGRAPH_NS=_ctx6`.** Same
 target nodes as before plus a **6 Å context shell**; every path in `config.py` keys off the env var
 (`C.GRAPH_NS`), so a driver launched WITHOUT it silently reads the retired base generation and exits

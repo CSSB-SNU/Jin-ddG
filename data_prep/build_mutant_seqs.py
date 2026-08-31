@@ -26,13 +26,14 @@ import argparse
 import hashlib
 import json
 import sys
+from pathlib import Path
 from collections import defaultdict
 
 import gemmi
 import numpy as np
 import torch
 
-sys.path.insert(0, "/home/psh/MetaLearning")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config as C
 from data_prep.dms_mapping import _aligner, best_chain_map, chain_seqs_from_json
 from eval_double_mut import load_dms_multi
