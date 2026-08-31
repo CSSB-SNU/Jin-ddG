@@ -1,0 +1,52 @@
+# data.yaml -- Dataset and label construction: which graphs are read, how a ddG becomes a target.
+#
+# Values are the ones the SHIPPED model was trained with (read out of its own
+# config.json), NOT a template. config.py declares the field names and types; this
+# file is the only place their values live. Override per run with --set data.<field>=<value>.
+
+# When a complex has no cached ProteinMPNN IF logits, run ProteinMPNN at load time and write
+# the cache (dataset.compute_if_logits), instead of failing. OFF here because on this machine a
+# missing cache means something is wrong and should be loud; a deployed user who has structures
+# but no precomputed features turns it on. Needs a ProteinMPNN clone -- see config.MPNN_REPO.
+if_autobuild: false
+
+# {"ala","all"} -- which AA columns to use
+# allowed: ala | all
+mutation_mode: all
+
+# which graphs/labels to TRAIN on; val/eval is always DMS.
+# "foldx" = the SAbDab FoldX pseudo-label set (the shipped
+# recipe). "dms" / "dms+skempi" = fine-tune on real ΔΔG
+# inside a CV fold (the ablation arms). "skempi" = SKEMPI v2.
+# allowed: dms | dms+skempi | foldx | skempi
+train_source: foldx
+
+# target encoding. Only the distogram head remains: predict a
+# ΔΔG DISTRIBUTION over n_classes bins on [dist_lo, dist_hi]
+# (needs train.loss=distribution_ce). The ord3 3-class and
+# reg Huber lineages were removed 2026-08-31.
+# allowed: distribution
+label_mode: distribution
+
+# distribution mode: lower edge of the ΔΔG bin range (kcal/mol)
+dist_lo: -4.0
+
+# distribution mode: upper edge of the ΔΔG bin range (kcal/mol)
+dist_hi: 8.0
+
+# bin layout: "uniform" (n_classes equal bins on [dist_lo,
+# dist_hi]) or an equal-FREQUENCY scheme (DIST_BIN_SCHEMES;
+# 0 is a hard edge and the stabilising bins are wide, for
+# class balance). n_classes must match the scheme's bin
+# count: nu15 -> 15, nu24 -> 24.
+# allowed: nu15 | nu24 | uniform
+bin_scheme: nu15
+
+# which continuous-ΔΔG cache supplies the TRAIN labels.
+# "foldx" = cache/graphs_reg (SAbDab FoldX saturation, the
+# shipped recipe). "foldx+gp" = that UNION general_protein,
+# used only for the warm-start pretrain. The multi-teacher
+# label mixes were removed 2026-08-31.
+# allowed: foldx | foldx+gp
+label_source: foldx
+

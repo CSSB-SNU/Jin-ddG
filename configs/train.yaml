@@ -1,0 +1,148 @@
+# train.yaml -- Optimisation, the L2RW meta-reweighter, checkpoint selection and CV.
+#
+# Values are the ones the SHIPPED model was trained with (read out of its own
+# config.json), NOT a template. config.py declares the field names and types; this
+# file is the only place their values live. Override per run with --set train.<field>=<value>.
+
+epochs: 30
+
+lr: 0.0003
+
+weight_decay: 0.0001
+
+batch_size: 32
+
+# {"emd","focal","huber"} -- huber = continuous-ΔΔG
+# regression (needs data.label_mode=reg, n_classes=1)
+# allowed: distribution_ce | distribution_emd
+loss: distribution_ce
+
+# --- STAB-TAIL RANKING aux loss (egnn.losses.masked_stab_rank_loss): per-complex pairwise margin
+# that pushes true strong-stabilizers' tail-mass P[ΔΔG<thresh] above non-stabilizers' -> directly
+# targets EF@top-p% while distribution_ce keeps bulk. distribution mode only; added via aux_loss_fn.
+# Named huber_* for historical reasons, but these are NOT huber-only: the shipped
+# distribution_ce loss reads both (masked_distribution_ce_loss(stab_weight=, stab_thresh=)).
+# Kept when the huber/emd/focal losses were deleted on 2026-08-31.
+# multiply the loss of cells with ΔΔG < huber_stab_thresh
+huber_stab_weight: 1.0
+
+# "stabilizing" cutoff for that upweight
+huber_stab_thresh: -0.85
+
+# 0 = off; λ scaling the stab-tail ranking term added to the loss
+stab_rank_weight: 3.0
+
+# stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
+stab_rank_thresh: -0.5
+
+# margin in the softplus(margin-(s_pos-s_neg)) pairwise term
+stab_rank_margin: 0.1
+
+# hardest-negatives per complex (highest tail-mass non-stabilizers)
+stab_rank_neg_cap: 20
+
+gamma: 0.0
+
+# inverse-freq class weights
+alpha: false
+
+alpha_power: 0.5
+
+# {macro_f1, acc, auroc_destab, auroc_stab, mean_auroc,
+# spearman, enrich}  (spearman = reg: pooled Spearman(pred,ΔΔG);
+# enrich = dist: per-target MEAN EF@10% for exp ΔΔG<-0.5,
+# ranked by tail-mass P[ΔΔG<-0.5] -- stab-enrichment selection)
+# allowed: acc | auroc_destab | auroc_stab | enrich | macro_f1 | mean_auroc | spearman
+select_metric: spearman
+
+# checkpoint-selection set: {"val"(meta), "test"(held-out)}
+# allowed: test | val
+select_on: test
+
+patience: 1000
+
+# if true, also write run_dir/ep{e}.pt EVERY epoch (for
+# fixed-epoch per-epoch OOF analysis; large -- clean up after)
+save_epoch_ckpts: true
+
+num_workers: 4
+
+seed: 0
+
+# path to a best.pt: load model_state before training
+# (fine-tune); "" = train from scratch
+init_ckpt: /home/psh/MetaLearning/runs/ctx6/gpnu15_ce_20260817_122658/best.pt
+
+# True -> load init_ckpt by NAME (strict=False) and SKIP the
+# model_kwargs-equality check, so a SUPER-SET architecture (e.g.
+# an extra node-feature projection) can warm-start its shared EGNN
+# from a pretrain that lacks it (new params keep their init).
+# For adding a feature axis.
+init_ckpt_partial: false
+
+# --- meta-learning example reweighting (Ren et al. 2018) ---
+# DEFAULT = L2RW meta-learning (reweight FoldX train by DMS-val
+# loss).
+use_metalearn: true
+
+# virtual SGD step size alpha (~ train.lr)
+meta_lr: 0.001
+
+# 0 = full DMS set every step; >0 = sample K complexes
+meta_val_batch: 0
+
+# {"dms","skempi","dms+skempi"} reweighting target;
+# dms+skempi = DMS meta folds UNION SKEMPI pool (leak-free)
+# allowed: dms | dms+skempi | skempi
+meta_val_source: dms
+
+# (skempi) per-complex per-step round-robin cap K (balanced cells)
+meta_val_cap: 10
+
+# (skempi) class-balance the meta-val via BalancedCellSampler
+# (per-complex rarest-class-first, cap K). False = FULL meta-val
+# mask every step (no class-imbalance handling; destab-heavy).
+meta_val_balance: true
+
+# apply the (FoldX inverse-freq) class alpha to the META-VAL loss
+# too. False -> unweighted meta-val (avoid double stab over-emphasis
+# when the meta-val is already class-balanced, e.g. skempi)
+meta_val_alpha: false
+
+# reweight granularity {"complex","entry"}; every shipped
+# metalearn config overrides this to "entry" (per-mutation:
+# one weight per (residue,target-AA) cell) -- the effective
+# default. "entry" avoids the Ren2018 all-zero collapse that
+# the few-units-per-batch "complex" granularity risks.
+# allowed: complex | entry
+meta_weight_unit: entry
+
+# {"l2rw"=clamp(>=0)+L1 (Ren2018), "softmax"=soft, no hard 0s}
+# allowed: l2rw | softmax
+meta_weight_mode: l2rw
+
+# softmax temperature on standardized -grad_eps (higher=softer)
+meta_temp: 1.0
+
+# Ren et al. 2018 learning-to-reweight (the only method left)
+#  "ieg"(Zhang 2020, re-weight + re-label; see below)}
+# allowed: l2rw
+meta_method: l2rw
+
+# --- antigen-cluster grouped K-fold CV (held-out test by antigen 40% seq-id) ---
+# >0: group DMS (ddG) and affinity (dG) eval sets into K antigen-clustered folds (0 = legacy no-holdout / random meta CV)
+cv_folds: 5
+
+# which fold index is the held-out TEST set (0..cv_folds-1)
+cv_fold: 0
+
+# --- EXPERIMENTAL-DMS data-size ablation (how much real ΔΔG does the recipe need?) ---
+# "" = all. Comma-separated antigen-cluster ids (values of
+# cache/dms_antigen_cluster.json) to KEEP as the experimental
+# DMS set. Applied at BOTH consumption sites so one knob
+# shrinks either recipe identically: the L2RW meta-val probe
+# (meta_cids) and the train_source=dms finetune set
+# (train_cids). Requires cv_folds>0; a held-out cluster in the
+# list, an unknown id, or an empty result raises.
+dms_keep_clusters: ""
+

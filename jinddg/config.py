@@ -835,74 +835,59 @@ class DataCfg:
     # the cache (dataset.compute_if_logits), instead of failing. OFF here because on this machine a
     # missing cache means something is wrong and should be loud; a deployed user who has structures
     # but no precomputed features turns it on. Needs a ProteinMPNN clone -- see config.MPNN_REPO.
-    if_autobuild: bool = False
-    mutation_mode: str = "ala"          # {"ala","all"} -- which AA columns to use
-    train_source: str = "foldx"         # {"foldx","skempi","dms","dms+skempi"} -- which graphs/labels
-                                        # to TRAIN on (val/eval is always DMS; "skempi" = fine-tune on
-                                        # SKEMPI v2; "dms" = fine-tune on DMS train-folds under CV;
-                                        # "dms+skempi" = DIRECT supervision on real ΔΔG = in-fold DMS
-                                        # UNION the leak-free SKEMPI pool (Phase-I). cont mode only)
-    label_mode: str = "ord3"            # {"ord3","ord3dms","reg","distribution"} -- ord3 =
-                                        # 3-class ordinal band (DDG_LO/DDG_HI); ord3dms = 3-class
-                                        # with DMS-scale cutoffs (0/1) for the DMS labels while FoldX
-                                        # reuses GRAPH_CACHE; reg = CONTINUOUS-ΔΔG regression
-                                        # (Huber, needs n_classes=1 + train.loss=huber);
-                                        # distribution = predict a ΔΔG DISTRIBUTION over n_classes
-                                        # uniform bins on [dist_lo, dist_hi] (distogram-style CE,
-                                        # needs n_classes>1 + train.loss=distribution_ce). Reuses the
-                                        # reg data path (graphs_reg continuous ΔΔG, binned in the loss).
-    dist_lo: float = -4.0               # distribution mode: lower edge of the ΔΔG bin range (kcal/mol)
-    dist_hi: float = 8.0                # distribution mode: upper edge of the ΔΔG bin range (kcal/mol)
-    bin_scheme: str = "uniform"         # distribution mode bin layout: "uniform" (n_classes bins on
-                                        # [dist_lo,dist_hi]) or a NON-UNIFORM equal-frequency scheme
-                                        # {"nu24","nu15"} (config.DIST_BIN_SCHEMES; 0 = hard edge,
-                                        # wide stab bins for class balance). n_classes must match the
-                                        # scheme's bin count (nu24->24, nu15->15). Works with
-                                        # train.loss in {distribution_ce, distribution_emd}.
-    label_source: str = "foldx"         # reg-mode TRAIN label source (full set in _ENUMS). Points:
-                                        # foldx/baddg/promptddg/modelpred/modelpred_self, mean, gls; mixes: foldx+gp,
-                                        # foldx+baddg[+promptddg[+p1pred[+rde]]] (the +p1pred 4-mix = current DEFAULT).
-                                        # foldx+gp = SAbDab graphs_reg UNION general_protein graphs_reg
-                                        # mean/gls = per-fold teacher-consensus caches (build_teacher_consensus.py)
-                                        # TRAIN label source: foldx = cache/graphs_reg (FoldX ΔΔG,
-                                        # default); baddg = cache/graphs_baddg (BA-DDG ΔΔG); modelpred
-                                        # = cache/graphs_modelpred (esm_reg 5-fold ENSEMBLE ΔΔG);
-                                        # modelpred_self = cache/graphs_modelpred_f{cv_fold} (best-model
-                                        # fold_n's OWN ΔΔG -> LEAK-FREE self-distillation per fold).
-                                        # foldx+baddg = per-(epoch,cid) RANDOM mix of FoldX vs BA-DDG
-                                        # labels (each complex's chosen source labels ALL its muts;
-                                        # re-drawn every epoch). All share nodes/mask; only y differs.
+    if_autobuild: bool
+    mutation_mode: str          # {"ala","all"} -- which AA columns to use
+    train_source: str         # which graphs/labels to TRAIN on; val/eval is always DMS.
+                                        # "foldx" = the SAbDab FoldX pseudo-label set (the shipped
+                                        # recipe). "dms" / "dms+skempi" = fine-tune on real ΔΔG
+                                        # inside a CV fold (the ablation arms). "skempi" = SKEMPI v2.
+    label_mode: str    # target encoding. Only the distogram head remains: predict a
+                                        # ΔΔG DISTRIBUTION over n_classes bins on [dist_lo, dist_hi]
+                                        # (needs train.loss=distribution_ce). The ord3 3-class and
+                                        # reg Huber lineages were removed 2026-08-31.
+    dist_lo: float               # distribution mode: lower edge of the ΔΔG bin range (kcal/mol)
+    dist_hi: float                # distribution mode: upper edge of the ΔΔG bin range (kcal/mol)
+    bin_scheme: str            # bin layout: "uniform" (n_classes equal bins on [dist_lo,
+                                        # dist_hi]) or an equal-FREQUENCY scheme (DIST_BIN_SCHEMES;
+                                        # 0 is a hard edge and the stabilising bins are wide, for
+                                        # class balance). n_classes must match the scheme's bin
+                                        # count: nu15 -> 15, nu24 -> 24.
+    label_source: str         # which continuous-ΔΔG cache supplies the TRAIN labels.
+                                        # "foldx" = cache/graphs_reg (SAbDab FoldX saturation, the
+                                        # shipped recipe). "foldx+gp" = that UNION general_protein,
+                                        # used only for the warm-start pretrain. The multi-teacher
+                                        # label mixes were removed 2026-08-31.
 
 
 @dataclass
 class ModelCfg:
-    dim: int = 128
-    layers: int = 4
-    edge_dim: int = 2
-    update_coords: bool = True
-    dropout: float = 0.1
-    n_targets: int = N_TARGETS          # 20-AA mutation axis
-    n_classes: int = N_CLASSES
+    dim: int
+    layers: int
+    edge_dim: int
+    update_coords: bool
+    dropout: float
+    n_targets: int          # 20-AA mutation axis
+    n_classes: int
     # --- pooled readout (vs per-node residue readout): predict each mutation from the
     #     graph-pooled vector g + the pre-EGNN per-residue identity h0. Tests the value of
     #     v5's no-pooling, residue-local readout. EGNN-only; same [N,20,3] head shape/loss. ---
-    pool_readout: bool = False          # True -> pooled-graph readout (vs per-node residue readout)
-    pool_readout_pool: str = "mean"     # node->graph pooling for the readout: {"mean","sum","attn"}
+    pool_readout: bool          # True -> pooled-graph readout (vs per-node residue readout)
+    pool_readout_pool: str     # node->graph pooling for the readout: {"mean","sum","attn"}
     # --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
     #     attached per node (-m jinddg.data.build_if_logits -> cache/if_logits; dataset.attach_if). The
     #     [N,20] structure-conditioned log P(aa|structure) is projected and added to the node init,
     #     then the shared LayerNorm normalises it with the rest of the node init (no separate scaling). ---
-    use_if: bool = False               # True -> add IF-logit node feature (EGNN.if_proj)
-    if_unbound: bool = False           # True -> also feed the chain-alone (unbound) log-probs -> 40-d input
+    use_if: bool               # True -> add IF-logit node feature (EGNN.if_proj)
+    if_unbound: bool           # True -> also feed the chain-alone (unbound) log-probs -> 40-d input
 
 
 @dataclass
 class TrainCfg:
-    epochs: int = 60
-    lr: float = 3e-4
-    weight_decay: float = 1e-4
-    batch_size: int = 16
-    loss: str = "emd"                   # {"emd","focal","huber"} -- huber = continuous-ΔΔG
+    epochs: int
+    lr: float
+    weight_decay: float
+    batch_size: int
+    loss: str                   # {"emd","focal","huber"} -- huber = continuous-ΔΔG
                                         # regression (needs data.label_mode=reg, n_classes=1)
     # --- STAB-TAIL RANKING aux loss (egnn.losses.masked_stab_rank_loss): per-complex pairwise margin
     # that pushes true strong-stabilizers' tail-mass P[ΔΔG<thresh] above non-stabilizers' -> directly
@@ -910,60 +895,60 @@ class TrainCfg:
     # Named huber_* for historical reasons, but these are NOT huber-only: the shipped
     # distribution_ce loss reads both (masked_distribution_ce_loss(stab_weight=, stab_thresh=)).
     # Kept when the huber/emd/focal losses were deleted on 2026-08-31.
-    huber_stab_weight: float = 1.0      # multiply the loss of cells with ΔΔG < huber_stab_thresh
-    huber_stab_thresh: float = -0.85    # "stabilizing" cutoff for that upweight
-    stab_rank_weight: float = 0.0       # 0 = off; λ scaling the stab-tail ranking term added to the loss
-    stab_rank_thresh: float = -0.5      # stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
-    stab_rank_margin: float = 0.1       # margin in the softplus(margin-(s_pos-s_neg)) pairwise term
-    stab_rank_neg_cap: int = 20         # hardest-negatives per complex (highest tail-mass non-stabilizers)
-    gamma: float = 2.0
-    alpha: bool = True                  # inverse-freq class weights
-    alpha_power: float = 1.0
-    select_metric: str = "macro_f1"     # {macro_f1, acc, auroc_destab, auroc_stab, mean_auroc,
+    huber_stab_weight: float      # multiply the loss of cells with ΔΔG < huber_stab_thresh
+    huber_stab_thresh: float    # "stabilizing" cutoff for that upweight
+    stab_rank_weight: float       # 0 = off; λ scaling the stab-tail ranking term added to the loss
+    stab_rank_thresh: float      # stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
+    stab_rank_margin: float       # margin in the softplus(margin-(s_pos-s_neg)) pairwise term
+    stab_rank_neg_cap: int         # hardest-negatives per complex (highest tail-mass non-stabilizers)
+    gamma: float
+    alpha: bool                  # inverse-freq class weights
+    alpha_power: float
+    select_metric: str     # {macro_f1, acc, auroc_destab, auroc_stab, mean_auroc,
                                         # spearman, enrich}  (spearman = reg: pooled Spearman(pred,ΔΔG);
                                         # enrich = dist: per-target MEAN EF@10% for exp ΔΔG<-0.5,
                                         # ranked by tail-mass P[ΔΔG<-0.5] -- stab-enrichment selection)
-    select_on: str = "val"              # checkpoint-selection set: {"val"(meta), "test"(held-out)}
-    patience: int = 15
-    save_epoch_ckpts: bool = False      # if true, also write run_dir/ep{e}.pt EVERY epoch (for
+    select_on: str              # checkpoint-selection set: {"val"(meta), "test"(held-out)}
+    patience: int
+    save_epoch_ckpts: bool      # if true, also write run_dir/ep{e}.pt EVERY epoch (for
                                         # fixed-epoch per-epoch OOF analysis; large -- clean up after)
-    num_workers: int = 4
-    seed: int = 0
-    init_ckpt: str = ""                 # path to a best.pt: load model_state before training
+    num_workers: int
+    seed: int
+    init_ckpt: str                 # path to a best.pt: load model_state before training
                                         # (fine-tune); "" = train from scratch
-    init_ckpt_partial: bool = False     # True -> load init_ckpt by NAME (strict=False) and SKIP the
+    init_ckpt_partial: bool     # True -> load init_ckpt by NAME (strict=False) and SKIP the
                                         # model_kwargs-equality check, so a SUPER-SET architecture (e.g.
                                         # an extra node-feature projection) can warm-start its shared EGNN
                                         # from a pretrain that lacks it (new params keep their init).
                                         # For adding a feature axis.
     # --- meta-learning example reweighting (Ren et al. 2018) ---
-    use_metalearn: bool = True          # DEFAULT = L2RW meta-learning (reweight FoldX train by DMS-val
+    use_metalearn: bool          # DEFAULT = L2RW meta-learning (reweight FoldX train by DMS-val
                                         # loss).
-    meta_lr: float = 1e-3               # virtual SGD step size alpha (~ train.lr)
-    meta_val_batch: int = 0             # 0 = full DMS set every step; >0 = sample K complexes
-    meta_val_source: str = "dms"        # {"dms","skempi","dms+skempi"} reweighting target;
+    meta_lr: float               # virtual SGD step size alpha (~ train.lr)
+    meta_val_batch: int             # 0 = full DMS set every step; >0 = sample K complexes
+    meta_val_source: str        # {"dms","skempi","dms+skempi"} reweighting target;
                                         # dms+skempi = DMS meta folds UNION SKEMPI pool (leak-free)
-    meta_val_cap: int = 10              # (skempi) per-complex per-step round-robin cap K (balanced cells)
-    meta_val_balance: bool = True       # (skempi) class-balance the meta-val via BalancedCellSampler
+    meta_val_cap: int              # (skempi) per-complex per-step round-robin cap K (balanced cells)
+    meta_val_balance: bool       # (skempi) class-balance the meta-val via BalancedCellSampler
                                         # (per-complex rarest-class-first, cap K). False = FULL meta-val
                                         # mask every step (no class-imbalance handling; destab-heavy).
-    meta_val_alpha: bool = True         # apply the (FoldX inverse-freq) class alpha to the META-VAL loss
+    meta_val_alpha: bool         # apply the (FoldX inverse-freq) class alpha to the META-VAL loss
                                         # too. False -> unweighted meta-val (avoid double stab over-emphasis
                                         # when the meta-val is already class-balanced, e.g. skempi)
-    meta_weight_unit: str = "complex"   # reweight granularity {"complex","entry"}; every shipped
+    meta_weight_unit: str   # reweight granularity {"complex","entry"}; every shipped
                                         # metalearn config overrides this to "entry" (per-mutation:
                                         # one weight per (residue,target-AA) cell) -- the effective
                                         # default. "entry" avoids the Ren2018 all-zero collapse that
                                         # the few-units-per-batch "complex" granularity risks.
-    meta_weight_mode: str = "l2rw"      # {"l2rw"=clamp(>=0)+L1 (Ren2018), "softmax"=soft, no hard 0s}
-    meta_temp: float = 1.0              # softmax temperature on standardized -grad_eps (higher=softer)
-    meta_method: str = "l2rw"           # Ren et al. 2018 learning-to-reweight (the only method left)
+    meta_weight_mode: str      # {"l2rw"=clamp(>=0)+L1 (Ren2018), "softmax"=soft, no hard 0s}
+    meta_temp: float              # softmax temperature on standardized -grad_eps (higher=softer)
+    meta_method: str           # Ren et al. 2018 learning-to-reweight (the only method left)
                                         #  "ieg"(Zhang 2020, re-weight + re-label; see below)}
     # --- antigen-cluster grouped K-fold CV (held-out test by antigen 40% seq-id) ---
-    cv_folds: int = 0                   # >0: group DMS (ddG) and affinity (dG) eval sets into K antigen-clustered folds (0 = legacy no-holdout / random meta CV)
-    cv_fold: int = 0                    # which fold index is the held-out TEST set (0..cv_folds-1)
+    cv_folds: int                   # >0: group DMS (ddG) and affinity (dG) eval sets into K antigen-clustered folds (0 = legacy no-holdout / random meta CV)
+    cv_fold: int                    # which fold index is the held-out TEST set (0..cv_folds-1)
     # --- EXPERIMENTAL-DMS data-size ablation (how much real ΔΔG does the recipe need?) ---
-    dms_keep_clusters: str = ""         # "" = all. Comma-separated antigen-cluster ids (values of
+    dms_keep_clusters: str         # "" = all. Comma-separated antigen-cluster ids (values of
                                         # cache/dms_antigen_cluster.json) to KEEP as the experimental
                                         # DMS set. Applied at BOTH consumption sites so one knob
                                         # shrinks either recipe identically: the L2RW meta-val probe
@@ -974,14 +959,14 @@ class TrainCfg:
 
 @dataclass
 class EvalCfg:
-    split: str = "both"                 # {val, test, both}
+    split: str                 # {val, test, both}
 
 
 @dataclass
 class WandbCfg:
-    enabled: bool = False
-    project: str = "egnn-ddg-dms"
-    mode: str = "online"                # {online, offline, disabled}
+    enabled: bool
+    project: str
+    mode: str                # {online, offline, disabled}
 
 
 @dataclass
@@ -1012,30 +997,59 @@ _ENUMS = {
 }
 
 
-def _build_section(cls, d: dict):
+_SECTIONS = {"data": "DataCfg", "model": "ModelCfg", "train": "TrainCfg",
+             "eval": "EvalCfg", "wandb": "WandbCfg"}
+
+
+def _build_section(cls, d: dict, where: str):
+    """Construct one config section, requiring the YAML to supply EVERY field.
+
+    The dataclasses carry no defaults: configs/<section>.yaml is the single place a value lives, so
+    a missing key is a real gap rather than something silently filled in from Python. An unknown key
+    is equally an error -- that is what catches a setting left behind by a deleted arm."""
     valid = {f.name for f in fields(cls)}
-    bad = set(d) - valid
+    bad = sorted(set(d) - valid)
     if bad:
-        raise ValueError(f"unknown {cls.__name__} keys: {sorted(bad)}")
+        raise ValueError(f"{where}: unknown {cls.__name__} keys {bad}")
+    missing = sorted(valid - set(d))
+    if missing:
+        raise ValueError(f"{where}: missing {cls.__name__} keys {missing} -- every field must be "
+                         f"set there (the dataclasses hold no defaults)")
     return cls(**{k: d[k] for k in d})
 
 
 def load_config(path=None) -> "Config":
-    """Load a YAML config, deep-merged over dataclass defaults. None -> default.yaml."""
+    """Build the config from configs/{data,model,train,eval,wandb}.yaml.
+
+    One format, one file per domain. The base files hold the SHIPPED recipe, so a plain run needs no
+    --config at all. `path`, when given, is an experiment file overlaid on top of them: it may name
+    any subset of sections and keys, and only those are changed. Per-run tweaks still go through
+    --set, which is applied after this."""
     import yaml
-    p = Path(path) if path else (CONFIG_DIR / "default.yaml")
-    raw = {}
-    if p and Path(p).exists():
-        raw = yaml.safe_load(Path(p).read_text()) or {}
-    elif path:
-        raise FileNotFoundError(f"config not found: {p}")
-    cfg = Config(
-        data=_build_section(DataCfg, raw.get("data", {})),
-        model=_build_section(ModelCfg, raw.get("model", {})),
-        train=_build_section(TrainCfg, raw.get("train", {})),
-        eval=_build_section(EvalCfg, raw.get("eval", {})),
-        wandb=_build_section(WandbCfg, raw.get("wandb", {})),
-    )
+
+    def _read(p: Path) -> dict:
+        return yaml.safe_load(p.read_text()) or {}
+
+    raw: dict = {}
+    for sec in _SECTIONS:
+        f = CONFIG_DIR / f"{sec}.yaml"
+        if not f.exists():
+            raise FileNotFoundError(
+                f"{f} missing. The config lives in configs/{{data,model,train,eval,wandb}}.yaml; "
+                f"all five are required.")
+        raw[sec] = _read(f)
+    src = {sec: str(CONFIG_DIR / f"{sec}.yaml") for sec in _SECTIONS}
+    if path:                                     # experiment overlay: any subset of sections/keys
+        p = Path(path)
+        if not p.exists():
+            raise FileNotFoundError(f"config not found: {p}")
+        for sec, sub in (_read(p) or {}).items():
+            if sec not in raw:
+                raise ValueError(f"{p}: unknown config section {sec!r}")
+            raw[sec].update(sub or {})
+            src[sec] = f"{src[sec]} + {p}"
+    cfg = Config(**{sec: _build_section(globals()[cls], raw[sec], src[sec])
+                    for sec, cls in _SECTIONS.items()})
     _validate(cfg)
     return cfg
 

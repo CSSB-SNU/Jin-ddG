@@ -1,0 +1,41 @@
+# model.yaml -- Architecture. These round-trip into every checkpoint's model_kwargs, so changing one
+# means existing checkpoints no longer rebuild.
+#
+# Values are the ones the SHIPPED model was trained with (read out of its own
+# config.json), NOT a template. config.py declares the field names and types; this
+# file is the only place their values live. Override per run with --set model.<field>=<value>.
+
+dim: 128
+
+layers: 4
+
+edge_dim: 2
+
+update_coords: false
+
+dropout: 0.1
+
+# 20-AA mutation axis
+n_targets: 20
+
+n_classes: 15
+
+# --- pooled readout (vs per-node residue readout): predict each mutation from the
+#     graph-pooled vector g + the pre-EGNN per-residue identity h0. Tests the value of
+#     v5's no-pooling, residue-local readout. EGNN-only; same [N,20,3] head shape/loss. ---
+# True -> pooled-graph readout (vs per-node residue readout)
+pool_readout: false
+
+# node->graph pooling for the readout: {"mean","sum","attn"}
+pool_readout_pool: mean
+
+# --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
+#     attached per node (-m jinddg.data.build_if_logits -> cache/if_logits; dataset.attach_if). The
+#     [N,20] structure-conditioned log P(aa|structure) is projected and added to the node init,
+#     then the shared LayerNorm normalises it with the rest of the node init (no separate scaling). ---
+# True -> add IF-logit node feature (EGNN.if_proj)
+use_if: true
+
+# True -> also feed the chain-alone (unbound) log-probs -> 40-d input
+if_unbound: true
+

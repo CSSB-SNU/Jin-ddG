@@ -1,0 +1,14 @@
+# wandb.yaml -- Experiment logging.
+#
+# Values are the ones the SHIPPED model was trained with (read out of its own
+# config.json), NOT a template. config.py declares the field names and types; this
+# file is the only place their values live. Override per run with --set wandb.<field>=<value>.
+
+enabled: false
+
+project: egnn-ddg-dms
+
+# {online, offline, disabled}
+# allowed: disabled | offline | online
+mode: online
+

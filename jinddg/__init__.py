@@ -12,6 +12,6 @@ Layout (2026-08-31). Everything here used to sit loose at the repository root, w
 
 Entry points run as modules so the package resolves from the repository root:
 
-    python -m jinddg.train.train_model_single_mut --config configs/phase2_foldx_ml.yaml ...
+    python -m jinddg.train.train_model_single_mut ... (configs/*.yaml is the base recipe)
     python -m jinddg.evaluation.eval_dms --ckpt ...
 """
