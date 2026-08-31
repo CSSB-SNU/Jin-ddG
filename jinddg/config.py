@@ -516,12 +516,6 @@ def ddg_to_class(ddg: float, lo: float | None = None, hi: float | None = None) -
 import math as _math
 
 
-def dg_pair_min_gap(fold: float, in_log10kd: bool) -> float:
-    """Minimum value gap for a `fold`-fold affinity difference.
-    in_log10kd=True -> gap in log10(Kd) units (= log10 fold); else FoldX dG kcal/mol."""
-    return _math.log10(fold) if in_log10kd else RT * _math.log(fold)
-
-
 # --- dG_objective="classify": ordinal 3-class binning (the -1/0/1 categorization) ----
 # FoldX WT dG (kcal/mol) for train, experimental Kd (M) for val; class 0=strong .. 2=weak.
 DG_LO = -17.85          # FoldX WT binding dG (kcal/mol)
@@ -839,15 +833,6 @@ class DataCfg:
                                         # SKEMPI v2; "dms" = fine-tune on DMS train-folds under CV;
                                         # "dms+skempi" = DIRECT supervision on real ΔΔG = in-fold DMS
                                         # UNION the leak-free SKEMPI pool (Phase-I). cont mode only)
-    ddgsrc_interactions: str = "all"    # train_source=ddgsrc ONLY: which DB complexes to TRAIN on.
-                                        # "all" = every ddg_sources single-mut complex (incl. SKEMPI PPI);
-                                        # "abag_tcr" = keep ONLY abag + tcr_pmhc interactions (drops general
-                                        # protein-protein PPI; abag/tcr SKEMPI complexes STAY). Filter is by
-                                        # cache/ddgsrc_interactions.json (DDGSRC_INTERACTIONS_JSON).
-    foldx_cache_override: str = ""      # DIAGNOSTIC: if set + label_source=foldx + cont mode, TRAIN FoldX
-                                        # from THIS graph dir instead of REG_GRAPH_CACHE (same graphs, a
-                                        # SPARSIFIED mask -- density controls for the ddgsrc-vs-FoldX gap;
-                                        # build_foldx_sparsified.py). "" = off (normal graphs_reg).
     label_mode: str = "ord3"            # {"ord3","ord3dms","reg","distribution"} -- ord3 =
                                         # 3-class ordinal band (DDG_LO/DDG_HI); ord3dms = 3-class
                                         # with DMS-scale cutoffs (0/1) for the DMS labels while FoldX
@@ -878,9 +863,6 @@ class DataCfg:
                                         # foldx+baddg = per-(epoch,cid) RANDOM mix of FoldX vs BA-DDG
                                         # labels (each complex's chosen source labels ALL its muts;
                                         # re-drawn every epoch). All share nodes/mask; only y differs.
-    mix_prob: float = 0.5               # foldx+baddg: per-(epoch,cid) P(use BA-DDG); else FoldX. cids
-                                        # lacking a BA-DDG graph are always FoldX.
-    mix_seed: int = -1                  # foldx+baddg: coin seed; -1 -> fall back to train.seed
 
 
 @dataclass
@@ -892,48 +874,17 @@ class ModelCfg:
     dropout: float = 0.1
     n_targets: int = N_TARGETS          # 20-AA mutation axis
     n_classes: int = N_CLASSES
-    target_aware_head: bool = False
-    # --- per-node torsion-angle features added to the node init (additive, projected) ---
-    use_torsion: bool = False           # True -> add tors_proj(tors_feat[N,14]) to node init
-    torsion_dim: int = TORSION_DIM      # sin/cos of phi/psi/omega/chi1..chi4 = 14
-    # --- per-node BIOPHYSICAL features added to the node init (additive, projected; like torsion).
-    #     ONE 16-channel cache (build_bpf_node_feats.py); bpf_groups slices active columns per arm.
-    #     "all"=every channel, "geom"=SASA+contacts+SSE+packing, "phys"=WT charge/hydropathy/volume,
-    #     or a '+'-joined finer set (sasa/contacts/sse/packing) for attribution. ---
-    use_bpf: bool = False               # True -> add bpf_proj(bpf_feat[:, sel_cols]) to node init
-    bpf_groups: str = "all"             # which BPF channel groups to use (config.bpf_select_cols)
-    bpf_dim: int = BPF_DIM              # full cache width (16); the model slices to bpf_groups' cols
-    # --- graph-level dG head (jointly trained with the residue ddG head) ---
-    use_dg_head: bool = False           # True -> add attention-pooled graph-level dG 3-class head
-    dg_pool: str = "attn"               # node->graph dG pooling: {"attn","sum","mean"}
-    dg_att_dim: int = 64                # attention-pool hidden dim (dg_pool="attn")
     # --- pooled readout (vs per-node residue readout): predict each mutation from the
     #     graph-pooled vector g + the pre-EGNN per-residue identity h0. Tests the value of
     #     v5's no-pooling, residue-local readout. EGNN-only; same [N,20,3] head shape/loss. ---
     pool_readout: bool = False          # True -> pooled-graph readout (vs per-node residue readout)
     pool_readout_pool: str = "mean"     # node->graph pooling for the readout: {"mean","sum","attn"}
-    use_sgn_head: bool = False          # SGN: add per-cell log-variance head (heteroscedastic NLL)
-    # --- LWS (Kang et al. 2020): learnable per-ΔΔG-bin logit scale for decoupled phase-2. Frozen
-    #     backbone+head; only this [n_classes] scale is trained (class-balanced) to re-surface the
-    #     rare stabilizing bins without touching the bulk representation. distribution head only. ---
-    lws: bool = False                   # True -> add lws_scale[n_classes]; logits *= lws_scale
     # --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
     #     attached per node (-m jinddg.data_prep.build_if_logits -> cache/if_logits; dataset.attach_if). The
     #     [N,20] structure-conditioned log P(aa|structure) is projected and added to the node init,
     #     then the shared LayerNorm normalises it with the rest of the node init (no separate scaling). ---
     use_if: bool = False               # True -> add IF-logit node feature (EGNN.if_proj)
     if_unbound: bool = False           # True -> also feed the chain-alone (unbound) log-probs -> 40-d input
-    # eq.(8) IF-derived binding ΔΔG [N,20] node feature (EGNN.ddg_proj): ΔΔG(res,aa) =
-    # -RT*((bound-unbound)[aa] - (bound-unbound)[WT]) computed on-the-fly from the if_logits already
-    # attached; added ALONGSIDE if_proj (raw logits). Requires use_if=true AND if_unbound=true.
-    use_ifddg: bool = False            # True -> add the eq.(8) ΔΔG node feature (EGNN.ddg_proj)
-    # Crowd layer (Rodrigues & Pereira, AAAI-18) regression variant: instead of per-(epoch,cid) teacher
-    # SWITCHING, all 4 teachers supervise every cell simultaneously through a per-teacher affine that
-    # aligns their scale/bias to a shared bottleneck (LABEL-side inverse form; soft-bin distogram CE).
-    # eval uses the bottleneck directly. Requires label_source=foldx+baddg+promptddg+p1pred + distribution.
-    use_crowd_layer: bool = False
-    crowd_transform: str = "SB"        # {"S","B","SB"} per-teacher scale / bias / both (paper: B best for reg)
-    crowd_pertarget: bool = False      # False -> scalar s_t,b_t per teacher; True -> per-target 20-vector
 
 
 @dataclass
@@ -944,78 +895,18 @@ class TrainCfg:
     batch_size: int = 16
     loss: str = "emd"                   # {"emd","focal","huber"} -- huber = continuous-ΔΔG
                                         # regression (needs data.label_mode=reg, n_classes=1)
-    huber_delta: float = 1.0            # Huber transition (L2 below |err|<delta, L1 above)
-    huber_tail_weight: float = 0.0      # >0: tail-weighted/asymmetric Huber. cell loss *= 1 +
-                                        # tail_weight*relu(tail_thresh - ΔΔG) -> up-weights the
-                                        # rare STABILIZING tail (fixes its enrichment/ranking)
-    huber_tail_thresh: float = 0.0      # weight targets below this (0 = all stabilizing; -0.5 strong)
-    huber_stab_weight: float = 1.0      # FLAT stabilizer upweight: cells with ΔΔG < huber_stab_thresh
-                                        # get their Huber loss * this constant (1.0 = off). Unlike the
-                                        # tail ramp, every cell below the cutoff is boosted equally.
-    huber_stab_thresh: float = -0.85    # cutoff for huber_stab_weight (default = stabilizing class edge)
-    # --- per-epoch per-COMPLEX stab SUBSAMPLING (alternative to upweight): keep all ΔΔG<thresh
-    # cells, randomly drop non-stab labeled cells so stab cells reach >= stab_subsample_frac of each
-    # complex's retained labels (no-op if a complex is already above). Re-drawn every epoch.
-    stab_subsample_frac: float = 0.0    # 0 = off; target stab fraction per complex (e.g. 0.10/0.20/0.30)
     # --- STAB-TAIL RANKING aux loss (egnn.losses.masked_stab_rank_loss): per-complex pairwise margin
     # that pushes true strong-stabilizers' tail-mass P[ΔΔG<thresh] above non-stabilizers' -> directly
     # targets EF@top-p% while distribution_ce keeps bulk. distribution mode only; added via aux_loss_fn.
+    # Named huber_* for historical reasons, but these are NOT huber-only: the shipped
+    # distribution_ce loss reads both (masked_distribution_ce_loss(stab_weight=, stab_thresh=)).
+    # Kept when the huber/emd/focal losses were deleted on 2026-08-31.
+    huber_stab_weight: float = 1.0      # multiply the loss of cells with ΔΔG < huber_stab_thresh
+    huber_stab_thresh: float = -0.85    # "stabilizing" cutoff for that upweight
     stab_rank_weight: float = 0.0       # 0 = off; λ scaling the stab-tail ranking term added to the loss
     stab_rank_thresh: float = -0.5      # stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
     stab_rank_margin: float = 0.1       # margin in the softplus(margin-(s_pos-s_neg)) pairwise term
     stab_rank_neg_cap: int = 20         # hardest-negatives per complex (highest tail-mass non-stabilizers)
-    # --- WITHIN-POSITION pairwise-difference aux (egnn.losses.within_position_pair_loss): matches the
-    # predicted E[ΔΔG] DIFFERENCE between measured AAs at each residue to the FoldX difference (Huber).
-    # Teaches the within-position 20-AA ranking (= the eval metric) on FoldX's dense saturation grid.
-    # distribution mode only; composes with distribution_ce (main) + stab_rank aux.
-    wpp_weight: float = 0.0             # 0 = off; λ scaling the within-position pairwise-difference term
-    wpp_beta: float = 1.0              # Huber (smooth-L1) transition point (kcal/mol)
-    # --- ddgsrc single-mut fine-tune (train_source=dms+ddgsrc): DB augmented SINGLES. ddg-kind cells ->
-    # distogram-CE (mask); ranking-kind cells -> within-complex RankNet on expected ΔΔG (rank_mask).
-    ddgsrc_rank_weight: float = 1.0     # λ scaling the within-complex ranking term (ranking-kind cells)
-    ddgsrc_rank_tau: float = 1.0        # RankNet temperature
-    ddgsrc_rank_gap: float = 0.25       # min |Δy| for a pair to count (drops near-ties / censored)
-    ddgsrc_rank_gap_cap: float = 2.0    # per-pair weight = min(|Δy|, gap_cap)
-    ddgsrc_rank_nonbinder_cap: int = 128  # subsample non-binders per complex before pairing
-    ddgsrc_rank_min_variants: int = 2   # skip complexes with < this many ranking cells
-    foldx_replay_frac: float = 0.0      # optional FoldX replay fraction (anti-forgetting); 0 = off
-    stab_subsample_thresh: float = -0.85
-    # --- auxiliary LISTWISE (ListMLE) ranking loss: per-complex ΔΔG-order learning. Counters the
-    # absolute-fit Huber/CE loss mis-ranking the rare STABILIZING tail. Requires a continuous-ΔΔG
-    # label_mode (reg or distribution). Each step, per complex, samples ranking_n_lists short lists:
-    # a random stabilizing ANCHOR then a random >=ranking_gap upward walk; ListMLE on each. The aux
-    # term is added (weighted) to the training loss in EVERY step path (standard/L2RW/MW-Net/SGN).
-    ranking_loss_weight: float = 0.0    # 0 = off; >0 enables and scales the aux ranking term
-    ranking_anchor_thresh: float = -0.5 # anchor = random cell with ΔΔG < this (the stabilizer)
-    ranking_anchor_fallback: float = 0.0  # if no cell < anchor_thresh, anchor from ΔΔG < this; else skip complex
-    ranking_gap: float = 0.5            # min ΔΔG spacing between consecutive list items (so all >= gap apart)
-    ranking_list_size: int = 5          # target list length (anchor + up to size-1 more)
-    ranking_min_list: int = 2           # skip a list shorter than this (a lone anchor cannot be ranked)
-    ranking_n_lists: int = 10           # lists sampled per complex per step (re-drawn each step)
-    # ranking loss FAMILY + MAIN-loss mode. type=listnet -> full-list intra-complex ListNet (top-1
-    # Plackett-Luce CE over ALL of a complex's labelled cells; tau_true<1 = top-heavy). type=listmle
-    # -> the short anchored ListMLE above. ranking_main_ratio>0 makes the ranking loss the MAIN loss:
-    # the mean-loss (distribution_ce) becomes an auxiliary whose weight is RECOMPUTED every step from
-    # the two losses' detached magnitudes so the ACTUAL contributed values are ranking:CE = ratio:1
-    # (not a fixed weight). Standard step only (no metalearn/sgn/dg_head).
-    ranking_loss_type: str = "listmle"  # {"listmle","listnet"}
-    listnet_tau_pred: float = 1.0       # ListNet temperature on predicted scores (-E[ΔΔG])
-    listnet_tau_true: float = 1.0       # ListNet temperature on the label target softmax(-ΔΔG); <1 = top-heavy
-    ranking_main_ratio: float = 0.0     # 0 = ranking is auxiliary (additive weight). >0 = ranking is MAIN;
-                                        # distribution_ce dynamically rescaled so value(ranking):value(CE)=ratio:1
-    ranking_ce_free: bool = False       # True -> ListNet is the SOLE training loss (NO CE at all);
-                                        # works in the standard step (mean ListNet) AND under L2RW metalearn
-                                        # (per-complex ListNet base + ListNet DMS meta-val). Overrides ratio.
-    # --- SGN (Shifted Gaussian Noise) robust regression on noisy FoldX labels (ICLR'24) ---
-    # Master switch; mutually exclusive with use_metalearn (both are reweighting algorithms).
-    # Requires reg label_mode + model.use_sgn_head. heteroscedastic NLL (reweighting) + EMA
-    # label correction (shift target toward an EMA network's prediction). Eval uses the EMA net.
-    use_sgn: bool = False
-    sgn_ema_decay: float = 0.999        # EMA weight-averaging decay for the teacher/label net
-    sgn_alpha: float = 0.99             # label-shift schedule: t' = α^e·t + (1-α^e)·μ_EMA
-                                        # (e=epoch; α=1 -> no correction = heteroscedastic-only)
-    sgn_logvar_min: float = -7.0        # clamp on predicted log-variance (stability)
-    sgn_logvar_max: float = 7.0
     gamma: float = 2.0
     alpha: bool = True                  # inverse-freq class weights
     alpha_power: float = 1.0
@@ -1029,7 +920,6 @@ class TrainCfg:
                                         # fixed-epoch per-epoch OOF analysis; large -- clean up after)
     num_workers: int = 4
     seed: int = 0
-    max_graphs: int = 0
     init_ckpt: str = ""                 # path to a best.pt: load model_state before training
                                         # (fine-tune); "" = train from scratch
     init_ckpt_partial: bool = False     # True -> load init_ckpt by NAME (strict=False) and SKIP the
@@ -1037,40 +927,17 @@ class TrainCfg:
                                         # an extra node-feature projection) can warm-start its shared EGNN
                                         # from a pretrain that lacks it (new params keep their init).
                                         # For adding a feature axis.
-    # --- decoupled phase-2 (Kang et al. 2020 cRT/LWS): freeze the phase-1 representation, retrain
-    #     only the classifier (final head Linear, cRT) or only model.lws scale (LWS) with a
-    #     class-balanced bin loss, to re-surface the rare stabilizing tail without moving bulk. ---
-    freeze_encoder: bool = False        # True -> freeze all params except the final head Linear
-                                        # (cRT) or model.lws_scale (when model.lws); needs init_ckpt
-    classbalance_beta: float = 0.0      # >0 -> per-ΔΔG-bin class-balanced alpha (Cui et al. 2019,
-                                        # effective number (1-β^n)/(1-β)) for distribution_ce; 0 = off
     # --- meta-learning example reweighting (Ren et al. 2018) ---
     use_metalearn: bool = True          # DEFAULT = L2RW meta-learning (reweight FoldX train by DMS-val
-                                        # loss). SGN (use_sgn) and plain are opt-in; set false to disable.
-    teacher_mixture: bool = False       # replace the stochastic 4-mix SWITCHING with ONE combined label:
-                                        # each cell's target = MEAN over the 4 teachers' soft-bin distograms
-                                        # (E_t[CE(p,softbin(y_t))] = CE(p, mean_t softbin(y_t)), i.e. the
-                                        # de-randomised switching target). Reuses the crowd teacher loading
-                                        # (y_multi); trains via masked_distribution_ce_target. Requires
-                                        # label_source=foldx+baddg+promptddg+p1pred + label_mode=distribution
-                                        # + use_metalearn=false + model.use_crowd_layer=false.
-    mixture_align: bool = True          # teacher_mixture: scale-align each teacher (z-score -> FoldX moments,
-                                        # teacher_align_moments.json) before soft-binning (else raw). Aligned
-                                        # = fair equal-weight combine; raw = faithful de-randomisation.
+                                        # loss).
     meta_lr: float = 1e-3               # virtual SGD step size alpha (~ train.lr)
     meta_val_batch: int = 0             # 0 = full DMS set every step; >0 = sample K complexes
     meta_val_source: str = "dms"        # {"dms","skempi","dms+skempi"} reweighting target;
                                         # dms+skempi = DMS meta folds UNION SKEMPI pool (leak-free)
-    meta_val_skempi_abag: bool = False  # for meta_val_source in {skempi, dms+skempi}: True -> AB/AG-only
-                                        # leak-free pool (metaval_abag_labels.json); False -> full pool (all PPI types)
     meta_val_cap: int = 10              # (skempi) per-complex per-step round-robin cap K (balanced cells)
     meta_val_balance: bool = True       # (skempi) class-balance the meta-val via BalancedCellSampler
                                         # (per-complex rarest-class-first, cap K). False = FULL meta-val
                                         # mask every step (no class-imbalance handling; destab-heavy).
-    meta_val_stab_balance: bool = False # per-complex stab-balanced meta-val mask: keep ALL stabilizer
-                                        # cells (ΔΔG<0) + a FRESH equal-count random destab subset each
-                                        # step (StabBalancedSampler). Counters val imbalance by SUBSAMPLING
-                                        # the majority; auto-disables meta_val_alpha (no double balancing).
     meta_val_alpha: bool = True         # apply the (FoldX inverse-freq) class alpha to the META-VAL loss
                                         # too. False -> unweighted meta-val (avoid double stab over-emphasis
                                         # when the meta-val is already class-balanced, e.g. skempi)
@@ -1079,63 +946,10 @@ class TrainCfg:
                                         # one weight per (residue,target-AA) cell) -- the effective
                                         # default. "entry" avoids the Ren2018 all-zero collapse that
                                         # the few-units-per-batch "complex" granularity risks.
-    meta_holdout_n: int = 0             # >0: hold out K random DMS complexes as a leak-free test
-    meta_n_folds: int = 0               # >0: K-fold CV over DMS complexes (overrides meta_holdout_n)
-    meta_fold: int = 0                  # which fold index is the TEST set (0..meta_n_folds-1)
     meta_weight_mode: str = "l2rw"      # {"l2rw"=clamp(>=0)+L1 (Ren2018), "softmax"=soft, no hard 0s}
     meta_temp: float = 1.0              # softmax temperature on standardized -grad_eps (higher=softer)
-    meta_method: str = "l2rw"           # {"l2rw"(Ren 2018), "mwnet"(Shu 2019 Meta-Weight-Net),
+    meta_method: str = "l2rw"           # Ren et al. 2018 learning-to-reweight (the only method left)
                                         #  "ieg"(Zhang 2020, re-weight + re-label; see below)}
-    meta_wnet_hidden: int = 100         # MW-Net hidden units (1-layer MLP)
-    meta_wnet_lr: float = 1e-3          # MW-Net (Theta) optimizer lr (beta)
-    # --- IEG (Zhang et al. CVPR 2020, "Distilling Effective Supervision from Severe Label Noise"):
-    # meta re-WEIGHT (omega) + meta re-LABEL (lambda) on the distribution head. Augmentation-consistency
-    # pseudo-labels g(x) let noisy 4-mix cells be RE-LABELED (kept, corrected toward the DMS+SKEMPI probe)
-    # instead of only zero-weighted -- targets the L2RW strong-stab-tail collapse. meta_method="ieg";
-    # requires label_mode=distribution + a DMS meta-val. See metalearn.ieg_step. ---
-    ieg_aug_coord_sigma: float = 0.3    # Angstrom std of CA-coordinate (pos) Gaussian jitter per aug view
-    ieg_n_aug: int = 2                  # K augmentation views for pseudo-label g(x) + KL consistency
-    ieg_temp: float = 0.5               # temperature sharpening of g(x) (1.0 = off)
-    ieg_consistency_weight: float = 1.0 # k: weight of the KL augmentation-consistency loss
-    ieg_lambda_init: float = 0.9        # lambda0: re-label init (0.9 = lean to original 4-mix label)
-    ieg_relabel_unit: str = "entry"     # lambda granularity {"entry"(per (residue,AA) cell),"node","complex"}
-    ieg_warmup_epochs: int = 5          # epochs of standard (no-meta) distribution-CE before IEG kicks in
-    # v2 (eq.9) protein-safe MANIFOLD mixup: interpolate EGNN node embeddings h (NOT raw coords/seq --
-    # avoids structure distortion), pooled probe(clean)+train, convex-combo-of-losses CE. Added to the
-    # ieg_step loss as w_mix*L_mix. See metalearn.ieg_step / plan section 7.
-    ieg_use_mixup: bool = False         # enable v2 manifold mixup (off = v1)
-    ieg_mixup_alpha: float = 0.2        # Beta(alpha,alpha) mixing coefficient (PDF: 0.2-0.4)
-    ieg_mixup_weight: float = 1.0       # w_mix: weight of the manifold-mixup loss term
-    ieg_mixup_probe_k: int = 4          # # probe complexes sampled/step to pool with train (0 = train-only)
-    # --- per-step reference-shift AUGMENTATION of the DMS meta-val (metaval_refshift.py) ---
-    # Each step, re-reference <=cap residues/CDR (>=4.5A apart, widest mutant-ddG spread, band-feasible)
-    # to a fresh new "WT" drawn from {measured non-WT mutant : mult*KD_wt < KD < kd_max} with
-    # P prop. exp(BLOSUM62(WT,ref)/temp); all that residue's ddGs shift by -ddG(ref). Re-drawn per step
-    # -> the L2RW meta target is a diverse, stabilizer-enriched DMS distribution. meta_val_source=dms only.
-    metaval_refshift: bool = False      # enable per-step DMS meta-val reference-shift
-    metaval_refshift_spec: str = ""     # spec JSON path; "" -> build from mult/cap (cached)
-    metaval_refshift_mult: float = 5.0  # reference KD lower bound = mult * WT KD
-    metaval_refshift_kdmax: float = 1000.0   # reference KD upper bound (nM)
-    metaval_refshift_cap: int = 2       # max re-referenced residues per CDR
-    metaval_refshift_temp: float = 1.0  # BLOSUM sampling temperature (T->0 conservative, T->inf uniform)
-    # --- ALSO reference-shift the FoldX TRAIN batch each step (TrainRefShiftSampler). No KD, so the
-    # ref is drawn from each selected antibody residue's TOP-train_refshift_top_frac highest-ddG point
-    # mutations, BLOSUM-weighted (temp=metaval_refshift_temp). Selection = build_train_shift_spec.py
-    # (antibody-side residues, >=4.5A apart, cap 6 paired/scFv, 3 nanobody). Consistent input+label. ---
-    train_refshift: bool = False        # enable per-step reference-shift of the FoldX train batch
-    train_refshift_spec: str = ""       # spec JSON; "" -> C.CACHE_DIR/"train_shift_spec.json"
-    train_refshift_top_frac: float = 0.3  # ref drawn from the top-frac highest-ddG mutations
-    # --- graph-level dG head: SCALAR score trained by margin ranking (model.use_dg_head) ---
-    dg_loss_weight: float = 1.0         # weight of the dG ranking pass (relative to ddG; LR-scaled)
-    dg_margin: float = 1.0              # MarginRankingLoss margin (score-scale)
-    dg_pair_min_fold: float = 10.0      # only pair samples >= this fold-difference in affinity (Kd)
-    dg_intra_per_cluster: int = 10      # >0: also add intra-antigen-cluster pairs, <=K per antigen cluster (K=10 ~ 1:1 intra:inter on train); 0 = inter only
-    dg_batch_pairs: int = 32            # pairs per dG-ranking batch (2x graphs)
-    dg_match_rounds: int = 4            # re-draw rounds: pick 1 rep / (ab,ag) group, match, retry leftovers
-    dg_max_pairs: int = 0               # >0: cap training pairs per epoch (speed)
-    # --- CDR-90% cluster epoch sampling (de-bias antibody-family over-representation) ---
-    cluster_sample: bool = False        # reg only: each epoch draw 1 random member per CDR-90% cluster
-    cluster_tsv: str = ""               # cluster TSV (complex_id->cluster_rep); "" -> C.CDR_CLUSTER90_FOLDX
     # --- antigen-cluster grouped K-fold CV (held-out test by antigen 40% seq-id) ---
     cv_folds: int = 0                   # >0: group DMS (ddG) and affinity (dG) eval sets into K antigen-clustered folds (0 = legacy no-holdout / random meta CV)
     cv_fold: int = 0                    # which fold index is the held-out TEST set (0..cv_folds-1)
@@ -1147,11 +961,6 @@ class TrainCfg:
                                         # (meta_cids) and the train_source=dms finetune set
                                         # (train_cids). Requires cv_folds>0; a held-out cluster in the
                                         # list, an unknown id, or an empty result raises.
-    select_skempi: bool = False         # >best checkpoint by pooled Spearman on the leak-free
-                                        # SKEMPI AB/AG eval set (bench/skempi/rows.csv) instead of
-                                        # the DMS metric. Use with cv_folds=0 + meta_val_source=dms
-                                        # (all DMS single-point in the meta loop) to train an
-                                        # esm_reg dedicated to the SKEMPI benchmark.
 
 
 @dataclass
@@ -1177,28 +986,18 @@ class Config:
 
 _ENUMS = {
     "data.mutation_mode": {"ala", "all"},
-    "data.train_source": {"foldx", "skempi", "dms", "dms+skempi", "dms+ddgsrc", "ddgsrc"},
-    "data.ddgsrc_interactions": {"all", "abag_tcr"},
-    "data.label_mode": {"ord3", "ord3dms", "reg", "distribution"},
+    "data.train_source": {"foldx", "skempi", "dms", "dms+skempi"},
+    "data.label_mode": {"distribution"},
     "data.bin_scheme": {"uniform", "nu24", "nu15"},
-    "data.label_source": {"foldx", "baddg", "promptddg", "modelpred", "modelpred_self",
-                          "selfdistill", "foldx+gp",
-                          "foldx+baddg", "foldx+baddg+promptddg",
-                          "foldx+baddg+promptddg+p1pred", "foldx+baddg+promptddg+p1pred+rde",
-                          "foldx+proteinmpnn+bacycle", "foldx+gp+proteinmpnn+bacycle",
-                          "mean", "gls"},
-    "train.loss": {"emd", "focal", "huber", "distribution_ce", "distribution_emd"},
-    "train.ranking_loss_type": {"listmle", "listnet"},
+    "data.label_source": {"foldx", "foldx+gp"},
+    "train.loss": {"distribution_ce", "distribution_emd"},
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "auroc_stab", "mean_auroc",
                             "spearman", "enrich"},
     "train.meta_weight_unit": {"complex", "entry"},
     "train.meta_val_source": {"dms", "skempi", "dms+skempi"},
     "train.meta_weight_mode": {"l2rw", "softmax"},
-    "train.meta_method": {"l2rw", "mwnet", "ieg"},
-    "train.ieg_relabel_unit": {"entry", "node", "complex"},
+    "train.meta_method": {"l2rw"},
     "train.select_on": {"val", "test"},
-    "model.crowd_transform": {"S", "B", "SB"},
-    "model.dg_pool": {"attn", "sum", "mean"},
     "eval.split": {"val", "test", "both"},
     "wandb.mode": {"online", "offline", "disabled"},
 }

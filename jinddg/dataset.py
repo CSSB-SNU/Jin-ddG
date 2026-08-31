@@ -18,41 +18,6 @@ from jinddg import config as C
 import jinddg.data_prep.ddg_sources as D    # src_*_path: route IF/mpnn to the ddg_sources namespace
 
 
-def attach_torsion(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
-    """Merge per-node torsion-angle features (build_torsion_node_feats.py) into a
-    residue-graph dict IN PLACE as `tors_feat[N, 14]` (sin/cos of phi/psi/omega/chi1..chi4),
-    aligned to node order."""
-    p = C.torsion_node_dms_path(cid) if dms else C.torsion_node_path(cid)
-    if not p.exists():
-        if required:
-            raise FileNotFoundError(
-                f"torsion node features missing for {cid} (dms={dms}): {p}; "
-                f"run data_prep/build_torsion_node_feats.py")
-        return d
-    a = torch.load(p, map_location="cpu", weights_only=False)
-    assert int(a["tors_feat"].shape[0]) == int(d["num_nodes"]), (
-        f"{cid}: torsion feat rows {a['tors_feat'].shape[0]} != num_nodes {d['num_nodes']} "
-        f"(dms={dms})")
-    d["tors_feat"] = a["tors_feat"]
-    return d
-
-
-def attach_bpf(d: dict, cid: str, dms: bool, required: bool = False) -> dict:
-    """Merge per-node BIOPHYSICAL features (build_bpf_node_feats.py) into a residue-graph dict
-    IN PLACE as `bpf_feat[N, 16]` (SASA/contacts/SSE/packing/physchem, fixed channel order =
-    config.BPF_CHANNELS), aligned to node order. The model slices the active columns per bpf_groups."""
-    p = C.bpf_node_dms_path(cid) if dms else C.bpf_node_path(cid)
-    if not p.exists():
-        if required:
-            raise FileNotFoundError(
-                f"bpf node features missing for {cid} (dms={dms}): {p}; "
-                f"run data_prep/build_bpf_node_feats.py")
-        return d
-    a = torch.load(p, map_location="cpu", weights_only=False)
-    assert int(a["bpf_feat"].shape[0]) == int(d["num_nodes"]), (
-        f"{cid}: bpf feat rows {a['bpf_feat'].shape[0]} != num_nodes {d['num_nodes']} (dms={dms})")
-    d["bpf_feat"] = a["bpf_feat"]
-    return d
 
 
 def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False, path=None) -> dict:
@@ -155,12 +120,10 @@ def _sat_reg_map() -> dict:
 class GraphDataset(Dataset):
     def __init__(self, cids: list[str], cache_dir: Path = C.GRAPH_CACHE,
                  source_map: "dict | None" = None,
-                 with_torsion: bool = False, with_bpf: bool = False, source: str = "foldx",
+                 source: str = "foldx",
                  reg_target: bool = False, with_mpnn: bool = False,
                  with_if: bool = False, if_unbound: bool = False,
                  cache_map: "dict | None" = None,
-                 mix_cache: "Path | None" = None, mix_prob: float = 0.0, mix_seed: int = 0,
-                 mix_caches: "list | None" = None, crowd_teachers: "list | None" = None,
                  src_route_map: "dict | None" = None):
         # cache_map (cid -> graph dir) overrides the single cache_dir, so a UNION of graph
         # sources (e.g. SAbDab graphs_reg + general_protein graphs_reg) can be loaded; cids are
@@ -174,38 +137,7 @@ class GraphDataset(Dataset):
         else:
             self.paths = [cache_dir / f"{c}.pt" for c in cids]
             self.paths = [p for p in self.paths if p.exists()]
-        # foldx+baddg: alternate label cache (structurally identical, y/mask differ). When _mixing,
-        # __getitem__ picks BA-DDG vs FoldX per (mix_seed, epoch, cid) deterministically (worker-safe).
-        self.mix_cache = mix_cache
-        self.mix_prob = float(mix_prob)
-        self.mix_seed = int(mix_seed)
-        self.epoch = 0
-        self._mixing = False              # gate: only the TRAIN pass mixes; eval pass stays FoldX
-        self.mix_avail: dict[str, bool] = {}
-        if mix_cache is not None and self.mix_prob > 0.0:
-            self.mix_avail = {p.stem: (mix_cache / f"{p.stem}.pt").exists() for p in self.paths}
-        # multi-source UNIFORM mix (label_source=foldx+baddg+promptddg): per (epoch,cid) pick
-        # uniformly among [base FoldX] + each available alt pseudo-label cache. Availability is
-        # precomputed ONCE here (not per __getitem__) to avoid per-step filesystem stat storms.
-        self.mix_caches = mix_caches
-        self.mix_avail_multi: dict[str, list] = {}
-        if mix_caches:
-            for p in self.paths:
-                cid = p.stem
-                av = [p] + [mc / f"{cid}.pt" for mc in mix_caches if (mc / f"{cid}.pt").exists()]
-                self.mix_avail_multi[cid] = av
-        # crowd layer: ordered list of teacher cache dirs [base(FoldX), baddg, promptddg, p1pred].
-        # When _mixing, __getitem__ loads ALL available teachers' y/mask (stacked [N,K,20]) instead
-        # of switching to ONE -- every teacher supervises every cell (via the per-teacher affine).
-        # Availability precomputed ONCE (file existence per teacher per cid) to avoid per-step stats.
-        self.crowd_teachers = crowd_teachers
-        self.crowd_avail: dict[str, list] = {}
-        if crowd_teachers:
-            for p in self.paths:
-                cid = p.stem
-                self.crowd_avail[cid] = [(cd / f"{cid}.pt").exists() for cd in crowd_teachers]
-        self.with_torsion = with_torsion
-        self.with_bpf = with_bpf        # per-node biophysical features (EGNN.bpf_proj)
+        self._mixing = False              # retained: callers still set it; no alt label cache exists
         self.source_map = source_map
         self.with_mpnn = with_mpnn      # ProteinMPNN-encoder backbone: attach full-complex struct
         self.with_if = with_if          # ProteinMPNN inverse-folding log-prob node feature
@@ -220,23 +152,9 @@ class GraphDataset(Dataset):
     def set_epoch(self, e: int) -> None:
         self.epoch = int(e)
 
-    def _coin(self, cid: str) -> float:
-        # deterministic, process/worker-independent (zlib.crc32 + random.Random(int) are NOT
-        # affected by PYTHONHASHSEED, unlike builtin hash); re-draws per (mix_seed, epoch, cid).
-        key = f"{self.mix_seed}|{self.epoch}|{cid}".encode("utf-8")
-        return random.Random(zlib.crc32(key)).random()
 
     def __getitem__(self, i: int) -> dict:
         path = self.paths[i]
-        if self._mixing and self.mix_caches:
-            cid = path.stem                        # foldx+baddg+promptddg: per-epoch per-cid UNIFORM pick
-            av = self.mix_avail_multi.get(cid)     # [base] + available alt caches (>=1)
-            if av and len(av) > 1:
-                path = av[min(int(self._coin(cid) * len(av)), len(av) - 1)]
-        elif self._mixing and self.mix_cache is not None and self.mix_prob > 0.0:
-            cid = path.stem                        # foldx+baddg: per-epoch per-cid label-source coin
-            if self.mix_avail.get(cid, False) and self._coin(cid) < self.mix_prob:
-                path = self.mix_cache / f"{cid}.pt"   # use BA-DDG labels (same structure, y/mask differ)
         d = torch.load(path, map_location="cpu", weights_only=False)
         if self.reg_target:             # swap class y -> continuous FoldX ΔΔG (same mask/nodes)
             n, T = int(d["num_nodes"]), C.N_TARGETS
@@ -252,25 +170,6 @@ class GraphDataset(Dataset):
                         else:
                             m[r, aa] = 0.0        # measured class entry but no raw ddG -> mask
             d = dict(d); d["y"] = yc; d["mask"] = m
-        if self._mixing and self.crowd_teachers:
-            # crowd layer: stack ALL available teachers' (y, mask) -> [N,K,20]; missing teacher -> mask 0.
-            # Masks are bit-identical across teachers (verified), so mask_multi[:,k] = that teacher's mask
-            # if its file exists else all-zero (no gradient). Loaded only in the train pass (_mixing).
-            n, T = int(d["num_nodes"]), C.N_TARGETS
-            av = self.crowd_avail.get(d["cid"], [])
-            K = len(self.crowd_teachers)
-            ym = torch.zeros((n, K, T), dtype=torch.float32)
-            mm = torch.zeros((n, K, T), dtype=torch.float32)
-            for k, cd in enumerate(self.crowd_teachers):
-                if k < len(av) and av[k]:
-                    g = torch.load(cd / f"{d['cid']}.pt", map_location="cpu", weights_only=False)
-                    ym[:, k, :] = g["y"].float()
-                    mm[:, k, :] = g["mask"].float()
-            d = dict(d); d["y_multi"] = ym; d["mask_multi"] = mm
-        if self.with_torsion:
-            attach_torsion(d, d["cid"], dms=False, required=True)
-        if self.with_bpf:
-            attach_bpf(d, d["cid"], dms=False, required=True)
         route = self.src_route_map.get(d["cid"]) if self.src_route_map else None
         if self.with_mpnn:
             mp = D.src_mpnn_path(d["cid"]) if route == "ddgsrc" else None
@@ -287,8 +186,6 @@ class GraphDataset(Dataset):
 def collate(items: list[dict]) -> dict:
     aa, side, pos, y, mask, batch = [], [], [], [], [], []
     eis, eas, cids = [], [], []
-    has_torsion = len(items) > 0 and all("tors_feat" in d for d in items)
-    has_bpf = len(items) > 0 and all("bpf_feat" in d for d in items)
     has_mpnn = len(items) > 0 and all("mpnn_X" in d for d in items)
     has_if = len(items) > 0 and all("if_bound" in d for d in items)
     has_if_unbound = has_if and all("if_unbound" in d for d in items)
@@ -296,8 +193,6 @@ def collate(items: list[dict]) -> dict:
     has_rank = len(items) > 0 and any("rank_mask" in d for d in items)  # ddgsrc within-complex ranking cells
     y_multi, mask_multi = [], []
     rmask, bind = [], []
-    tors = []
-    bpf = []
     if_b, if_u = [], []
     # ProteinMPNN encoder inputs stay PER-GRAPH lists (kNN is intra-structure; node_to_full
     # indexes into each graph's OWN full structure, so no flat offsetting). The model loops
@@ -313,10 +208,6 @@ def collate(items: list[dict]) -> dict:
         eas.append(d["edge_attr"])
         batch.append(torch.full((n,), k, dtype=torch.long))
         cids.append(d["cid"])
-        if has_torsion:
-            tors.append(d["tors_feat"])
-        if has_bpf:
-            bpf.append(d["bpf_feat"])
         if has_if:
             if_b.append(d["if_bound"])
             if has_if_unbound:
@@ -351,12 +242,6 @@ def collate(items: list[dict]) -> dict:
     if has_rank:                                     # ddgsrc: within-complex ranking cells + binding [Ntot,20]
         out["rank_mask"] = torch.cat(rmask, dim=0).float()
         out["binding"] = torch.cat(bind, dim=0).float()
-    if has_torsion:
-        out["tors_feat"] = (torch.cat(tors).float() if tors
-                            else torch.zeros((0, C.TORSION_DIM), dtype=torch.float32))
-    if has_bpf:
-        out["bpf_feat"] = (torch.cat(bpf).float() if bpf
-                           else torch.zeros((0, C.BPF_DIM), dtype=torch.float32))
     if has_if:
         out["if_bound"] = (torch.cat(if_b).float() if if_b
                            else torch.zeros((0, 20), dtype=torch.float32))
@@ -374,7 +259,7 @@ def collate(items: list[dict]) -> dict:
 
 _TENSOR_KEYS = ("aa_idx", "side", "pos", "y", "mask", "edge_index",
                 "edge_attr", "batch",
-                "tors_feat", "bpf_feat", "if_bound", "if_unbound", "y_multi", "mask_multi",
+"if_bound", "if_unbound", "y_multi", "mask_multi",
                 "rank_mask", "binding")
 # ProteinMPNN encoder inputs are PER-GRAPH lists of tensors (see collate) -> moved element-wise.
 _LIST_TENSOR_KEYS = ("mpnn_X", "mpnn_residue_idx", "mpnn_chain_enc", "mpnn_mask",
@@ -407,8 +292,6 @@ def mode_mask(mask: torch.Tensor, mode: str = "all") -> torch.Tensor:
 def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
                         mode: str = "all", n_targets: int = C.N_TARGETS,
                         verbose: bool = True,
-                        with_torsion: bool = False,
-                        with_bpf: bool = False,
                         with_mpnn: bool = False, with_if: bool = False, if_unbound: bool = False,
                         source: str = "dms", reg: bool = False) -> list[dict]:
     """Build DMS-validation graph items whose y/mask carry the DMS-derived labels (so the
@@ -456,10 +339,6 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
         item = dict(d)                 # shallow copy; replace supervision only
         item["y"] = y_dms
         item["mask"] = mask_dms
-        if with_torsion:               # torsion feats needed by EGNN(use_torsion)
-            attach_torsion(item, cid, dms=not skempi, required=True)
-        if with_bpf:                   # biophysical feats needed by EGNN(use_bpf)
-            attach_bpf(item, cid, dms=not skempi, required=True)
         if with_mpnn:                  # full-complex struct (the eps head still asks for it)
             attach_mpnn(item, cid, dms=not skempi, required=True)
         if with_if:                    # IF log-probs needed by EGNN(use_if)

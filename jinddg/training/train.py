@@ -29,25 +29,17 @@ from scipy.stats import spearmanr
 from sklearn.metrics import f1_score
 from torch import nn
 from torch.nn.utils import clip_grad_norm_
-from torch.utils.data import DataLoader, Sampler
+from torch.utils.data import DataLoader
 
 from jinddg import config as C
 from jinddg.dataset import (GraphDataset, build_dms_val_items, class_counts, collate,
                      mode_mask, to_device)
-from jinddg.egnn.model import strip_removed_kwargs
-from jinddg.egnn import (build_model, masked_emd_loss, masked_focal_loss, masked_huber_loss,
-                  masked_distribution_ce_loss, masked_distribution_ce_soft,
-                  masked_distribution_emd_loss,
-                  expected_ddg_from_logits, masked_sgn_nll_loss,
-                  listwise_ranking_loss, listnet_ranking_loss, listnet_ranking_loss_per_complex,
-                  masked_stab_rank_loss, masked_within_complex_rank_loss,
-                  within_position_pair_loss)
-from jinddg.egnn.losses import (inverse_freq_alpha, effective_number_alpha,
-                         soft_bin_target, masked_distribution_ce_target)
+from jinddg.egnn import (build_model, masked_distribution_ce_loss,
+                  masked_distribution_emd_loss, expected_ddg_from_logits,
+                  masked_stab_rank_loss, masked_within_complex_rank_loss)
+from jinddg.egnn.losses import inverse_freq_alpha
 from jinddg.evaluation.eval_dms import evaluate, load_dms_labels, print_metrics
-from jinddg.training.metalearn import (BalancedCellSampler, StabBalancedSampler, MetaWeightNet,
-                       mwnet_step, reweight_step, ieg_step)
-from jinddg.training.metaval_refshift import RefShiftSampler, TrainRefShiftSampler, load_or_build_spec
+from jinddg.training.metalearn import BalancedCellSampler, reweight_step
 
 GRAD_CLIP_NORM = 5.0   # max grad-norm for clip_grad_norm_, shared by every optimizer-step path
 
@@ -55,69 +47,6 @@ GRAD_CLIP_NORM = 5.0   # max grad-norm for clip_grad_norm_, shared by every opti
 def set_seed(s: int) -> None:
     torch.manual_seed(s)
     np.random.seed(s)
-
-
-class ClusterEpochSampler(Sampler):
-    """CDR-90% cluster epoch sampling: each __iter__ (== each epoch) draws ONE random
-    member index per cluster, then shuffles them. Re-randomized per epoch via set_epoch
-    so over-represented antibody families contribute exactly one graph per epoch (and
-    rotate members across epochs). clusters: list[list[int]] of dataset indices."""
-
-    def __init__(self, clusters: list[list[int]], seed: int = 0):
-        self.clusters = clusters
-        self.seed = int(seed)
-        self.epoch = 0
-
-    def set_epoch(self, e: int) -> None:
-        self.epoch = int(e)
-
-    def __len__(self) -> int:
-        return len(self.clusters)
-
-    def __iter__(self):
-        rng = np.random.default_rng(self.seed * 1_000_003 + self.epoch)
-        idx = [int(rng.choice(m)) for m in self.clusters]
-        rng.shuffle(idx)
-        return iter(idx)
-
-
-def stab_subsample_mask(y, mask, batch, target_p: float, thresh: float, rng) -> "torch.Tensor":
-    """Per-COMPLEX stab subsampling. Within each graph (batch id), keep ALL strongly-stabilizing
-    labeled cells (y < thresh); if their fraction of the graph's labeled cells is below target_p,
-    randomly DROP (mask out) non-stab labeled cells until stab cells reach target_p. If a graph is
-    already at/above target_p (or has 0 stab / 0 non-stab cells) it is left untouched. y,mask are
-    [N,20]; batch is [N]; rng is a numpy Generator (re-seeded per epoch -> different drop each epoch).
-    Returns a new mask (same shape/dtype); cells with mask>0 are the retained labels."""
-    m = mask.bool()
-    node_idx, aa_idx = torch.nonzero(m, as_tuple=True)
-    if node_idx.numel() == 0:
-        return mask
-    ni = node_idx.detach().cpu().numpy()
-    ai = aa_idx.detach().cpu().numpy()
-    yv = y[node_idx, aa_idx].detach().cpu().numpy()
-    g = batch.detach().cpu().numpy()[ni]                 # graph id per labeled cell
-    is_stab = yv < thresh
-    drop_n, drop_a = [], []
-    for gid in np.unique(g):
-        sel = g == gid
-        S = int(is_stab[sel].sum()); Nn = int(sel.sum()) - S
-        if S == 0 or Nn == 0:
-            continue
-        if S / (S + Nn) >= target_p:                     # already enriched enough
-            continue
-        keep_nonstab = int(np.floor(S * (1.0 - target_p) / target_p))
-        if keep_nonstab >= Nn:
-            continue
-        nonstab_pos = np.where(sel & (~is_stab))[0]      # positions into the labeled-cell arrays
-        drop = rng.choice(nonstab_pos, size=Nn - keep_nonstab, replace=False)
-        drop_n.append(ni[drop]); drop_a.append(ai[drop])
-    if not drop_n:
-        return mask
-    new_m = m.clone()
-    dn = torch.from_numpy(np.concatenate(drop_n)).to(new_m.device)
-    da = torch.from_numpy(np.concatenate(drop_a)).to(new_m.device)
-    new_m[dn, da] = False
-    return new_m.to(mask.dtype)
 
 
 @torch.no_grad()
@@ -295,31 +224,6 @@ def score_complexes(model, cids, device, batch_size) -> dict:
 
 
 @torch.no_grad()
-def dg_rank_eval(model, groups, value, device, rng, *, min_gap, rounds,
-                 batch_size):
-    """Spearman(score, value) over one rep per (ab,ag) group + pairwise ranking accuracy
-    on the matched cross-cluster pairs. `value` maps cid -> affinity value (log10 Kd).
-    Scores ALL complexes in `groups` so any rep that match_pairs re-draws is covered."""
-    if len(groups) < 3:
-        return {"spearman": float("nan"), "rank_acc": float("nan"), "n": len(groups), "n_pairs": 0}
-    all_cids = sorted({c for cids in groups.values() for c in cids})
-    scores = score_complexes(model, all_cids, device, batch_size)
-    reps = {g: cids[int(rng.integers(len(cids)))] for g, cids in groups.items()}
-    xs = [value[reps[g]] for g in reps]
-    ys = [scores[reps[g]] for g in reps]
-    sr = float(spearmanr(xs, ys).correlation)
-    group_ag = {g: g[1] for g in groups}
-
-    def acc(pairs):
-        return (sum(1 for a, b in pairs if (scores[a] - scores[b]) * (value[a] - value[b]) > 0)
-                / len(pairs)) if pairs else float("nan")
-
-    inter = match_pairs(groups, value, min_gap, rounds, rng, group_ag=group_ag)
-    intra = match_intra_pairs(groups, group_ag, value, min_gap, 10 ** 9, rng)  # all intra pairs
-    return {"spearman": sr, "rank_acc": acc(inter), "rank_acc_intra": acc(intra),
-            "n": len(reps), "n_pairs": len(inter), "n_pairs_intra": len(intra)}
-
-
 def dg_ranking_pass(model, pairs, value, device, opt, *, margin, batch_pairs,
                     epoch, weight=1.0):
     """One epoch of margin-ranking on `pairs` (list of (cidA, cidB)). Target sign = the
@@ -415,72 +319,6 @@ def main() -> int:
                                             cfg.model.n_classes) if distribution_mode else (None, None))
     # eval reduce carries centers as a 3rd element so non-uniform bins map to the right ΔΔG.
     dist_lh = (cfg.data.dist_lo, cfg.data.dist_hi, dist_centers) if distribution_mode else None
-    use_sgn = bool(cfg.train.use_sgn)            # SGN robust regression (heteroscedastic NLL + EMA correction)
-    subsample_frac = float(cfg.train.stab_subsample_frac)   # per-complex stab subsampling target (0 = off)
-    subsample_on = subsample_frac > 0.0
-    if subsample_on and not cont_mode:
-        raise ValueError("train.stab_subsample_frac>0 requires a continuous-ΔΔG label_mode (reg or distribution)")
-    if subsample_on:
-        print(f"[train] STAB-SUBSAMPLE ON: per-complex keep ΔΔG<{cfg.train.stab_subsample_thresh} cells, "
-              f"randomly drop non-stab labels to reach >={subsample_frac:.0%} stab (reseed each epoch)",
-              flush=True)
-    # per-complex ranking loss -- needs the continuous ΔΔG (reg/distribution). Two modes:
-    #   ranking_main_ratio>0  -> ranking is the MAIN loss (ListNet), distribution_ce is a
-    #                            dynamically-scaled auxiliary (value ratio ranking:CE = ratio:1).
-    #   else ranking_loss_weight>0 -> the OLD additive auxiliary (weighted, added to the mean loss).
-    ranking_ce_free = bool(cfg.train.ranking_ce_free)
-    ranking_main_on = float(cfg.train.ranking_main_ratio) > 0.0 or ranking_ce_free
-    ranking_on = float(cfg.train.ranking_loss_weight) > 0.0 or ranking_main_on
-    if ranking_on and not cont_mode:
-        raise ValueError("ranking loss requires a continuous-ΔΔG label_mode (reg or distribution)")
-    if ranking_main_on:
-        # ListNet is the MAIN objective. Two flavours: ranking_ce_free (ListNet alone) or
-        # ranking_main_ratio>0 (ListNet MAIN + distribution_ce AUX at dynamic value ratio). Both run
-        # in the standard step AND under L2RW metalearn (per-complex ListNet base + ListNet DMS meta-val;
-        # the CE aux, when present, is added AFTER reweighting and dynamically rescaled to the ratio).
-        if cfg.train.ranking_loss_type != "listnet":
-            raise ValueError("ranking-main (ranking_ce_free / ranking_main_ratio>0) requires "
-                             "train.ranking_loss_type=listnet")
-        if cfg.model.use_sgn_head or cfg.model.use_dg_head:
-            raise ValueError("ranking-main is incompatible with sgn_head / dg_head")
-        if cfg.train.use_metalearn and cfg.train.meta_method != "l2rw":
-            raise ValueError("ranking-main + metalearn is wired for L2RW only (meta_method=l2rw)")
-        if not ranking_ce_free and (not distribution_mode or cfg.train.loss != "distribution_ce"):
-            raise ValueError("ranking_main_ratio>0 (ListNet + CE aux) needs the distribution head "
-                             "(label_mode=distribution, loss=distribution_ce)")
-    # reduce the head output to a scalar predicted ΔΔG [N,T]: distribution -> expected value over bins,
-    # reg -> the single regression channel. (Built once; used by the per-step ranking terms below.)
-    if ranking_on:
-        if distribution_mode:
-            _lo, _hi, _cen = cfg.data.dist_lo, cfg.data.dist_hi, dist_centers
-            pred_ddg_fn = lambda logits: expected_ddg_from_logits(logits, _lo, _hi, centers=_cen)
-        else:  # reg
-            pred_ddg_fn = lambda logits: logits.reshape(logits.shape[0], cfg.model.n_targets)
-        # ListNet closures (built once): mean over complexes (standard step / meta-val) and the
-        # per-complex vector [B] (the L2RW reweighting base). tau/min_list from config.
-        _tp, _tt, _ml = (cfg.train.listnet_tau_pred, cfg.train.listnet_tau_true,
-                         cfg.train.ranking_min_list)
-        listnet_mean_fn = lambda logits, bb, m: listnet_ranking_loss(
-            pred_ddg_fn(logits), bb["y"], m, bb["batch"], tau_pred=_tp, tau_true=_tt, min_list=_ml)
-        listnet_base_fn = lambda logits, bb, m: listnet_ranking_loss_per_complex(
-            pred_ddg_fn(logits), bb["y"], m, bb["batch"], len(bb["cids"]),
-            tau_pred=_tp, tau_true=_tt, min_list=_ml)
-        if ranking_ce_free:
-            _mldesc = ("ON (L2RW: per-complex ListNet base + ListNet DMS meta-val)"
-                       if cfg.train.use_metalearn else "off (mean ListNet)")
-            print(f"[train] RANKING-ONLY (ListNet full-list, NO CE; tau_pred={_tp}, tau_true={_tt}, "
-                  f"min_list={_ml}); metalearn={_mldesc}", flush=True)
-        elif ranking_main_on:
-            _mldesc = ("ON (L2RW: per-complex ListNet base + ListNet DMS meta-val; CE aux added "
-                       "after reweighting)" if cfg.train.use_metalearn else "off")
-            print(f"[train] RANKING IS MAIN (ListNet full-list, tau_pred={_tp}, tau_true={_tt}, "
-                  f"min_list={_ml}) + distribution_ce AUX at dynamic value ratio "
-                  f"ListNet:CE = {cfg.train.ranking_main_ratio}:1; metalearn={_mldesc}", flush=True)
-        else:
-            print(f"[train] AUX RANKING LOSS ON (ListMLE, weight={cfg.train.ranking_loss_weight}): per-complex "
-                  f"{cfg.train.ranking_n_lists} lists/step, anchor ΔΔG<{cfg.train.ranking_anchor_thresh} "
-                  f"(fallback <{cfg.train.ranking_anchor_fallback}), gap>={cfg.train.ranking_gap}, "
-                  f"size<={cfg.train.ranking_list_size} (min {cfg.train.ranking_min_list})", flush=True)
     # STAB-TAIL ranking aux (masked_stab_rank_loss): EF-focused margin term, distribution mode only.
     stab_rank_on = float(cfg.train.stab_rank_weight) > 0.0
     if stab_rank_on:
@@ -491,30 +329,6 @@ def main() -> int:
               f"thresh={cfg.train.stab_rank_thresh}, margin={cfg.train.stab_rank_margin}, "
               f"neg_cap={cfg.train.stab_rank_neg_cap}): per-complex pairwise margin pushing true "
               f"stabilizers' P[ΔΔG<{cfg.train.stab_rank_thresh}] above hard negatives", flush=True)
-    # WITHIN-POSITION pairwise-difference aux (within_position_pair_loss): teaches the 20-AA ordering at
-    # each residue on the dense FoldX saturation grid (= the eval metric). distribution mode only.
-    wpp_on = float(cfg.train.wpp_weight) > 0.0
-    if wpp_on:
-        if not (distribution_mode and dist_centers is not None):
-            raise ValueError("train.wpp_weight>0 requires the distribution head (label_mode=distribution)")
-        print(f"[train] WITHIN-POSITION PAIR LOSS ON (weight={cfg.train.wpp_weight}, "
-              f"beta={cfg.train.wpp_beta}): Huber on predicted-vs-FoldX E[ΔΔG] differences between "
-              f"measured AAs at each residue (dense saturation within-position ranking)", flush=True)
-    # DDGSRC within-complex ranking (ranking-kind DB single cells; train_source in {dms+ddgsrc, ddgsrc}).
-    ddgsrc_rank_on = (train_source in ("dms+ddgsrc", "ddgsrc") and float(cfg.train.ddgsrc_rank_weight) > 0.0)
-    if ddgsrc_rank_on:
-        if not (distribution_mode and dist_centers is not None):
-            raise ValueError("train_source=dms+ddgsrc/ddgsrc ranking needs the distribution head "
-                             "(label_mode=distribution) with bin centers")
-        _dsl, _dsh, _dsc = cfg.data.dist_lo, cfg.data.dist_hi, dist_centers
-        ddgsrc_pred_ddg_fn = lambda logits: expected_ddg_from_logits(logits, _dsl, _dsh, centers=_dsc)
-        print(f"[train] DDGSRC WITHIN-COMPLEX RANK LOSS ON (weight={cfg.train.ddgsrc_rank_weight}, "
-              f"tau={cfg.train.ddgsrc_rank_tau}, gap={cfg.train.ddgsrc_rank_gap}, "
-              f"min_var={cfg.train.ddgsrc_rank_min_variants}): ranking-kind DB cells", flush=True)
-    if dms_thresh_mode and cfg.model.n_classes != 3:
-        raise ValueError("data.label_mode=ord3dms requires model.n_classes=3")
-    if reg_mode and (cfg.model.n_classes != 1 or cfg.train.loss != "huber"):
-        raise ValueError("data.label_mode=reg requires model.n_classes=1 and train.loss=huber")
     if distribution_mode and (cfg.model.n_classes < 2
                               or cfg.train.loss not in ("distribution_ce", "distribution_emd")):
         raise ValueError("data.label_mode=distribution requires model.n_classes>=2 (= #bins) "
@@ -542,13 +356,6 @@ def main() -> int:
                 f"L2RW meta-val probe and the DMS finetune set); got {train_source!r}, whose DMS "
                 f"subset is built in its own branch -- the knob would shrink only part of the "
                 f"experimental data and the run would still exit 0")
-    if use_sgn and not (reg_mode and cfg.model.use_sgn_head and not cfg.train.use_metalearn):
-        raise ValueError("train.use_sgn requires data.label_mode=reg + model.use_sgn_head=true + "
-                         "train.use_metalearn=false (SGN and L2RW reweighting are mutually exclusive)")
-    if cfg.train.use_metalearn and cfg.train.meta_method == "ieg" and not (
-            distribution_mode and cfg.train.loss == "distribution_ce"):
-        raise ValueError("meta_method=ieg (IEG re-weight+re-label) requires the distribution head "
-                         "(data.label_mode=distribution, train.loss=distribution_ce)")
     # ord3dms REUSES the ord3 FoldX train cache (GRAPH_CACHE, kept at -0.85/0.85); only the
     # DMS val labels are re-binned at the DMS scale. reg uses the precomputed
     # continuous-ΔΔG FoldX cache (graphs_reg) so loading is as cheap as the class caches.
@@ -647,8 +454,7 @@ def main() -> int:
         kf = cfg.train.cv_fold % cfg.train.cv_folds
         dms_train_cids = [c for c in all_dms if folds[c] != kf]
         # leak-free SKEMPI: AB/AG-only subset if meta_val_skempi_abag else the full all-PPI pool
-        sk_manifest = (C.SKEMPI_METAVAL_ABAG_MANIFEST if cfg.train.meta_val_skempi_abag
-                       else C.SKEMPI_METAVAL_MANIFEST)
+        sk_manifest = C.SKEMPI_METAVAL_MANIFEST
         sk_train_cids = [ln.strip() for ln in sk_manifest.read_text().splitlines() if ln.strip()]
         sab_cache, gp_cache = C.DMS_REG_GRAPH_CACHE, C.SKEMPI_REG_GRAPH_CACHE
         cache_map = {c: sab_cache for c in dms_train_cids}
@@ -661,7 +467,6 @@ def main() -> int:
         print(f"[train] TRAIN source = DMS+SKEMPI direct real-ΔΔG ({label_mode}, CV "
               f"{cfg.train.cv_folds}-fold, held-out fold {kf} EXCLUDED): {len(dms_train_cids)} "
               f"in-fold DMS + {len(sk_train_cids)} leak-free SKEMPI "
-              f"({'AB/AG' if cfg.train.meta_val_skempi_abag else 'all-PPI'}) = "
               f"{len(train_cids)} graphs", flush=True)
     elif train_source == "dms+ddgsrc":
         # Single-mut fine-tune on REAL ΔΔG: in-fold DMS (mmseqs antigen-cluster CV, held-out fold
@@ -704,14 +509,6 @@ def main() -> int:
         src_route_map.update({c: "ddgsrc" for c in db_train_cids})
         # optional FoldX replay (anti-forgetting): add a fraction of SAbDab FoldX saturation graphs
         fx_sel: list = []
-        if float(cfg.train.foldx_replay_frac) > 0.0 and C.REG_GRAPH_CACHE.exists():
-            fx = sorted(p.stem for p in C.REG_GRAPH_CACHE.glob("*.pt"))
-            k_fx = int(len(fx) * float(cfg.train.foldx_replay_frac))
-            if k_fx:
-                fx_sel = [str(c) for c in np.random.default_rng(cfg.train.seed)
-                          .choice(fx, size=k_fx, replace=False)]
-                cache_map.update({c: C.REG_GRAPH_CACHE for c in fx_sel})
-                src_route_map.update({c: "sabdab" for c in fx_sel})
         train_cids = [c for tup in zip_longest(dms_train_cids, db_train_cids, fx_sel)
                       for c in tup if c]
         train_cache_dir = C.DMS_REG_GRAPH_CACHE     # default; cache_map overrides per cid
@@ -751,14 +548,7 @@ def main() -> int:
         held_names = {C.DMS_TARGET.get(_ab_by_cid.get(c, ""), _ab_by_cid.get(c, c)) for c in held_dms}
         # DB augmented SINGLES, optional interaction filter (variant B = abag_tcr)
         all_db = sorted(p.stem for p in C.DDGSRC_REG_GRAPH_CACHE.glob("*.pt"))
-        want = cfg.data.ddgsrc_interactions
         n_all_db = len(all_db)
-        if want == "abag_tcr":
-            if not C.DDGSRC_INTERACTIONS_JSON.exists():
-                raise FileNotFoundError("data.ddgsrc_interactions=abag_tcr needs "
-                                        f"{C.DDGSRC_INTERACTIONS_JSON} (build_ddgsrc_reg_labels)")
-            inter_map = json.loads(C.DDGSRC_INTERACTIONS_JSON.read_text())
-            all_db = [c for c in all_db if inter_map.get(c) in ("abag", "tcr_pmhc")]
         # drop cids leaking a held-out antigen (iAlign+seqid if built, else mmseqs bootstrap)
         leak_path = (C.IALIGN_DMS_EXCLUDE_JSON if C.IALIGN_DMS_EXCLUDE_JSON.exists()
                      else C.DDGSRC_DMS_EXCLUDE_JSON)
@@ -773,19 +563,11 @@ def main() -> int:
         # no per-fold DMS-leak drop ([[leakage-experimental-only-and-deferred]]); only the ddgsrc
         # EXPERIMENTAL cids above are leak-filtered. cids route to graphs_reg + "sabdab" IF namespace.
         fx_sel: list = []
-        if float(cfg.train.foldx_replay_frac) > 0.0 and C.REG_GRAPH_CACHE.exists():
-            fx = [c for c in split["train"] if (C.REG_GRAPH_CACHE / f"{c}.pt").exists()]
-            k_fx = int(len(fx) * float(cfg.train.foldx_replay_frac))
-            if k_fx:
-                fx_sel = [str(c) for c in np.random.default_rng(cfg.train.seed)
-                          .choice(fx, size=k_fx, replace=False)]
-                cache_map.update({c: C.REG_GRAPH_CACHE for c in fx_sel})
-                src_route_map.update({c: "sabdab" for c in fx_sel})
         # interleave DB singles with FoldX so a shuffle/max_graphs cap spans both sources
         from itertools import zip_longest
         train_cids = [c for tup in zip_longest(db_train_cids, fx_sel) for c in tup if c]
         train_cache_dir = C.DDGSRC_REG_GRAPH_CACHE     # default; cache_map overrides per cid
-        print(f"[train] TRAIN source = ddgsrc DB SINGLES{' + FoldX UNION' if fx_sel else ''} (interactions={want} "
+        print(f"[train] TRAIN source = ddgsrc DB SINGLES{' + FoldX UNION' if fx_sel else ''} ("
               f"[{len(all_db)}/{n_all_db} cids], {label_mode}, CV {cfg.train.cv_folds}-fold, held-out "
               f"DMS fold {kf} EXCLUDED): {len(db_train_cids)} DB singles (dropped {n_db_excl} leaking "
               f"held-out {sorted(held_names)}; {leak_path.name}) + {len(fx_sel)} FoldX replay "
@@ -809,8 +591,6 @@ def main() -> int:
             print(f"[train] label_source=foldx+gp ({'reg' if cont_mode else 'ord3/class'} caches): "
                   f"{len(split['train'])} SAbDab + {len(gp_cids)} gp = {len(train_cids)} train graphs",
                   flush=True)
-    if cfg.train.max_graphs:
-        train_cids = train_cids[:cfg.train.max_graphs]
     val_cids = split.get("val", [])
     # 40% leak control: drop DMS complexes whose antigen is >=40% seq-id to a SKEMPI
     # antigen. Only for the CLASS SKEMPI train set (all complexes incl. leaky). For cont_mode
@@ -822,158 +602,24 @@ def main() -> int:
         print(f"[train] DMS val 40%-leak exclusion: dropped {len(dropped)} cids "
               f"{sorted(dropped)}; {len(val_cids)} DMS val complexes remain", flush=True)
 
-    with_torsion = cfg.model.use_torsion                 # per-node torsion-angle features
-    with_bpf = cfg.model.use_bpf                         # per-node biophysical features
     with_mpnn = False   # MPNNDist backbone removed 2026-08-31; attach_mpnn stays for the eps head
     with_if = cfg.model.use_if                           # inverse-folding log-prob node feature
     if_unbound = cfg.model.if_unbound                    # also feed chain-alone (unbound) log-probs
-    # foldx+baddg: per-(epoch,cid) random FoldX-vs-BA-DDG label mix. train_cache_dir stays FoldX
-    # (graphs_reg) so ds.paths is one FoldX path per cid (cluster_sample/OOF unaffected); the BA-DDG
-    # cache is the alt source the dataset swaps to per epoch for cids that have it.
-    mix_cache, mix_prob, mix_seed, mix_caches = None, 0.0, cfg.train.seed, None
-    if label_source == "foldx+baddg":
-        mix_cache = C.BADDG_GRAPH_CACHE
-        mix_prob = float(cfg.data.mix_prob)
-        mix_seed = cfg.train.seed if cfg.data.mix_seed < 0 else cfg.data.mix_seed
-        print(f"[train] label_source=foldx+baddg: per-(epoch,cid) mix FoldX vs BA-DDG "
-              f"(p={mix_prob}, seed={mix_seed}); foldx={train_cache_dir} baddg={mix_cache}", flush=True)
-    elif label_source == "foldx+baddg+promptddg":
-        # 3-source UNIFORM pseudo-label mix (NO SKEMPI/DMS): per (epoch,cid) pick uniformly among
-        # {FoldX (base graphs_reg), BA-ddG (graphs_baddg), prompt-ddG (graphs_promptddg)} -- whatever
-        # alt caches that cid has. Base stays graphs_reg; re-drawn every epoch (stochastic label aug).
-        if not (C.BADDG_GRAPH_CACHE.exists() and C.PROMPTDDG_GRAPH_CACHE.exists()):
-            raise FileNotFoundError("label_source=foldx+baddg+promptddg needs graphs_baddg "
-                                    f"({C.BADDG_GRAPH_CACHE}) and graphs_promptddg "
-                                    f"({C.PROMPTDDG_GRAPH_CACHE}); build them first")
-        mix_caches = [C.BADDG_GRAPH_CACHE, C.PROMPTDDG_GRAPH_CACHE]
-        mix_seed = cfg.train.seed if cfg.data.mix_seed < 0 else cfg.data.mix_seed
-        print(f"[train] label_source=foldx+baddg+promptddg: per-(epoch,cid) UNIFORM mix over "
-              f"{{FoldX, BA-ddG, prompt-ddG}} (seed={mix_seed}); base={train_cache_dir} "
-              f"alts={[str(c) for c in mix_caches]}", flush=True)
-    elif label_source == "foldx+baddg+promptddg+p1pred":
-        # 4-source UNIFORM pseudo-label mix: {FoldX, BA-ddG, prompt-ddG, Phase-I-pred}. The 4th source
-        # is the PER-FOLD leak-free Phase-I (DMS+SKEMPI) self-label (graphs_p1pred_f{cv_fold}); fold n
-        # never saw fold n's held-out DMS, so it stays leak-free. NO SKEMPI/DMS in the loss.
-        p1c = C.p1pred_self_cache(cfg.train.cv_fold)
-        if not (C.BADDG_GRAPH_CACHE.exists() and C.PROMPTDDG_GRAPH_CACHE.exists() and p1c.exists()):
-            raise FileNotFoundError("label_source=foldx+baddg+promptddg+p1pred needs graphs_baddg, "
-                                    f"graphs_promptddg, and {p1c} (run build_p1pred_labels.py --fold "
-                                    f"{cfg.train.cv_fold}) -- the p1pred cache is PER-FOLD")
-        mix_caches = [C.BADDG_GRAPH_CACHE, C.PROMPTDDG_GRAPH_CACHE, p1c]
-        mix_seed = cfg.train.seed if cfg.data.mix_seed < 0 else cfg.data.mix_seed
-        print(f"[train] label_source=foldx+baddg+promptddg+p1pred: per-(epoch,cid) UNIFORM mix over "
-              f"{{FoldX, BA-ddG, prompt-ddG, P1pred(fold {cfg.train.cv_fold})}} (seed={mix_seed}); "
-              f"base={train_cache_dir} alts={[str(c) for c in mix_caches]}", flush=True)
-    elif label_source == "foldx+baddg+promptddg+p1pred+rde":
-        # 5-source UNIFORM pseudo-label mix: {FoldX, BA-ddG, prompt-ddG, Phase-I-pred(EGNN), RDE-Network}.
-        # = the 4-way mix + RDE-Network ΔΔG (cache/graphs_rde, both partners). p1pred is PER-FOLD
-        # leak-free; RDE is a fixed featurizer (no DMS). NO SKEMPI/DMS in the loss.
-        p1c = C.p1pred_self_cache(cfg.train.cv_fold)
-        if not (C.BADDG_GRAPH_CACHE.exists() and C.PROMPTDDG_GRAPH_CACHE.exists()
-                and p1c.exists() and C.RDE_GRAPH_CACHE.exists()):
-            raise FileNotFoundError("label_source=foldx+baddg+promptddg+p1pred+rde needs graphs_baddg, "
-                                    f"graphs_promptddg, {p1c}, and {C.RDE_GRAPH_CACHE} "
-                                    f"(run build_rde_labels.py --which sabdab)")
-        mix_caches = [C.BADDG_GRAPH_CACHE, C.PROMPTDDG_GRAPH_CACHE, p1c, C.RDE_GRAPH_CACHE]
-        mix_seed = cfg.train.seed if cfg.data.mix_seed < 0 else cfg.data.mix_seed
-        print(f"[train] label_source=foldx+baddg+promptddg+p1pred+rde: per-(epoch,cid) UNIFORM mix over "
-              f"{{FoldX, BA-ddG, prompt-ddG, P1pred(fold {cfg.train.cv_fold}), RDE-Net}} (seed={mix_seed}); "
-              f"base={train_cache_dir} alts={[str(c) for c in mix_caches]}", flush=True)
-    elif label_source == "foldx+proteinmpnn+bacycle":
-        # 3-TEACHER mix (user request): {FoldX saturation, ProteinMPNN IF ΔΔG, BA-cycle ΔΔG}. The 2 alts are
-        # UNSUPERVISED, RT-scaled from the cached bound/unbound IF logits (build_mpnn_bacycle_teachers.py);
-        # SAME node order + FoldX mask, only y replaced. Per (epoch,cid) ONE teacher is drawn UNIFORMLY -> a
-        # complex's cells that epoch come ENTIRELY from the chosen teacher. Structurally-different teachers
-        # complement FoldX where it fails (fx_rho collapse on hard antibodies). NO DMS/SKEMPI in the loss.
-        if not (C.MPNN_TEACHER_CACHE.exists() and C.BACYCLE_TEACHER_CACHE.exists()):
-            raise FileNotFoundError("label_source=foldx+proteinmpnn+bacycle needs graphs_mpnn + graphs_bacycle "
-                                    "(run data_prep.build_mpnn_bacycle_teachers --source sabdab)")
-        mix_caches = [C.MPNN_TEACHER_CACHE, C.BACYCLE_TEACHER_CACHE]
-        mix_seed = cfg.train.seed if cfg.data.mix_seed < 0 else cfg.data.mix_seed
-        print(f"[train] label_source=foldx+proteinmpnn+bacycle: per-(epoch,cid) UNIFORM 3-teacher mix over "
-              f"{{FoldX, ProteinMPNN, BA-cycle}} (seed={mix_seed}); base={train_cache_dir} "
-              f"alts={[str(c) for c in mix_caches]}", flush=True)
-    elif label_source == "foldx+gp+proteinmpnn+bacycle":
-        # SAME 3-teacher mix, but over the SAbDab+general_protein UNION (cache_map set above) -- for the
-        # WARM-START pretrain. base FoldX per cid via cache_map; MPNN/BA-cycle caches cover BOTH datasets.
-        if not (C.MPNN_TEACHER_CACHE.exists() and C.BACYCLE_TEACHER_CACHE.exists()):
-            raise FileNotFoundError("label_source=foldx+gp+proteinmpnn+bacycle needs graphs_mpnn + "
-                                    "graphs_bacycle for SAbDab AND gp (build_mpnn_bacycle_teachers --source both)")
-        mix_caches = [C.MPNN_TEACHER_CACHE, C.BACYCLE_TEACHER_CACHE]
-        mix_seed = cfg.train.seed if cfg.data.mix_seed < 0 else cfg.data.mix_seed
-        print(f"[train] label_source=foldx+gp+proteinmpnn+bacycle: per-(epoch,cid) UNIFORM 3-teacher mix over "
-              f"{{FoldX, ProteinMPNN, BA-cycle}} on the SAbDab+gp UNION (seed={mix_seed})", flush=True)
-    # crowd layer: replace per-epoch SWITCHING with simultaneous multi-teacher supervision. The 4
-    # teacher caches [base FoldX, BA-ddG, prompt-ddG, P1pred(fold)] are ALL loaded per cid (stacked
-    # [N,K,20]); mix_caches switching is disabled. Same 4 sources as the default mix, just consumed
-    # together through the per-teacher affine instead of one-at-a-time.
-    crowd_teachers = None
-    if cfg.model.use_crowd_layer or cfg.train.teacher_mixture:
-        # crowd layer AND teacher_mixture both consume ALL teachers per cell (stacked [N,K,20]) instead
-        # of per-(epoch,cid) switching -> reuse the same loader; disable mix_caches switching.
-        crowd_teachers = [train_cache_dir] + list(mix_caches)   # mix_caches = [baddg, promptddg, p1c]
-        mix_caches = None
-        if cfg.model.use_crowd_layer:
-            print(f"[train] crowd layer ON ({cfg.model.crowd_transform}, "
-                  f"pertarget={cfg.model.crowd_pertarget}): K={len(crowd_teachers)} teachers "
-                  f"{[str(c) for c in crowd_teachers]} supervise every cell via per-teacher affine", flush=True)
     ds = GraphDataset(train_cids, cache_dir=train_cache_dir, source=train_source,
-                      with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
+                      with_mpnn=with_mpnn,
                       with_if=with_if, if_unbound=if_unbound,
                       cache_map=cache_map, source_map=source_map,  # foldx+gp union (else None)
-                      src_route_map=src_route_map,  # dms+ddgsrc: route IF/mpnn per cid (else None)
-                      mix_cache=mix_cache, mix_prob=mix_prob, mix_seed=mix_seed,  # foldx+baddg (else off)
-                      mix_caches=mix_caches,  # foldx+baddg+promptddg 3-source uniform mix (else None)
-                      crowd_teachers=crowd_teachers)  # crowd layer: all teachers per cell (else None)
-    train_sampler = None
-    if cfg.train.cluster_sample:
-        # CDR-90% cluster epoch sampling: one random member per cluster per epoch (re-drawn
-        # each epoch) to de-bias antibody-family over-representation in the FoldX train set.
-        if not cont_mode:
-            raise ValueError("train.cluster_sample is continuous-ΔΔG only (reg or distribution)")
-        tsv = Path(cfg.train.cluster_tsv) if cfg.train.cluster_tsv else C.CDR_CLUSTER90_FOLDX
-        if not tsv.exists():
-            raise FileNotFoundError(f"cluster_sample on but cluster TSV missing: {tsv}")
-        rep_of: dict[str, str] = {}                       # cid -> cluster_rep (skip header)
-        for line in tsv.read_text().splitlines()[1:]:
-            if not line.strip():
-                continue
-            cid, rep = line.split("\t")[:2]
-            rep_of[cid] = rep
-        # ⚠️ index from ds.paths stems (GraphDataset drops missing .pt), NOT train_cids
-        ds_cids = [p.stem for p in ds.paths]
-        clusters: dict[str, list[int]] = {}
-        for i, c in enumerate(ds_cids):
-            clusters.setdefault(rep_of.get(c, c), []).append(i)   # missing cid -> singleton
-        cluster_members = list(clusters.values())
-        train_sampler = ClusterEpochSampler(cluster_members, seed=cfg.train.seed)
-        loader = DataLoader(ds, batch_size=cfg.train.batch_size, sampler=train_sampler,
-                            collate_fn=collate, num_workers=cfg.train.num_workers,
-                            drop_last=False)
-        print(f"[train] cluster-sample ON: {len(cluster_members)} clusters "
-              f"(1 random member/epoch) from {len(ds_cids)} train graphs; tsv={tsv.name}",
-              flush=True)
-    else:
-        loader = DataLoader(ds, batch_size=cfg.train.batch_size, shuffle=True,
-                            collate_fn=collate, num_workers=cfg.train.num_workers,
-                            drop_last=False)
+                      src_route_map=src_route_map)  # dms+ddgsrc: route IF/mpnn per cid (else None)
+    loader = DataLoader(ds, batch_size=cfg.train.batch_size, shuffle=True,
+                        collate_fn=collate, num_workers=cfg.train.num_workers,
+                        drop_last=False)
     eval_loader = DataLoader(ds, batch_size=cfg.train.batch_size, shuffle=False,
                              collate_fn=collate, num_workers=cfg.train.num_workers)
-    if label_source == "foldx+baddg" or mix_caches is not None:
-        # per-epoch coin needs workers recreated each epoch so they re-read ds.epoch (persistent
-        # workers would freeze the mix at epoch 0). Default is False; assert in case it ever changes.
-        assert not getattr(loader, "persistent_workers", False), \
-            f"{label_source} requires persistent_workers=False (workers must re-read ds.epoch each epoch)"
-    print(f"[train] train graphs: {len(ds)}  device: {device}")
 
     if cont_mode:
         counts = None
         alpha = None
-        if reg_mode:
-            print(f"[train] regression (Huber, delta={cfg.train.huber_delta}): continuous ΔΔG "
-                  f"target -- no class counts / alpha", flush=True)
-        else:
-            print(f"[train] distribution (CE over {cfg.model.n_classes} bins on "
+        print(f"[train] distribution (CE over {cfg.model.n_classes} bins on "
                   f"[{cfg.data.dist_lo},{cfg.data.dist_hi}]): continuous ΔΔG binned in loss "
                   f"-- no class counts / alpha", flush=True)
     else:
@@ -985,37 +631,7 @@ def main() -> int:
     if alpha is not None:
         print(f"[train] class weights (alpha, power={cfg.train.alpha_power}): "
               f"{[round(x, 3) for x in alpha.tolist()]}")
-    # Decoupled phase-2 (cRT/LWS): per-ΔΔG-bin class-balanced alpha (Cui 2019) over the train set.
-    if distribution_mode and cfg.train.classbalance_beta > 0:
-        _lo, _hi, _d = cfg.data.dist_lo, cfg.data.dist_hi, cfg.model.n_classes
-        # bin the train ΔΔG the SAME way the loss does: uniform floor OR np.digitize on non-uniform
-        # edges (matches egnn.losses._bin_index bucketize right=True), so alpha indexes the right bins.
-        _internal = np.asarray(dist_edges[1:-1]) if dist_edges is not None else None
-        _bc = [0] * _d
-        for _c in train_cids:
-            _p = (cache_map.get(_c, train_cache_dir) if cache_map else train_cache_dir) / f"{_c}.pt"
-            if not _p.exists():
-                continue
-            _g = torch.load(_p, map_location="cpu", weights_only=False)
-            _m = mode_mask(_g["mask"], mode).bool()
-            if not bool(_m.any()):
-                continue
-            _y = _g["y"][_m].numpy()
-            _idx = (np.clip(np.digitize(_y, _internal), 0, _d - 1) if _internal is not None
-                    else np.clip(np.floor((_y - _lo) / (_hi - _lo) * _d).astype(int), 0, _d - 1))
-            for _i in _idx:
-                _bc[int(_i)] += 1
-        alpha = effective_number_alpha(_bc, beta=cfg.train.classbalance_beta, device=device)
-        _nz = sum(1 for x in _bc if x > 0)
-        print(f"[train] CLASS-BALANCED bins (Cui2019 beta={cfg.train.classbalance_beta}): "
-              f"{_nz}/{_d} non-empty; counts[:6]={_bc[:6]} counts[-3:]={_bc[-3:]}; "
-              f"alpha nonempty min/max={float(alpha[alpha > 0].min()):.2f}/{float(alpha.max()):.2f}",
-              flush=True)
-    if cfg.train.select_skempi:
-        _seldesc = "leak-free SKEMPI AB/AG pooled Spearman"
-    elif cfg.model.use_dg_head:
-        _seldesc = "dG-affinity VAL macro_f1"
-    elif cfg.train.select_on == "test":
+    if cfg.train.select_on == "test":
         _seldesc = f"held-out-test {cfg.train.select_metric}"
     else:
         _seldesc = f"DMS-val {cfg.train.select_metric}"
@@ -1024,47 +640,14 @@ def main() -> int:
     model_kwargs = dict(dim=cfg.model.dim, n_layers=cfg.model.layers,
                         edge_dim=cfg.model.edge_dim,
                         update_coords=cfg.model.update_coords, dropout=cfg.model.dropout,
-                        n_targets=cfg.model.n_targets, n_classes=cfg.model.n_classes,
-                        target_aware_head=cfg.model.target_aware_head)
-    if cfg.model.use_torsion:               # torsion node features (EGNN.tors_proj); round-trips in ckpt
-        model_kwargs.update(use_torsion=True, torsion_dim=cfg.model.torsion_dim)
-    if cfg.model.use_bpf:                    # biophysical node features (EGNN.bpf_proj); round-trips in ckpt
-        model_kwargs.update(use_bpf=True, bpf_groups=cfg.model.bpf_groups, bpf_dim=cfg.model.bpf_dim)
+                        n_targets=cfg.model.n_targets, n_classes=cfg.model.n_classes)
     if cfg.model.use_if:                     # inverse-folding log-prob node features (EGNN.if_proj)
         model_kwargs.update(use_if=True, if_unbound=cfg.model.if_unbound)
-        if cfg.model.use_ifddg:              # eq.(8) IF ΔΔG feature; round-trips in ckpt model_kwargs
-            model_kwargs.update(use_ifddg=True)
-    elif cfg.model.use_ifddg:               # guard: ifddg needs base bound+unbound IF logits
-        raise ValueError("model.use_ifddg requires model.use_if=true and model.if_unbound=true")
-    if cfg.model.use_dg_head:               # graph-level dG head (EGNN only); round-trips in ckpt
-        model_kwargs.update(use_dg_head=True, dg_pool=cfg.model.dg_pool,
-                            dg_att_dim=cfg.model.dg_att_dim)
     if cfg.model.pool_readout:              # pooled readout (EGNN only); round-trips in ckpt
         model_kwargs.update(pool_readout=True, pool_readout_pool=cfg.model.pool_readout_pool)
-    if cfg.model.use_sgn_head:              # SGN per-cell log-variance head (round-trips in ckpt)
-        model_kwargs.update(use_sgn_head=True)
-    if cfg.model.use_crowd_layer:           # crowd-layer per-teacher affine params (round-trips in ckpt)
-        if label_source != "foldx+baddg+promptddg+p1pred":
-            raise ValueError("model.use_crowd_layer requires data.label_source=foldx+baddg+promptddg+p1pred")
-        if not cont_mode:
-            raise ValueError("model.use_crowd_layer requires a continuous-ΔΔG label_mode (distribution)")
-        model_kwargs.update(use_crowd_layer=True, crowd_transform=cfg.model.crowd_transform,
-                            crowd_pertarget=cfg.model.crowd_pertarget, num_teachers=4)
-    if cfg.model.lws:                       # LWS per-ΔΔG-bin logit scale (decoupled phase-2)
-        model_kwargs.update(lws=True)
     model = build_model(model_kwargs).to(device)
     # SGN: an EMA (weight-averaged) teacher used for label correction (Δ=t−μ_EMA) and as the
     # eval/test network (generalises better, per Englesson & Azizpour 2024). Init = a copy of model.
-    ema_model = None
-    if use_sgn:
-        ema_model = build_model(model_kwargs).to(device)
-        ema_model.load_state_dict(model.state_dict())
-        for p in ema_model.parameters():
-            p.requires_grad_(False)
-        ema_model.eval()
-        print(f"[train] SGN ON: heteroscedastic NLL (var head) + EMA label correction "
-              f"(decay={cfg.train.sgn_ema_decay}, alpha={cfg.train.sgn_alpha}); eval uses EMA net",
-              flush=True)
     # Fine-tune init: load weights from a prior best.pt (e.g. the full-data no-meta base).
     # Requires identical architecture (same model_kwargs); load fails loud on mismatch.
     if cfg.train.init_ckpt:
@@ -1084,59 +667,31 @@ def main() -> int:
                   f"generation matches MLGRAPH_NS={C.GRAPH_NS!r}", flush=True)
         ck = torch.load(cfg.train.init_ckpt, map_location=device, weights_only=False)
         prev_kw = ck.get("model_kwargs", {})
-        if cfg.train.freeze_encoder or cfg.train.init_ckpt_partial:
-            # decoupled phase-2 OR LoRA OR partial (super-set arch, e.g. an extra node-feature projection): the base ckpt
-            # lacks the new params, so load matching weights by NAME (new params keep their init) and skip
-            # the strict kwargs check. For LoRA the base weight/bias load in; missing = only the new params.
+        if cfg.train.init_ckpt_partial:
+            # SUPER-SET architecture (e.g. an extra node-feature projection): the base ckpt lacks the
+            # new params, so load matching weights by NAME (new params keep their init) and skip the
+            # strict kwargs check.
             miss, unexp = model.load_state_dict(ck["model_state"], strict=False)
-            _tag = "partial-warmstart" if cfg.train.init_ckpt_partial else "decouple"
-            print(f"[train] {_tag} init from {cfg.train.init_ckpt} (strict=False; "
+            print(f"[train] partial-warmstart init from {cfg.train.init_ckpt} (strict=False; "
                   f"missing={len(miss)} unexpected={len(unexp)}; epoch {ck.get('epoch')}, "
                   f"score {ck.get('score')})", flush=True)
         else:
-            # Compare through strip_removed_kwargs, NOT raw. Every checkpoint in runs/ was written
-            # with `use_atom_graph: False` (and older ones with use_esm/esm_dim); those options no
-            # longer exist, so a raw comparison would refuse to warm-start from an architecturally
-            # IDENTICAL pretrain -- which is every pretrain in the repo.
-            if prev_kw and strip_removed_kwargs(prev_kw) != strip_removed_kwargs(model_kwargs):
+            # Raw comparison is correct again: analysis/migrate_drop_legacy_kwargs.py removed
+            # use_atom_graph / target_aware_head from every checkpoint under runs/ctx6_nogipr, so a
+            # pretrain's kwargs and a new run's kwargs contain the same key set. A checkpoint from
+            # OUTSIDE that tree (an unmigrated older generation) will fail here -- correctly: it
+            # would also fail to rebuild.
+            if prev_kw and prev_kw != model_kwargs:
                 raise ValueError(
                     f"init_ckpt model_kwargs != current:\n  ckpt={prev_kw}\n  cur ={model_kwargs}")
             model.load_state_dict(ck["model_state"])
             print(f"[train] fine-tune from {cfg.train.init_ckpt} "
                   f"(epoch {ck.get('epoch')}, score {ck.get('score')})", flush=True)
-    # Decoupled phase-2 freeze: train ONLY the final head Linear (cRT) or model.lws_scale (LWS);
-    # the rest of the network (the phase-1 bulk representation) is frozen.
-    if cfg.train.freeze_encoder:
-        if not cfg.train.init_ckpt:
-            raise ValueError("train.freeze_encoder requires train.init_ckpt (a phase-1 ckpt)")
-        for p in model.parameters():
-            p.requires_grad_(False)
-        if cfg.model.lws:
-            model.lws_scale.requires_grad_(True)
-            _trainable_desc = "lws_scale (LWS)"
-        else:
-            for p in model.head[-1].parameters():     # final classifier Linear (cRT)
-                p.requires_grad_(True)
-            _trainable_desc = "head final Linear (cRT)"
-        _ntr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        print(f"[train] DECOUPLE phase-2: frozen encoder; training {_trainable_desc} "
-              f"= {_ntr:,} params", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[train] EGNN params: {n_params:,}  head: ({cfg.model.n_targets},{cfg.model.n_classes})",
           flush=True)
 
-    if cfg.train.loss == "huber":
-        loss_fn = functools.partial(masked_huber_loss, delta=cfg.train.huber_delta,
-                                    tail_weight=cfg.train.huber_tail_weight,
-                                    tail_thresh=cfg.train.huber_tail_thresh,
-                                    stab_weight=cfg.train.huber_stab_weight,
-                                    stab_thresh=cfg.train.huber_stab_thresh)
-        _tw = (f"  TAIL-WEIGHTED (w=1+{cfg.train.huber_tail_weight}*relu({cfg.train.huber_tail_thresh}-ΔΔG))"
-               if cfg.train.huber_tail_weight > 0 else "")
-        _sw = (f"  STAB-UPWEIGHT (x{cfg.train.huber_stab_weight} for ΔΔG<{cfg.train.huber_stab_thresh})"
-               if cfg.train.huber_stab_weight != 1.0 else "")
-        print(f"[train] loss: huber (delta={cfg.train.huber_delta}) -- continuous ΔΔG regression{_tw}{_sw}")
-    elif cfg.train.loss == "distribution_ce":
+    if cfg.train.loss == "distribution_ce":
         loss_fn = functools.partial(masked_distribution_ce_loss,
                                     lo=cfg.data.dist_lo, hi=cfg.data.dist_hi,
                                     stab_weight=cfg.train.huber_stab_weight,
@@ -1159,74 +714,8 @@ def main() -> int:
                if cfg.train.huber_stab_weight != 1.0 else "")
         print(f"[train] loss: distribution_emd ({cfg.model.n_classes} bins, scheme={cfg.data.bin_scheme}, "
               f"gamma={cfg.train.gamma}) -- center-aware ΔΔG-metric squared-EMD{_sw}")
-    else:
-        loss_fn = masked_emd_loss if cfg.train.loss == "emd" else masked_focal_loss
-        print(f"[train] loss: {cfg.train.loss} (gamma={cfg.train.gamma}, "
-              f"alpha={'on' if alpha is not None else 'off'})")
 
-    # crowd layer: soft-bin distogram CE (differentiable in the affine-corrected target) applied
-    # per teacher and averaged. Reuses the distribution_ce lo/hi/stab settings.
-    crowd_on = bool(cfg.model.use_crowd_layer)
-    crowd_ce_fn = None
-    if crowd_on:
-        if cfg.train.loss != "distribution_ce":
-            raise ValueError("model.use_crowd_layer currently requires train.loss=distribution_ce")
-        crowd_ce_fn = functools.partial(masked_distribution_ce_soft,
-                                        lo=cfg.data.dist_lo, hi=cfg.data.dist_hi,
-                                        stab_weight=cfg.train.huber_stab_weight,
-                                        stab_thresh=cfg.train.huber_stab_thresh)
 
-    # teacher_mixture: de-randomise the 4-mix SWITCHING into ONE combined label per cell = MEAN over the
-    # 4 teachers' soft-bin distograms (scale-aligned to FoldX frame if mixture_align). For CE this is the
-    # EXACT expectation of the stochastic switching (E_t[CE(p,softbin(y_t))] = CE(p, mean_t softbin(y_t))),
-    # so it isolates whether the per-step stochasticity (vs its mean target) matters. One forward ->
-    # distogram logits, CE against the combined target (masked_distribution_ce_target). Same 4 teachers,
-    # same distribution head/eval as the default; only the label construction differs.
-    mixture_on = bool(cfg.train.teacher_mixture)
-    mix_align_t = None
-    if mixture_on:
-        if crowd_on:
-            raise ValueError("train.teacher_mixture and model.use_crowd_layer are mutually exclusive")
-        if not (distribution_mode and cfg.train.loss == "distribution_ce"):
-            raise ValueError("train.teacher_mixture requires label_mode=distribution + train.loss=distribution_ce")
-        if cfg.data.label_source != "foldx+baddg+promptddg+p1pred":
-            raise ValueError("train.teacher_mixture requires data.label_source=foldx+baddg+promptddg+p1pred")
-        if cfg.train.use_metalearn:
-            raise ValueError("train.teacher_mixture requires train.use_metalearn=false")
-        if crowd_teachers is None:
-            raise RuntimeError("teacher_mixture: crowd_teachers not set (bug)")
-        # per-teacher align moments (masked mean/std over train cells); FoldX (index 0) = reference frame.
-        # Cached in teacher_align_moments.json keyed by cache-dir name (foldx/baddg/prompt fold-independent;
-        # p1pred per-fold). Precompute with -m jinddg.data_prep.build_teacher_align_moments so array folds don't race.
-        mom_path = C.CACHE_DIR / "teacher_align_moments.json"
-        momn = json.loads(mom_path.read_text()) if mom_path.exists() else {}
-        mus, sds, changed = [], [], False
-        for cd in crowd_teachers:
-            key = cd.name
-            if key not in momn:
-                s = ss = nn_ = 0.0
-                for cid in train_cids:
-                    p = cd / f"{cid}.pt"
-                    if not p.exists():
-                        continue
-                    g = torch.load(p, map_location="cpu", weights_only=False)
-                    v = g["y"].float()[g["mask"] > 0]
-                    s += float(v.sum()); ss += float((v * v).sum()); nn_ += v.numel()
-                mu = s / max(nn_, 1.0); sd = float(max(ss / max(nn_, 1.0) - mu * mu, 1e-12) ** 0.5)
-                momn[key] = [mu, sd]; changed = True
-                print(f"[mixture] moments {key}: n={int(nn_)} mu={mu:.4f} sd={sd:.4f}", flush=True)
-            mus.append(momn[key][0]); sds.append(momn[key][1])
-        if changed:
-            mom_path.write_text(json.dumps(momn, indent=2))
-        if cfg.train.mixture_align:
-            ref_mu, ref_sd = mus[0], sds[0]                    # FoldX frame
-        else:
-            mus = [0.0] * len(mus); sds = [1.0] * len(sds); ref_mu, ref_sd = 0.0, 1.0   # raw (identity)
-        mix_align_t = (torch.tensor(mus, dtype=torch.float32, device=device),
-                       torch.tensor(sds, dtype=torch.float32, device=device), float(ref_mu), float(ref_sd))
-        print(f"[train] teacher_mixture ON (align={cfg.train.mixture_align}): ONE combined label = mean of "
-              f"K={len(crowd_teachers)} teachers' soft-bin distograms per cell; "
-              f"masked_distribution_ce_target. moments={[momn[c.name] for c in crowd_teachers]}", flush=True)
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.train.lr,
                             weight_decay=cfg.train.weight_decay)
@@ -1253,7 +742,7 @@ def main() -> int:
         # full leak-free pool (all PPI types incl. general protein-protein) vs antibody-antigen
         # subset. BOTH skempi and dms+skempi honor train.meta_val_skempi_abag: default False ->
         # the FULL pool (all PPI types); True -> the AB/AG-only leak-free subset.
-        abag = cfg.train.meta_val_skempi_abag
+        abag = False
         labels_p = C.SKEMPI_METAVAL_ABAG_LABELS if abag else C.SKEMPI_METAVAL_LABELS
         manifest_p = C.SKEMPI_METAVAL_ABAG_MANIFEST if abag else C.SKEMPI_METAVAL_MANIFEST
         sk = json.loads(labels_p.read_text())["labels"]
@@ -1271,15 +760,7 @@ def main() -> int:
                   f"{len(sk_cids)} complexes, {len(sk)} candidate labels; "
                   f"validation + evaluation stay on DMS", flush=True)
 
-    # --- graph-level dG head (scalar, margin ranking) + antigen-cluster CV setup ----- #
-    use_dg_head = bool(cfg.model.use_dg_head)
-    dg_train_groups: dict[tuple, list[str]] = {}  # (ab,ag) -> [cid]  FoldX-dG train pool
-    dg_train_value: dict[str, float] = {}         # cid -> FoldX WT dG (kcal/mol)
-    dg_val_value: dict[str, float] = {}           # cid -> log10(Kd)  (val/test)
-    dg_val_groups: dict[tuple, list[str]] = {}    # (ab,ag) -> [cid]  VAL fold (selection)
-    dg_test_groups: dict[tuple, list[str]] = {}   # (ab,ag) -> [cid]  held-out TEST fold
-    dg_train_gap = C.dg_pair_min_gap(cfg.train.dg_pair_min_fold, in_log10kd=False)  # kcal/mol
-    dg_val_gap = C.dg_pair_min_gap(cfg.train.dg_pair_min_fold, in_log10kd=True)     # log10 Kd
+    # --- antigen-cluster CV setup ------------------------------------------------- #
     dms_antigen_cluster: dict[str, str] = {}
     if cfg.train.cv_folds > 0:
         if not C.DMS_ANTIGEN_CLUSTER_JSON.exists():
@@ -1287,21 +768,6 @@ def main() -> int:
                 f"{C.DMS_ANTIGEN_CLUSTER_JSON} missing (cv_folds>0); run "
                 f"`python -m jinddg.data_prep.build_dg_labels` first.")
         dms_antigen_cluster = json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text())
-    if use_dg_head:
-        if not (C.DG_TRAIN_META_JSON.exists() and C.DG_VAL_AFFINITY_JSON.exists()):
-            raise FileNotFoundError(
-                "dG-head data missing; run `python -m jinddg.data_prep.build_dg_labels` first.")
-        train_meta = json.loads(C.DG_TRAIN_META_JSON.read_text())
-        for cid, m in train_meta.items():
-            dg_train_value[cid] = float(m["dg"])
-            dg_train_groups.setdefault((m["ab_cluster"], m["ag_cluster"]), []).append(cid)
-        val_aff = json.loads(C.DG_VAL_AFFINITY_JSON.read_text())
-        dg_val_value = {c: float(np.log10(v["kd_M"])) for c, v in val_aff.items()}
-        print(f"[train] dG head ON (scalar ranking, pool={cfg.model.dg_pool}, "
-              f"margin={cfg.train.dg_margin}, >={cfg.train.dg_pair_min_fold}x, "
-              f"w={cfg.train.dg_loss_weight}): {len(dg_train_value)} FoldX-dG train "
-              f"complexes / {len(dg_train_groups)} (ab,ag) groups, "
-              f"{len(dg_val_value)} affinity val complexes", flush=True)
 
     # Held-out TEST set: pull complexes OUT of the meta-loop AND model selection entirely
     # (leak-free generalization test). They remain in FoldX training (same as baseline).
@@ -1319,26 +785,6 @@ def main() -> int:
         sizes = [sum(1 for v in folds.values() if v == i) for i in range(cfg.train.cv_folds)]
         print(f"[train] ddG antigen-cluster CV {cfg.train.cv_folds}-fold (sizes {sizes}); "
               f"fold {kf} = held-out TEST ({len(holdout_cids)}): {holdout_cids}", flush=True)
-    elif use_dms_val and (cfg.train.meta_n_folds > 0 or cfg.train.meta_holdout_n > 0):
-        labeled = [c for c in val_cids if by_cid.get(c)]
-        if cfg.train.meta_n_folds > 0:
-            # deterministic K-fold partition (FIXED seed 0 so every fold shares ONE
-            # partition); np.array_split(22, 5) -> sizes [5,5,4,4,4]. fold meta_fold = TEST.
-            order = np.random.default_rng(0).permutation(len(labeled))
-            shuffled = [labeled[i] for i in order]
-            rfolds = [list(f) for f in np.array_split(shuffled, cfg.train.meta_n_folds)]
-            kf = cfg.train.meta_fold % cfg.train.meta_n_folds
-            holdout_cids = sorted(str(c) for c in rfolds[kf])
-            print(f"[train] CV {cfg.train.meta_n_folds}-fold (sizes "
-                  f"{[len(f) for f in rfolds]}); fold {kf} = TEST", flush=True)
-        else:
-            k = min(cfg.train.meta_holdout_n, max(0, len(labeled) - 1))
-            holdout_cids = sorted(np.random.default_rng(cfg.train.seed)
-                                  .choice(labeled, size=k, replace=False).tolist())
-        meta_cids = [c for c in val_cids if c not in holdout_cids]
-        print(f"[train] HELD-OUT test ({len(holdout_cids)} complexes, excluded from "
-              f"meta-loop & selection): {holdout_cids}", flush=True)
-        print(f"[train] meta/selection DMS complexes: {len(meta_cids)}", flush=True)
 
     # EXPERIMENTAL-DMS data-size ablation: shrink the L2RW meta-val PROBE (and, with it, the val
     # metrics -- so history's val_* reflects only the data this arm actually has, which is what the
@@ -1357,23 +803,6 @@ def main() -> int:
     # dG: antigen-cluster grouped K-fold over the affinity complexes (independent of ddG).
     # fold cv_fold = held-out TEST; rest = VAL (drives selection). Complexes are bucketed
     # by (ab,ag) group so eval/pairing uses one structure per cluster pair.
-    if use_dg_head:
-        val_aff = json.loads(C.DG_VAL_AFFINITY_JSON.read_text())
-        if cfg.train.cv_folds > 0:
-            cid2ag = {c: v["ag_cluster"] for c, v in val_aff.items()}
-            dgf = group_kfold_by_cluster(cid2ag, cfg.train.cv_folds)
-            kf = cfg.train.cv_fold % cfg.train.cv_folds
-            for c, v in val_aff.items():
-                grp = (v["ab_cluster"], v["ag_cluster"])
-                (dg_test_groups if dgf[c] == kf else dg_val_groups).setdefault(grp, []).append(c)
-            dgsz = [sum(1 for x in dgf.values() if x == i) for i in range(cfg.train.cv_folds)]
-            print(f"[train] dG antigen-cluster CV {cfg.train.cv_folds}-fold (sizes {dgsz}); "
-                  f"fold {kf} = held-out TEST; VAL (ab,ag) groups={len(dg_val_groups)}, "
-                  f"TEST groups={len(dg_test_groups)}", flush=True)
-        else:
-            for c, v in val_aff.items():
-                dg_val_groups.setdefault((v["ab_cluster"], v["ag_cluster"]), []).append(c)
-            print(f"[train] dG no CV: {len(dg_val_groups)} (ab,ag) VAL groups", flush=True)
 
     # Meta-learning example reweighting (Ren et al. 2018): build the DMS-validation
     # supervision once. With meta_val_batch<=0 the full DMS set is the (cached) val
@@ -1382,9 +811,8 @@ def main() -> int:
     meta_val_items = None
     meta_val_full = None
     meta_cell_sampler = None              # (skempi) per-step balanced cell re-sampler
-    refshift_sampler = None               # per-step DMS meta-val reference-shift augmentation
     if use_metalearn:
-        _bd = dict(mode=mode,                   with_torsion=with_torsion, with_bpf=with_bpf, with_mpnn=with_mpnn,
+        _bd = dict(mode=mode, with_mpnn=with_mpnn,
                    with_if=with_if, if_unbound=if_unbound,
                    reg=cont_mode)  # reg/distribution: y = continuous ΔΔG
         if meta_source == "dms+skempi":
@@ -1435,35 +863,9 @@ def main() -> int:
             full_mask = mode_mask(vb["mask"], mode)
             meta_val_full = (vb, full_mask)
             _src = "DMS+SKEMPI" if meta_source == "dms+skempi" else "DMS"
-            if cfg.train.metaval_refshift:
-                if not cont_mode:
-                    raise ValueError("metaval_refshift requires a continuous meta-val "
-                                     "(reg/distribution label_mode)")
-                _spec = load_or_build_spec(cfg.train.metaval_refshift_spec,
-                                           mult=cfg.train.metaval_refshift_mult,
-                                           cap=cfg.train.metaval_refshift_cap,
-                                           kd_max=cfg.train.metaval_refshift_kdmax)
-                refshift_sampler = RefShiftSampler(vb, full_mask, _spec, device,
-                                                   temp=cfg.train.metaval_refshift_temp)
-                print(f"[train] meta-val REFSHIFT ON (cap={cfg.train.metaval_refshift_cap}, "
-                      f"mult={cfg.train.metaval_refshift_mult}x, kd<{cfg.train.metaval_refshift_kdmax}nM, "
-                      f"T={cfg.train.metaval_refshift_temp}): {refshift_sampler.K} re-referenced "
-                      f"residues / {_spec['n_nodes']} in spec ({refshift_sampler.n_skipped} skipped); "
-                      f"fresh draw each step", flush=True)
-            if cfg.train.meta_val_stab_balance:
-                # per-complex 1:1: all stabilizer (class 0) cells + fresh equal-count random
-                # destabilizer (class n-1) subset each step. Re-drawn per step in the loop.
-                meta_cell_sampler = StabBalancedSampler(
-                    vb["batch"], vb["y"], full_mask, stab_cls=0,
-                    other_cls=cfg.model.n_classes - 1)
-                print(f"[train] metalearn ON ({_src} meta-val, per-step STAB-BALANCED: all "
-                      f"stab + equal random destab per complex): {meta_cell_sampler.n_stab} "
-                      f"stab cells over {meta_cell_sampler.n_graphs_with_stab} complexes, "
-                      f"{len(meta_val_items)} total, meta_lr={cfg.train.meta_lr}", flush=True)
-            else:
-                print(f"[train] metalearn ON ({cfg.train.meta_weight_unit}-unit weights): full "
-                      f"{_src} val batch = {len(meta_val_items)} complexes / {vb['num_nodes']} "
-                      f"nodes, meta_lr={cfg.train.meta_lr}", flush=True)
+            print(f"[train] metalearn ON ({cfg.train.meta_weight_unit}-unit weights): full "
+                  f"{_src} val batch = {len(meta_val_items)} complexes / {vb['num_nodes']} "
+                  f"nodes, meta_lr={cfg.train.meta_lr}", flush=True)
         else:
             print(f"[train] metalearn ON ({cfg.train.meta_weight_unit}-unit weights): sampling "
                   f"{cfg.train.meta_val_batch} DMS complexes/step, "
@@ -1475,8 +877,7 @@ def main() -> int:
     # even when TRAIN is balanced. inverse-freq alpha from the VAL distribution makes both
     # classes contribute equally to the reweighting target (TRAIN alpha stays separate/off).
     meta_val_alpha_vec = None
-    if (use_metalearn and cfg.train.meta_val_alpha and not cfg.train.meta_val_stab_balance
-            and not cont_mode):                      # reg/distribution: continuous y, no class weighting
+    if use_metalearn and cfg.train.meta_val_alpha and not cont_mode:                      # reg/distribution: continuous y, no class weighting
         if meta_val_full is not None:
             _vy, _vm = meta_val_full[0]["y"], meta_val_full[1].bool()
         else:                                  # sampled case: count over the full item set
@@ -1489,19 +890,8 @@ def main() -> int:
         print(f"[train] meta-val class balancing ON (meta_val_alpha): val counts {_vc} -> "
               f"alpha {[round(x, 3) for x in meta_val_alpha_vec.tolist()]}", flush=True)
 
-    # Meta-Weight-Net (Shu et al. 2019): persistent loss->weight MLP + its own optimizer.
-    wnet = opt_w = None
-    if use_metalearn and cfg.train.meta_method == "mwnet":
-        wnet = MetaWeightNet(cfg.train.meta_wnet_hidden).to(device)
-        opt_w = torch.optim.Adam(wnet.parameters(), lr=cfg.train.meta_wnet_lr)
-        print(f"[train] meta_method=MW-Net (Shu 2019): hidden={cfg.train.meta_wnet_hidden}, "
-              f"wnet_lr={cfg.train.meta_wnet_lr}, alpha(meta_lr)={cfg.train.meta_lr}", flush=True)
-    elif use_metalearn and cfg.train.meta_method == "ieg":
-        print(f"[train] meta_method=IEG (Zhang 2020): re-weight+re-label, warmup={cfg.train.ieg_warmup_epochs}, "
-              f"n_aug={cfg.train.ieg_n_aug}, temp={cfg.train.ieg_temp}, lambda0={cfg.train.ieg_lambda_init}, "
-              f"mixup={cfg.train.ieg_use_mixup}", flush=True)
-    elif use_metalearn:
-        print(f"[train] meta_method=L2RW (Ren 2018)", flush=True)
+    if use_metalearn:
+        print("[train] meta_method=L2RW (Ren 2018)", flush=True)
 
     # Weights & Biases (per-step + per-epoch loss/metrics tracking)
     wb = None
@@ -1527,8 +917,7 @@ def main() -> int:
     best_score, best_epoch, since = -1.0, -1, 0
     # companion tracker: when selecting by a non-spearman metric, ALSO keep the spearman-best
     # checkpoint from the SAME trajectory (best_spearman.pt) so the two are comparable.
-    save_companion_sp = (use_dms_val and not use_dg_head and not cfg.train.select_skempi
-                         and cfg.train.select_metric != "spearman")
+    save_companion_sp = use_dms_val and cfg.train.select_metric != "spearman"
     best_sp_score, best_sp_epoch = -1e9, -1
     # ALWAYS-ON champions (distribution/reg mode): the epoch that peaks val AVG per-antibody Spearman
     # and the epoch that peaks val AVG EF@10% at ΔΔG<-0.55 -> best_avg_spearman.pt / best_ef.pt.
@@ -1536,76 +925,22 @@ def main() -> int:
     best_avgsp_score, best_avgsp_epoch = -1e9, -1
     best_ef_score, best_ef_epoch = -1e9, -1
     gstep = 0
-    eval_model = ema_model if use_sgn else model   # SGN: evaluate/select on the EMA teacher net
-
-    # per-step reference-shift of the FoldX TRAIN batch (independent of metalearn; applies in every
-    # step path). Selected antibody residues' ddGs/aa_idx are re-referenced to a fresh top-ddG +
-    # BLOSUM-weighted ref each step (TrainRefShiftSampler), mirroring the meta-val augmentation.
-    train_refshift_sampler = None
-    if cfg.train.train_refshift:
-        if not cont_mode:
-            raise ValueError("train_refshift requires a continuous label_mode (reg/distribution)")
-        _tspec = cfg.train.train_refshift_spec or str(C.CACHE_DIR / "train_shift_spec.json")
-        train_refshift_sampler = TrainRefShiftSampler(
-            _tspec, device, temp=cfg.train.metaval_refshift_temp,
-            top_frac=cfg.train.train_refshift_top_frac)
-        print(f"[train] TRAIN REFSHIFT ON (spec={_tspec}, {train_refshift_sampler.n_cid} complexes, "
-              f"top_frac={cfg.train.train_refshift_top_frac}, T={cfg.train.metaval_refshift_temp}): "
-              f"fresh top-ddG+BLOSUM ref each step on the FoldX train batch", flush=True)
+    eval_model = model
 
     for epoch in range(cfg.train.epochs):
         model.train()
-        if train_sampler is not None:          # re-draw 1 member/cluster for this epoch
-            train_sampler.set_epoch(epoch)
-        ds.set_epoch(epoch)                    # re-draw per-cid label-source choice this epoch
-        ds._mixing = ((label_source == "foldx+baddg") or (mix_caches is not None)
-                      or (crowd_teachers is not None))  # mix/crowd-multi ONLY in train loop
-        if label_source == "foldx+baddg":      # sanity: realized split this epoch (no graph loads)
-            _nb = sum(1 for c, ok in ds.mix_avail.items() if ok and ds._coin(c) < ds.mix_prob)
-            _na = sum(1 for ok in ds.mix_avail.values() if ok)
-            print(f"[mix] epoch {epoch}: {_nb}/{_na} avail -> BA-DDG, {_na - _nb} -> FoldX; "
-                  f"{len(ds.paths) - _na} no-baddg always-FoldX", flush=True)
-        elif mix_caches is not None and epoch == 0:  # sanity: realized multi-source split (generic)
-            from collections import Counter
-            _cnt = Counter()
-            for c, av in ds.mix_avail_multi.items():
-                k = min(int(ds._coin(c) * len(av)), len(av) - 1) if av else 0
-                _cnt[av[k].parent.name] += 1
-            print(f"[mix3] epoch 0 realized split by source cache: {dict(_cnt)}", flush=True)
-        sub_rng = np.random.default_rng(cfg.train.seed * 7919 + epoch) if subsample_on else None
+        ds.set_epoch(epoch)
+        ds._mixing = False
+        sub_rng = None
         tot, nb = 0.0, 0
         w_sum, wz_sum, w_n = 0.0, 0.0, 0     # L2RW/MW-Net per-epoch weight stats (collapse watch)
         for batch in loader:
             b = to_device(batch, device)
-            if train_refshift_sampler is not None:
-                # fresh per-step reference-shift of the FoldX train batch (input aa_idx + label)
-                ts_rng = np.random.default_rng(cfg.train.seed * 40_503_103 + gstep)
-                _y, _aa, _m = train_refshift_sampler.apply(b, ts_rng)
-                b = {**b, "y": _y, "aa_idx": _aa, "mask": _m}
             eff_mask = mode_mask(b["mask"], mode)
-            if subsample_on:                       # per-complex stab subsampling (re-drawn each epoch)
-                _dbg = epoch == 0 and nb == 0
-                _pre = int(eff_mask.sum().item()) if _dbg else 0
-                eff_mask = stab_subsample_mask(b["y"], eff_mask, b["batch"], subsample_frac,
-                                               cfg.train.stab_subsample_thresh, sub_rng)
-                if _dbg:
-                    _post = int(eff_mask.sum().item())
-                    _stab = int(((b["y"] < cfg.train.stab_subsample_thresh) & (eff_mask > 0)).sum().item())
-                    print(f"[subsample] ep0 batch0: labeled {_pre} -> {_post} cells "
-                          f"({_stab} stab = {100*_stab/max(_post,1):.1f}%)", flush=True)
             # per-step auxiliary ranking-loss closure: maps a forward's head output -> the
             # weighted ListMLE term on THIS batch's labelled cells. Re-seeded per step (fresh
             # lists) and reused by whichever step path runs (standard/L2RW/MW-Net/SGN). None = off.
             aux_loss_fn = None
-            if ranking_on and not ranking_main_on:      # OLD additive ListMLE auxiliary only
-                rk_rng = np.random.default_rng(cfg.train.seed * 6_700_417 + gstep)
-                def aux_loss_fn(logits, bb, _mask=eff_mask, _rng=rk_rng):
-                    return cfg.train.ranking_loss_weight * listwise_ranking_loss(
-                        pred_ddg_fn(logits), bb["y"], _mask, bb["batch"],
-                        n_lists=cfg.train.ranking_n_lists, list_size=cfg.train.ranking_list_size,
-                        min_list=cfg.train.ranking_min_list, gap=cfg.train.ranking_gap,
-                        anchor_thresh=cfg.train.ranking_anchor_thresh,
-                        anchor_fallback=cfg.train.ranking_anchor_fallback, rng=_rng)
             if stab_rank_on:                            # STAB-TAIL ranking aux (composes with any above)
                 _prev_aux = aux_loss_fn
                 def aux_loss_fn(logits, bb, _mask=eff_mask, _prev=_prev_aux):
@@ -1614,25 +949,6 @@ def main() -> int:
                         thresh=cfg.train.stab_rank_thresh, margin=cfg.train.stab_rank_margin,
                         neg_cap=cfg.train.stab_rank_neg_cap)
                     return srl if _prev is None else _prev(logits, bb) + srl
-            if wpp_on:                                  # WITHIN-POSITION pairwise-diff aux (composes with above)
-                _prev_aux_wpp = aux_loss_fn
-                def aux_loss_fn(logits, bb, _mask=eff_mask, _prev=_prev_aux_wpp):
-                    wl = cfg.train.wpp_weight * within_position_pair_loss(
-                        logits, bb["y"], _mask, centers=dist_centers,
-                        lo=cfg.data.dist_lo, hi=cfg.data.dist_hi, beta=cfg.train.wpp_beta)
-                    return wl if _prev is None else _prev(logits, bb) + wl
-            if ddgsrc_rank_on:                          # DDGSRC within-complex ranking (composes with above)
-                _prev_aux_ds = aux_loss_fn
-                def aux_loss_fn(logits, bb, _prev=_prev_aux_ds):
-                    if "rank_mask" not in bb:
-                        return _prev(logits, bb) if _prev is not None else logits.sum() * 0.0
-                    rl = cfg.train.ddgsrc_rank_weight * masked_within_complex_rank_loss(
-                        ddgsrc_pred_ddg_fn(logits), bb["y"], bb["rank_mask"], bb.get("binding"),
-                        bb["batch"], tau=cfg.train.ddgsrc_rank_tau, gap=cfg.train.ddgsrc_rank_gap,
-                        gap_cap=cfg.train.ddgsrc_rank_gap_cap,
-                        nonbinder_cap=cfg.train.ddgsrc_rank_nonbinder_cap,
-                        min_variants=cfg.train.ddgsrc_rank_min_variants)
-                    return rl if _prev is None else _prev(logits, bb) + rl
             wstats = None
             out = None
             if use_metalearn:
@@ -1643,172 +959,28 @@ def main() -> int:
                     vmask = meta_cell_sampler.sample(rng_mv)
                 elif cfg.train.meta_val_batch <= 0:
                     vb, vmask = meta_val_full
-                    if refshift_sampler is not None:
-                        # fresh per-step reference-shift: re-reference <=cap residues/CDR. Consistent
-                        # (input+label): the node's native residue (aa_idx) becomes the drawn ref AND
-                        # the ddG target shifts by -ddG(ref). IF logits (backbone) / coords (CA) unchanged.
-                        rs_rng = np.random.default_rng(cfg.train.seed * 2_654_435_761 + gstep)
-                        y_s, vmask, aaidx_s = refshift_sampler.apply(rs_rng)
-                        vb = {**vb, "y": y_s, "aa_idx": aaidx_s}
                 else:
                     k = min(cfg.train.meta_val_batch, len(meta_val_items))
                     sel = [meta_val_items[i] for i in
                            np.random.choice(len(meta_val_items), k, replace=False)]
                     vb = to_device(collate(sel), device)
                     vmask = mode_mask(vb["mask"], mode)
-                if subsample_on and meta_cell_sampler is None:
-                    # apply the SAME per-complex stab subsampling to the meta-VAL mask (on DMS ΔΔG)
-                    # so L2RW's meta-objective is stab-focused too (upweight is already in loss_fn).
-                    vmask = stab_subsample_mask(vb["y"], vmask, vb["batch"], subsample_frac,
-                                                cfg.train.stab_subsample_thresh, sub_rng)
-                if cfg.train.meta_method == "ieg":
-                    # IEG (Zhang 2020): re-weight + re-label with CA-jitter consistency pseudo-labels.
-                    # First ieg_warmup_epochs run the standard step (out stays None) so g(x) is sane.
-                    if epoch >= cfg.train.ieg_warmup_epochs:
-                        # v2 manifold mixup: sample a small probe subset (leak-free -- meta_val_items =
-                        # DMS meta_cids + leak-free SKEMPI) to pool with the train batch in embedding space.
-                        mixup_probe = None
-                        if cfg.train.ieg_use_mixup and int(cfg.train.ieg_mixup_probe_k) > 0:
-                            rng_mx = np.random.default_rng(cfg.train.seed * 20_000_003 + gstep)
-                            kmx = min(int(cfg.train.ieg_mixup_probe_k), len(meta_val_items))
-                            sel = [meta_val_items[i] for i in
-                                   rng_mx.choice(len(meta_val_items), kmx, replace=False)]
-                            b_p = to_device(collate(sel), device)
-                            mixup_probe = (b_p, mode_mask(b_p["mask"], mode))
-                        out = ieg_step(model, b, eff_mask, vb, vmask, loss_fn,
-                                       opt, cfg, alpha, val_alpha=meta_val_alpha_vec,
-                                       mixup_probe=mixup_probe)
-                elif cfg.train.meta_method == "mwnet":
-                    out = mwnet_step(model, wnet, b, eff_mask, vb, vmask, loss_fn,
-                                     opt, opt_w, cfg, alpha, aux_loss_fn=aux_loss_fn)
-                elif ranking_main_on:
-                    # ListNet is the MAIN objective under L2RW: per-complex ListNet is the reweighted
-                    # base and the clean DMS meta-val is ListNet too. If NOT ce_free, a distribution_ce
-                    # anchor is added AFTER reweighting, dynamically rescaled to value ListNet:CE=ratio:1.
-                    _ce_aux = None if ranking_ce_free else (
-                        lambda lg, bb, m: loss_fn(lg, bb["y"], m, gamma=cfg.train.gamma, alpha=alpha))
-                    out = reweight_step(model, b, eff_mask, vb, vmask, loss_fn,
-                                        opt, cfg, alpha,
-                                        base_fn=listnet_base_fn, val_loss_override=listnet_mean_fn,
-                                        ce_aux_fn=_ce_aux, ce_ratio=float(cfg.train.ranking_main_ratio))
-                else:
-                    out = reweight_step(model, b, eff_mask, vb, vmask, loss_fn,
-                                        opt, cfg, alpha,   # None if batch has no labels
-                                        # val-distribution alpha (class-balances the imbalanced
-                                        # meta-val target); None when meta_val_alpha is off.
-                                        val_alpha=meta_val_alpha_vec, aux_loss_fn=aux_loss_fn)
+                out = reweight_step(model, b, eff_mask, vb, vmask, loss_fn,
+                                    opt, cfg, alpha,   # None if batch has no labels
+                                    # val-distribution alpha (class-balances the imbalanced
+                                    # meta-val target); None when meta_val_alpha is off.
+                                    val_alpha=meta_val_alpha_vec, aux_loss_fn=aux_loss_fn)
             if out is not None:
                 lv, wmean, wzero = out
                 wstats = (wmean, wzero)
                 w_sum += wmean; wz_sum += wzero; w_n += 1     # accumulate for per-epoch weight report
-            elif use_sgn:
-                # SGN step: heteroscedastic Gaussian NLL on the EMA-shifted FoldX target.
-                mu, logvar = model(b, return_var=True)        # [N,20,1], [N,20]
-                with torch.no_grad():
-                    mu_ema = ema_model(b).reshape(b["y"].shape)   # [N,20] teacher mean
-                t = b["y"]
-                w = 1.0 - cfg.train.sgn_alpha ** epoch        # 0 at epoch 0 -> grows toward 1
-                t_shift = t - w * (t - mu_ema)                # = α^e·t + (1-α^e)·μ_EMA
-                loss = masked_sgn_nll_loss(mu, logvar, t_shift, eff_mask,
-                                           logvar_min=cfg.train.sgn_logvar_min,
-                                           logvar_max=cfg.train.sgn_logvar_max)
-                if aux_loss_fn is not None:      # aux ranking term on the SGN mean head (mu = E[ΔΔG])
-                    loss = loss + aux_loss_fn(mu, b)
-                if not torch.isfinite(loss):     # fail fast -- do NOT silently skip
-                    raise RuntimeError(
-                        f"non-finite SGN loss ({loss.item()}) at epoch {epoch} step "
-                        f"{gstep+1}; aborting (cids in batch: {batch['cids'][:8]})")
-                opt.zero_grad()
-                loss.backward()
-                clip_grad_norm_(model.parameters(), GRAD_CLIP_NORM)
-                opt.step()
-                with torch.no_grad():            # EMA weight update (teacher tracks student)
-                    d = cfg.train.sgn_ema_decay
-                    for ep_, p in zip(ema_model.parameters(), model.parameters()):
-                        ep_.mul_(d).add_(p.detach(), alpha=1.0 - d)
-                lv = float(loss.item())
-            elif mixture_on:
-                # teacher_mixture step: one forward -> distogram logits; the target is ONE combined
-                # distribution per cell = availability-weighted MEAN of the 4 teachers' (scale-aligned)
-                # soft-bin distograms. CE against that fixed mixture (= de-randomised 4-mix switching).
-                logits = model(b)                                     # [N,20,d]
-                ym, mm = b["y_multi"], b["mask_multi"]                # [N,K,20]
-                mus, sds, ref_mu, ref_sd = mix_align_t
-                base_mask = eff_mask                                  # [N,20] (FoldX mask, post mode/subsample)
-                valid = base_mask.reshape(-1).bool()                  # [N*20]
-                dd = logits.shape[-1]
-                qbar = wsum = None
-                for t in range(ym.shape[1]):
-                    yt = (ym[:, t, :] - mus[t]) / sds[t] * ref_sd + ref_mu          # aligned [N,20]
-                    dist_t = soft_bin_target(yt, base_mask, lo=cfg.data.dist_lo,
-                                             hi=cfg.data.dist_hi, d=dd)             # [M,d] (base-valid order)
-                    at = mm[:, t, :].reshape(-1)[valid].unsqueeze(1)               # [M,1] teacher availability
-                    qbar = at * dist_t if qbar is None else qbar + at * dist_t
-                    wsum = at.clone() if wsum is None else wsum + at
-                qbar = qbar / wsum.clamp(min=1.0)                     # per-cell mean over present teachers
-                loss = masked_distribution_ce_target(logits, qbar, base_mask)
-                if not torch.isfinite(loss):     # fail fast -- do NOT silently skip
-                    raise RuntimeError(
-                        f"non-finite mixture loss ({loss.item()}) at epoch {epoch} step "
-                        f"{gstep+1}; aborting (cids in batch: {batch['cids'][:8]})")
-                opt.zero_grad()
-                loss.backward()
-                clip_grad_norm_(model.parameters(), GRAD_CLIP_NORM)
-                opt.step()
-                lv = float(loss.item())
-            elif crowd_on:
-                # Crowd-layer step: one forward -> distogram logits; every teacher supervises the
-                # SAME logits through its affine-corrected label (soft-bin CE), averaged over the
-                # teachers present in this batch. z (=logits) is the shared debiased bottleneck.
-                logits = model(b)                                     # [N,20,d]
-                ym, mm = b["y_multi"], b["mask_multi"]                # [N,K,20]
-                K = ym.shape[1]
-                terms, present = [], 0
-                for t in range(K):
-                    if float(mm[:, t, :].sum()) == 0.0:               # teacher absent from this batch
-                        continue
-                    yc = model.crowd_correct(ym[:, t, :], t)          # affine-corrected target [N,20]
-                    terms.append(crowd_ce_fn(logits, yc, mm[:, t, :], gamma=cfg.train.gamma, alpha=alpha))
-                    present += 1
-                loss = torch.stack(terms).mean() if terms else logits.sum() * 0.0
-                if not torch.isfinite(loss):     # fail fast -- do NOT silently skip
-                    raise RuntimeError(
-                        f"non-finite crowd loss ({loss.item()}) at epoch {epoch} step "
-                        f"{gstep+1}; aborting (cids in batch: {batch['cids'][:8]})")
-                opt.zero_grad()
-                loss.backward()
-                clip_grad_norm_(model.parameters(), GRAD_CLIP_NORM)
-                opt.step()
-                lv = float(loss.item())
             else:
                 # standard ddG mean-loss step (baseline path, and meta empty-batch fallback)
                 pred = model(b)
-                if ranking_ce_free:
-                    # ListNet is the SOLE loss (no CE at all): mean ListNet over the batch's complexes.
-                    loss = listnet_mean_fn(pred, b, eff_mask)
-                elif ranking_main_on:
-                    # ListNet is MAIN; distribution_ce is AUX, rescaled EVERY step from the two
-                    # losses' DETACHED magnitudes so the ACTUAL contributed values are exactly
-                    # ratio:1 (ListNet:CE). w_ce = (1/ratio)·|L_listnet| / |L_ce|.
-                    l_ce = loss_fn(pred, b["y"], eff_mask, gamma=cfg.train.gamma, alpha=alpha)
-                    l_ln = listnet_ranking_loss(
-                        pred_ddg_fn(pred), b["y"], eff_mask, b["batch"],
-                        tau_pred=cfg.train.listnet_tau_pred,
-                        tau_true=cfg.train.listnet_tau_true,
-                        min_list=cfg.train.ranking_min_list)
-                    w_ce = (l_ln.detach() / (float(cfg.train.ranking_main_ratio)
-                                             * (l_ce.detach() + 1e-8)))
-                    loss = l_ln + w_ce * l_ce
-                    if epoch == 0 and nb == 0:   # sanity: confirm realized value ratio == ratio:1
-                        _c_ln, _c_ce = float(l_ln), float(w_ce * l_ce)
-                        print(f"[ranking-main] ep0 b0: L_listnet={float(l_ln):.4f} L_ce={float(l_ce):.4f} "
-                              f"w_ce={float(w_ce):.4f} -> contrib ListNet={_c_ln:.4f} : CE={_c_ce:.4f} "
-                              f"(ratio {_c_ln/max(_c_ce,1e-8):.2f}:1)", flush=True)
-                else:
-                    loss = loss_fn(pred, b["y"], eff_mask,
-                                   gamma=cfg.train.gamma, alpha=alpha)
-                    if aux_loss_fn is not None:  # aux ranking term reuses this forward's output
-                        loss = loss + aux_loss_fn(pred, b)
+                loss = loss_fn(pred, b["y"], eff_mask,
+                               gamma=cfg.train.gamma, alpha=alpha)
+                if aux_loss_fn is not None:  # aux ranking term reuses this forward's output
+                    loss = loss + aux_loss_fn(pred, b)
                 if not torch.isfinite(loss):     # fail fast -- do NOT silently skip
                     raise RuntimeError(
                         f"non-finite loss ({loss.item()}) at epoch {epoch} step "
@@ -1827,28 +999,6 @@ def main() -> int:
                     wlog["train/w_mean"], wlog["train/w_frac_zero"] = wstats
                 wb.log(wlog)
 
-        # dG ranking pass: build cross-cluster pairs (one rep / (ab,ag) group, re-drawn
-        # over rounds), then margin-rank them so the scalar score tracks binding strength.
-        dg_train_loss_val = None
-        if use_dg_head:
-            rng_tr = np.random.default_rng(cfg.train.seed * 7919 + epoch)
-            group_ag = {g: g[1] for g in dg_train_groups}     # (ab,ag) -> ag_cluster
-            inter = match_pairs(dg_train_groups, dg_train_value, dg_train_gap,
-                                cfg.train.dg_match_rounds, rng_tr, group_ag=group_ag)
-            intra = match_intra_pairs(dg_train_groups, group_ag, dg_train_value, dg_train_gap,
-                                      cfg.train.dg_intra_per_cluster, rng_tr)
-            if epoch == 0:
-                print(f"[train] dG pairs/epoch: inter(cross-antigen)={len(inter)} "
-                      f"intra(within-antigen, <=K={cfg.train.dg_intra_per_cluster})={len(intra)}",
-                      flush=True)
-            pairs = inter + intra
-            rng_tr.shuffle(pairs)
-            if cfg.train.dg_max_pairs:
-                pairs = pairs[:cfg.train.dg_max_pairs]
-            dg_train_loss_val = dg_ranking_pass(
-                model, pairs, dg_train_value, device, opt,
-                margin=cfg.train.dg_margin, batch_pairs=cfg.train.dg_batch_pairs,
-                epoch=epoch, weight=cfg.train.dg_loss_weight)
         sched.step()
 
         ds._mixing = False                     # eval_loader shares ds: freeze train-metric to FoldX
@@ -1856,7 +1006,6 @@ def main() -> int:
         rec = {"epoch": epoch, "loss": tot / max(nb, 1),
                "train_acc": tr["acc"], "train_macro_f1": tr["macro_f1"]}
         hm = None
-        dgv = dgt = None
         if use_dms_val:
             vm = evaluate(eval_model, meta_cids, by_cid, device, mode=mode, reg=reg_mode, dist=dist_lh)
             ad = vm.get("auroc_destab_vs_rest")
@@ -1888,35 +1037,10 @@ def main() -> int:
                            test_per_ab_spearman=hm.get("per_ab_spearman"),
                            test_ef_per_cid_05=hm.get("enrich_per_cid_05"),
                            test_ef_per_cid_10=hm.get("enrich_per_cid_10"))
-        if use_dg_head:
-            # dG eval: Spearman(score, log Kd) over one rep / (ab,ag) group + pairwise
-            # ranking accuracy on the matched cross-cluster pairs (re-sampled each epoch).
-            rng = np.random.default_rng(cfg.train.seed * 100003 + epoch)
-            dgv = dg_rank_eval(model, dg_val_groups, dg_val_value, device, rng,
-                               min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
-                               batch_size=cfg.train.batch_size)
-            rec.update(val_dg_spearman=dgv["spearman"], val_dg_rank_acc=dgv["rank_acc"],
-                       val_dg_rank_acc_intra=dgv["rank_acc_intra"], val_dg_n=dgv["n"])
-            if dg_test_groups:                     # leak-free held-out dG, watched each epoch
-                dgt = dg_rank_eval(model, dg_test_groups, dg_val_value, device, rng,
-                                   min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
-                                   batch_size=cfg.train.batch_size)
-                rec.update(test_dg_spearman=dgt["spearman"], test_dg_rank_acc=dgt["rank_acc"],
-                           test_dg_rank_acc_intra=dgt["rank_acc_intra"])
         skempi_rho = None
-        if cfg.train.select_skempi:                # eval on the leak-free SKEMPI AB/AG set (643)
-            from bench.skempi_eval import skempi_pooled_spearman
-            skempi_rho = skempi_pooled_spearman(model, device)
-            rec.update(skempi_spearman=skempi_rho)
         # checkpoint-selection score (also drives early-stop): dG-affinity Spearman when the
-        # dG head is on -- held-out TEST fold if select_on=="test" (else VAL fold); else the
         # DMS ddG selection (meta-val by default, held-out if select_on=="test").
-        if cfg.train.select_skempi:                # SKEMPI pooled Spearman drives selection
-            score = skempi_rho if (skempi_rho is not None and skempi_rho == skempi_rho) else -1.0
-        elif use_dg_head:
-            dgsel = dgt if (cfg.train.select_on == "test" and dgt is not None) else dgv
-            score = dgsel["spearman"] if dgsel["spearman"] == dgsel["spearman"] else -1.0  # NaN-safe
-        elif use_dms_val:
+        if use_dms_val:
             src = hm if (cfg.train.select_on == "test" and hm is not None) else vm
             sad = src.get("auroc_destab_vs_rest")
             sas = src.get("auroc_stab_vs_rest")
@@ -1964,12 +1088,7 @@ def main() -> int:
                 if hm.get("enrich_ef10_05") is not None:   # tracked every epoch: EF@10% at -0.5 and -1.0
                     msg += (f" TESTEF@10[<-.5 {_f(hm.get('enrich_ef10_05'))}(nT{hm.get('enrich_n_05')}) "
                             f"<-1 {_f(hm.get('enrich_ef10_10'))}(nT{hm.get('enrich_n_10')})]")
-        if dgv is not None:
-            msg += (f" | dGtrLoss {dg_train_loss_val:.3f} dGvalRho {_f(dgv['spearman'])} "
-                    f"rankAcc(inter/intra) {_f(dgv['rank_acc'])}/{_f(dgv['rank_acc_intra'])}")
-            if dgt is not None:
-                msg += (f" || dG-TESTrho {_f(dgt['spearman'])} "
-                        f"rankAcc(inter/intra) {_f(dgt['rank_acc'])}/{_f(dgt['rank_acc_intra'])}")
+
         if skempi_rho is not None:
             msg += f" || SKEMPIrho {_f(skempi_rho)}"
         print(msg, flush=True)
@@ -2006,15 +1125,6 @@ def main() -> int:
                                   ("enrich_ef10_10", "test/ef10_lt10")]:
                         if hm.get(k) is not None:
                             wlog[kk] = hm[k]
-            if dgv is not None:
-                wlog.update({"dg/train_loss": dg_train_loss_val,
-                             "dg_val/spearman": dgv["spearman"],
-                             "dg_val/rank_acc": dgv["rank_acc"],
-                             "dg_val/rank_acc_intra": dgv["rank_acc_intra"]})
-                if dgt is not None:
-                    wlog.update({"dg_test/spearman": dgt["spearman"],
-                                 "dg_test/rank_acc": dgt["rank_acc"],
-                                 "dg_test/rank_acc_intra": dgt["rank_acc_intra"]})
             wb.log(wlog)
 
         if cfg.train.save_epoch_ckpts:                # per-epoch snapshot for fixed-epoch OOF analysis
@@ -2059,10 +1169,7 @@ def main() -> int:
                 break
 
     (run_dir / "history.json").write_text(json.dumps(history, indent=2))
-    if use_dg_head:
-        sel_name = (f"dG-affinity {'held-out-TEST' if cfg.train.select_on == 'test' else 'VAL'} "
-                    f"Spearman")
-    elif use_dms_val:
+    if use_dms_val:
         sel_name = (f"held-out-test {cfg.train.select_metric}"
                     if cfg.train.select_on == "test"
                     else f"DMS-val {cfg.train.select_metric}")
@@ -2071,7 +1178,7 @@ def main() -> int:
     print(f"[train] best {sel_name} {best_score:.3f} @ epoch {best_epoch} "
           f"-> {run_dir/'best.pt'}")
 
-    if use_dms_val or use_dg_head:
+    if use_dms_val:
         ckpt = torch.load(run_dir / "best.pt", map_location=device,
                           weights_only=False)
         model.load_state_dict(ckpt["model_state"])
@@ -2099,24 +1206,6 @@ def main() -> int:
             lf = [c for c in meta_cids if c not in excl]
             print(f"\n[DMS leak-free] {len(lf)} complexes (dropped {len(meta_cids)-len(lf)})")
             print_metrics("DMS-leakfree", evaluate(model, lf, by_cid, device, mode=mode))
-    dgv = None
-    if use_dg_head:
-        rng = np.random.default_rng(cfg.train.seed)
-        dgv = dg_rank_eval(model, dg_val_groups, dg_val_value, device, rng,
-                           min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
-                           batch_size=cfg.train.batch_size)
-        print(f"\n=== best model on dG (affinity ranking) ===\n[dG val]  "
-              f"Spearman {dgv['spearman']:+.3f}  rankAcc inter {dgv['rank_acc']:.3f} "
-              f"(p={dgv['n_pairs']}) / intra {dgv['rank_acc_intra']:.3f} "
-              f"(p={dgv['n_pairs_intra']})  n {dgv['n']}", flush=True)
-        if dg_test_groups:
-            dgt = dg_rank_eval(model, dg_test_groups, dg_val_value, device, rng,
-                               min_gap=dg_val_gap, rounds=cfg.train.dg_match_rounds,
-                               batch_size=cfg.train.batch_size)
-            print(f"[dG HELDOUT-test]  Spearman {dgt['spearman']:+.3f}  "
-                  f"rankAcc inter {dgt['rank_acc']:.3f} (p={dgt['n_pairs']}) / "
-                  f"intra {dgt['rank_acc_intra']:.3f} (p={dgt['n_pairs_intra']})  "
-                  f"n {dgt['n']}", flush=True)
 
     if wb is not None:
         summ = {"best/epoch": best_epoch}
@@ -2128,12 +1217,5 @@ def main() -> int:
                           ("auroc_stab_vs_rest", "best/val_auroc_stab")]:
                 if vbest.get(k) is not None:
                     summ[kk] = vbest[k]
-        if use_dg_head and dgv is not None:
-            summ["best/dg_val_spearman"] = dgv["spearman"]
-        wb.summary.update(summ)
-        wb.finish()
-    return 0
-
-
 if __name__ == "__main__":
     raise SystemExit(main())

@@ -31,7 +31,6 @@ model:
   dropout: 0.1
   n_targets: 20
   n_classes: 32
-  target_aware_head: false
 
 train:
   epochs: 60
@@ -49,13 +48,11 @@ train:
                               # `--set train.save_epoch_ckpts=true`, aggregate e*, then prune to ep{e*}.
   num_workers: 4
   seed: 0
-  max_graphs: 0
   init_ckpt: ""               # set per fold: Phase-I fold-f ep{e1*}.pt (warm-start)
   use_metalearn: true         # L2RW reweighting of FoldX, guided by real ΔΔG
   meta_lr: 1.0e-3
   meta_val_batch: 0
   meta_val_source: dms+skempi # reweighting target = DMS meta folds UNION leak-free SKEMPI
-  meta_val_skempi_abag: false # full leak-free all-PPI SKEMPI pool (309)
   meta_val_alpha: false
   meta_weight_unit: entry
   cv_folds: 5
