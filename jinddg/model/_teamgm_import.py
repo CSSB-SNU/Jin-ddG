@@ -26,9 +26,11 @@ import sys
 import types
 from pathlib import Path
 
-# team-gm is a SUBMODULE at the repository root, which is two levels up from jinddg/model/ since
-# the 2026-08-31 restructure (it was one level up when egnn/ sat at the root).
-_TEAMGM_SRC = Path(__file__).resolve().parents[2] / "team-gm" / "src"
+# team-gm is a SUBMODULE, vendored NEXT TO this file (jinddg/model/team-gm) since 2026-08-31 --
+# only jinddg.model.model_multi_mut uses it, so it sits with its one consumer rather than at the
+# repository root. `.parent`, not parents[N]: a depth-counting anchor is what breaks silently every
+# time this file moves, and it has moved twice already.
+_TEAMGM_SRC = Path(__file__).resolve().parent / "team-gm" / "src"
 
 
 def _install_stub(name: str, attrs: dict[str, object]) -> None:
