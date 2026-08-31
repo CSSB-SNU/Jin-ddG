@@ -69,9 +69,9 @@ num_workers: 4
 
 seed: 0
 
-# path to a best.pt: load model_state before training
-# (fine-tune); "" = train from scratch
-init_ckpt: /home/psh/MetaLearning/runs/ctx6/gpnu15_ce_20260817_122658/best.pt
+# Warm-start checkpoint; "" = train from scratch. Left EMPTY on purpose: the path is
+# machine-specific, and every launcher passes it with --set train.init_ckpt=<path>.
+init_ckpt: ""
 
 # True -> load init_ckpt by NAME (strict=False) and SKIP the
 # model_kwargs-equality check, so a SUPER-SET architecture (e.g.

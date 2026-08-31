@@ -9,7 +9,9 @@
 #   bash run.slurm train v1     # full GPU training run named "v1"
 #   bash run.slurm eval v1 test # evaluate runs/v1/best.pt on the test split
 set -euo pipefail
-export PATH=/home/psh/.pixi/bin:$PATH
+# pixi is expected on PATH (or set PIXI_HOME); hardcoding an install prefix breaks on any other
+# machine, which is the same reason the package carries no absolute paths.
+command -v pixi >/dev/null || export PATH="${PIXI_HOME:-$HOME/.pixi}/bin:$PATH"
 cd "$(dirname "$0")"
 Q="-p h100 --qos=cssb_h100"
 cmd="${1:-}"; shift || true

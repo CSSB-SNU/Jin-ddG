@@ -3,11 +3,10 @@
 Everything the repo itself owns hangs off `HERE`, which is derived from this
 file's location -- never hardcode the checkout path.
 
-The EXTERNAL inputs (FoldX output, SKEMPI, the iAlign install) live outside the
-checkout and are machine-specific, so each one reads an environment variable and
-falls back to the path this project was developed against. Moving the repo, or
-running it on another machine, is then a matter of exporting the four vars
-listed in `_ext()` rather than editing this file.
+The EXTERNAL inputs (the FoldX tree, the prepared cache, SKEMPI) live outside the checkout and are
+machine-specific. NONE of them is hardcoded here: _ext() resolves each from $ENV, else
+configs/local.yaml (gitignored), else <repo>/<name>. Running on another machine is a matter of
+writing that file or exporting the variables, never of editing this one.
 """
 from __future__ import annotations
 
@@ -29,14 +28,30 @@ HERE = Path(__file__).resolve().parent.parent
 
 CONFIG_DIR = HERE / "configs"        # the YAML config + data tables
 
-def _ext(env: str, default: str) -> Path:
-    """An EXTERNAL data root: `$<env>` if set, else the development default.
+def _local() -> dict:
+    """configs/local.yaml if present: {name: absolute path} for this machine's data roots.
 
-    Deliberately does NOT check existence -- most consumers touch only one of
-    these roots, and failing at import time because an unrelated dataset is
-    absent would make the package unusable for everything else.
-    """
-    return Path(os.environ.get(env) or default)
+    Gitignored on purpose. The tracked package must carry NO absolute path (standing rule, user
+    2026-08-31) -- a recipient's checkout is not at this checkout's location and none of these
+    directories exist for them, so a baked-in default fails as a missing file mid-run rather than
+    at import. Machine paths live here or in the environment; the package itself stays portable."""
+    p = CONFIG_DIR / "local.yaml"
+    if not p.exists():
+        return {}
+    import yaml
+    return yaml.safe_load(p.read_text()) or {}
+
+
+_LOCAL = _local()
+
+
+def _ext(env: str, name: str) -> Path:
+    """An EXTERNAL data root: `$<env>`, else configs/local.yaml's `name`, else <repo>/<name>.
+
+    Deliberately does NOT check existence -- most consumers touch only one of these roots, and
+    failing at import because an unrelated dataset is absent would make the package unusable for
+    everything else."""
+    return Path(os.environ.get(env) or _LOCAL.get(name) or (HERE / name))
 
 # GRAPH namespace (MLGRAPH_NS). "" = original graphs; "_ctx6" = same target nodes plus a 6 A
 # context shell (y=IGNORE, mask=0, so context feeds message passing but never the loss). Every
@@ -91,7 +106,7 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass  # noqa: 
 # Where the prepared inputs live. CACHE_DIR is the one path a new machine sets.
 # ============================================================================
 
-FOLDX = _ext("MLDDG_FOLDX", "/home/psh/FoldX")
+FOLDX = _ext("MLDDG_FOLDX", "foldx")
 
 GRAPH_DIR = FOLDX / "data" / "graph_residue"        # input interface graphs (<cid>.pt)
 
@@ -105,14 +120,10 @@ DMS_CSV = FOLDX / "data" / "dms_point_mutations.csv"
 
 DMS_EXP_DIR = FOLDX / "data" / "dms_exp"
 
-# Every prepared input the model reads -- graphs, labels, IF logits, splits. It was hardcoded to the
-# scratch filesystem this project was developed on, which made the package unusable anywhere else;
-# it is the ONE path a recipient must set. Falls back to <repo>/cache, so a fresh clone works with
-# no environment at all, and then to the development location if that is what is actually there.
-_DEV_CACHE = Path("/public_data02/psh/affinity_cache")
-
-CACHE_DIR = (Path(os.environ["MLDDG_CACHE"]) if os.environ.get("MLDDG_CACHE")
-             else _DEV_CACHE if _DEV_CACHE.exists() else HERE / "cache")
+# Every prepared input the model reads -- graphs, labels, IF logits, splits. THE one path a new
+# machine sets, via $MLDDG_CACHE or configs/local.yaml; falls back to <repo>/cache so a fresh clone
+# works with no environment at all.
+CACHE_DIR = _ext("MLDDG_CACHE", "cache")
 
 GRAPH_CACHE = CACHE_DIR / f"graphs{GRAPH_NS}"       # augmented graphs (coords+feat+label+mask)
 
@@ -181,11 +192,11 @@ GP_REG_GRAPH_CACHE = GENERAL_PROTEIN_DIR / f"graphs_reg{GRAPH_NS}"  # continuous
 
 # SKEMPI v2: graphs per chain-resolved #Pdb complex; the metaval pool is the leak-free subset
 # used as an L2RW reweighting target.
-SKEMPI_CSV = _ext("MLDDG_SKEMPI_CSV", "/home/psh/skempi_v2.csv")                       # ';'-delimited
+SKEMPI_CSV = _ext("MLDDG_SKEMPI_CSV", "skempi_v2.csv")          # ';'-delimited
 
 # the overlap-check workspace also holds the cleaned PDBs, so it is defined here rather than in the
 # mmseqs block below -- SKEMPI_PDB_DIR would otherwise forward-reference it
-SKEMPI_OVERLAP_DIR = _ext("MLDDG_SKEMPI_OVERLAP", "/home/psh/skempi_overlap_check")
+SKEMPI_OVERLAP_DIR = _ext("MLDDG_SKEMPI_OVERLAP", "skempi_overlap_check")
 
 SKEMPI_PDB_DIR = SKEMPI_OVERLAP_DIR / "PDBs"       # <PDBID>.pdb (cleaned)
 

@@ -116,3 +116,8 @@ assets/
 # so nothing in the package imports this directory -- verified by running training and inference
 # with it moved off disk. It stays here for reproducing the paper's caches from raw input.
 jinddg/data/
+
+# configs/local.yaml = THIS machine's data roots (FoldX tree, cache dir, SKEMPI csv). Gitignored
+# because the shipped package must carry no absolute path: a recipient's roots are not ours, and a
+# baked-in default fails as a missing file mid-run instead of at import.
+configs/local.yaml
