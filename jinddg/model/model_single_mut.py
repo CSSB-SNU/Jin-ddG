@@ -201,3 +201,27 @@ def build_model(model_kwargs: dict) -> nn.Module:
     dropped use_atom_graph / target_aware_head from every model_kwargs under runs/ctx6_nogipr, so
     nothing needs stripping at construction time any more."""
     return EGNN(**model_kwargs)
+
+# Decoding the head, not a loss: the distogram -> a scalar expected ddG. It lives with the
+# model because the multi-mutation head calls it to turn this model's frozen output into the
+# per-mutation term it composes, and 57 drivers read it the same way. The losses moved to
+# jinddg/train/losses.py on 2026-08-31; this went the other way.
+def expected_ddg_from_logits(logits: torch.Tensor, lo: float = -4.0,
+                             hi: float = 8.0, centers=None) -> torch.Tensor:
+    """Reduce ΔΔG-distribution logits [..., d] to a scalar expected ΔΔG [...]:
+    E[ΔΔG] = sum_i softmax(logits)_i * center_i.
+
+    Uniform bins: center_i = lo + (i+0.5)*(hi-lo)/d (from lo/hi). NON-UNIFORM bins: pass `centers`
+    (len d, e.g. per-bin data means) -- lo/hi are ignored and these are used verbatim. Using the
+    per-bin MEAN ΔΔG (not the geometric midpoint) keeps E[ΔΔG] unbiased on wide/uneven bins."""
+    d = logits.shape[-1]
+    if centers is not None:
+        cen = torch.as_tensor(centers, device=logits.device, dtype=logits.dtype)
+        assert cen.numel() == d, f"centers len {cen.numel()} != n_bins {d}"
+    else:
+        width = (hi - lo) / d
+        cen = lo + (torch.arange(d, device=logits.device, dtype=logits.dtype) + 0.5) * width
+    p = torch.softmax(logits, dim=-1)
+    return (p * cen).sum(dim=-1)
+
+

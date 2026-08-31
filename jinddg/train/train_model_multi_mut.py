@@ -43,7 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root, for 
 from jinddg import config as C
 from collections import defaultdict
 from jinddg.dataset import attach_if, attach_mpnn, collate, to_device
-from jinddg.model.losses import (masked_distribution_ce_loss, within_complex_rank_loss,
+from jinddg.train.losses import (masked_distribution_ce_loss, within_complex_rank_loss,
                          composed_tailmass_rank_loss)
 from jinddg.model.model_multi_mut import PairformerEpi, N_AA
 from jinddg.evaluation.multi_mut_data import attach_geom, build_combo_arrays, load_dms_double, load_dms_multi

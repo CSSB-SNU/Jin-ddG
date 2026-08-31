@@ -23,12 +23,10 @@ __pycache__/
 #   /cache   = the machine-specific symlink to the real cache dir on /public_data02
 #              (the `cache/` pattern alone does not match the symlink itself)
 #   runs/    = training run dirs (checkpoints, train.log, config.json, history.json)
-#   ckpt/    = retired checkpoint tree, kept only for its json sidecars
 #   figures/ = every rendered result; the live generation is figures/agseq40_wcontext
 cache/
 /cache
 runs/
-ckpt/
 figures/
 
 # Large binaries and per-run artifacts, wherever they appear.

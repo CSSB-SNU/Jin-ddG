@@ -25,7 +25,7 @@ import torch.nn.functional as F
 
 from jinddg import config as C
 from jinddg.model.model_single_mut import build_model
-from jinddg.model.losses import expected_ddg_from_logits
+from jinddg.model.model_single_mut import expected_ddg_from_logits
 from jinddg.model._teamgm_import import ImplementationType, OuterProduct, PairformerBlock
 
 N_AA = 20          # target-AA axis = config.AA_ORDER[:20]  -- NOT config.N_AA, which is 21

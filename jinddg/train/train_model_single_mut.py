@@ -35,10 +35,10 @@ from jinddg import config as C
 from jinddg.dataset import (GraphDataset, build_dms_val_items, class_counts, collate,
                             set_if_autobuild,
                      mode_mask, to_device)
-from jinddg.model import (build_model, masked_distribution_ce_loss,
-                  masked_distribution_emd_loss, expected_ddg_from_logits,
-                  masked_stab_rank_loss, masked_within_complex_rank_loss)
-from jinddg.model.losses import inverse_freq_alpha
+from jinddg.model import build_model, expected_ddg_from_logits
+from jinddg.train.losses import (masked_distribution_ce_loss, masked_distribution_emd_loss,
+                                masked_stab_rank_loss, masked_within_complex_rank_loss,
+                                inverse_freq_alpha)
 from jinddg.evaluation.eval_dms import evaluate, load_dms_labels, print_metrics
 from jinddg.train.metalearn import BalancedCellSampler, reweight_step
 
