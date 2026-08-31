@@ -36,7 +36,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root (jinddg/<pkg>/x.py)
 from jinddg import config as C
 from jinddg.data_prep.dms_mapping import _aligner, best_chain_map, chain_seqs_from_json
-from jinddg.evaluation.eval_double_mut import load_dms_multi
+from jinddg.evaluation.multi_mut_data import load_dms_multi
 
 IU_WT = (C.HERE / "iu" / "esmfold2_antibody_export_2026-07-30"
          / "structures" / "scale20_wt")

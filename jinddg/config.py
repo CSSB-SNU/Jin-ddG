@@ -114,8 +114,11 @@ BADDG_GRAPH_CACHE = CACHE_DIR / f"graphs_baddg{GRAPH_NS}"
 # build_mpnn_bacycle_teachers.py). MPNN ΔΔG=-RT·Δlog P_bound; BA-cycle ΔΔG=-RT·(Δbound-Δunbound).
 MPNN_TEACHER_CACHE = CACHE_DIR / f"graphs_mpnn{GRAPH_NS}"
 BACYCLE_TEACHER_CACHE = CACHE_DIR / f"graphs_bacycle{GRAPH_NS}"
-# Double-mutation FoldX labels for the DoubleMutModel pair head (egnn/double_mut.py,
-# train_double_mut.py). FOLDX_DOUBLE_LABELS_JSONL = the FoldX-scored double-mutant binding ΔΔG
+# Double-mutation FoldX labels. RETIRED SURFACE: these fed the DoubleMutModel pair head, deleted
+# 2026-08-31. Kept only because analysis/plot_double_hist_dnu15.py and
+# analysis/scratch_check_dms_double_coverage.py still read them; both are prune candidates, and
+# nothing in the deployed multi-mutation path (PairformerEpi) touches either constant.
+# FOLDX_DOUBLE_LABELS_JSONL = the FoldX-scored double-mutant binding ΔΔG
 # over multimut_candidates (bench/foldx_multimut.py -> build_multimut_labels.py, n_mut==2 records;
 # schema {cid, combo_id, n_mut, muts:[{node_idx,aa_idx,wt_idx,mt_aa}], ddg, src:"foldx_multi"}).
 # DOUBLE_MUT_CACHE = those grouped per cid into sparse index tensors {idx_i,idx_j,aa_i,aa_j,wt_i,
@@ -124,9 +127,6 @@ BACYCLE_TEACHER_CACHE = CACHE_DIR / f"graphs_bacycle{GRAPH_NS}"
 FOLDX_DOUBLE_LABELS_JSONL = CACHE_DIR / "foldx_double_labels.jsonl"
 DOUBLE_MUT_CACHE = CACHE_DIR / "double_mut_foldx"
 
-
-def double_mut_path(cid: str) -> "Path":
-    return DOUBLE_MUT_CACHE / f"{cid}.pt"
 
 
 # FoldX TRIPLE (n_mut==3) pseudo-labels: foldx_multi_labels.jsonl holds {cid,combo_id,n_mut,muts:
@@ -588,7 +588,8 @@ DIST_BIN_SCHEMES = {
     },
     # dnu15: DOUBLE-mutation bin scheme (analysis/build_dnu15.py). Equal-FREQUENCY within each side of
     # 0 (hard edge) over the probe DMS double-mutant ΔΔG: 5 bins <0 + 10 bins >=0 (#>=0 = 2x #<0).
-    # Used by the DoubleMutModel's DOUBLE head only (the single head keeps nu15). Better-calibrated /
+    # RETIRED: was used by the DoubleMutModel DOUBLE head only (deleted 2026-08-31); the deployed
+    # epsilon head bins its residual UNIFORMLY over [-6,6]. Better-calibrated /
     # balanced bins for the wider, destab-skewed double distribution; 2 bins have center<-0.5.
     "dnu15": {
         "edges": [-6.0000, -0.7097, -0.4694, -0.2430, -0.1060, 0.0000, 0.1736, 0.3279, 0.5039,

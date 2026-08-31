@@ -46,7 +46,7 @@ from jinddg.dataset import attach_if, attach_mpnn, collate, to_device
 from jinddg.egnn.losses import (masked_distribution_ce_loss, within_complex_rank_loss,
                          composed_tailmass_rank_loss)
 from jinddg.egnn.pairformer_epi import PairformerEpi, N_AA
-from jinddg.evaluation.eval_double_mut import attach_geom, build_combo_arrays, load_dms_double, load_dms_multi
+from jinddg.evaluation.multi_mut_data import attach_geom, build_combo_arrays, load_dms_double, load_dms_multi
 from jinddg.evaluation.eval_pairformer_epi import evaluate, evaluate_generic, load_complex
 
 RUNS = C.RUNS_DIR
@@ -97,7 +97,7 @@ def _ctail_A(cid, lg_soft, nodes, aas, s_centers, res_centers, thresholds, dx=0.
 
 def gather_variants(cid: str, L: int, max_nmut: int = 0):
     """All experimental variants of a cid as (nodes[list], aas[list], ddg), doubles + n>=3,
-    validity-checked against the graph node count L. Uses eval_double_mut's DMS loaders.
+    validity-checked against the graph node count L. Uses multi_mut_data's DMS loaders.
     max_nmut>0 drops variants above that mutation count."""
     out = []
     for r in load_dms_double().get(cid, []):

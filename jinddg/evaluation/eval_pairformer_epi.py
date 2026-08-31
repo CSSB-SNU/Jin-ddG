@@ -6,7 +6,7 @@ Prediction for a variant M:  ΔΔG(M) = Σ_i s(i,a_i) + Σ_{i<j} g(d_ij)·ε(i,a
   * multi  (n>=3) -> DMS multi  ΔΔG (same src, binders)
 
 Reports per-antibody + pooled Spearman for the MODEL vs the ADDITIVE baseline (Σ s only, ε=0),
-so the epistasis head's contribution is isolated. Reuses eval_double_mut's DMS label loaders and
+so the epistasis head's contribution is isolated. Reuses multi_mut_data's DMS label loaders and
 build_combo_arrays. Per-complex (Pairformer is intra-complex); the EGNN + Pairformer forward run
 exactly once per complex and every variant gathers from the cached (s, z).
 
@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root, for 
 from jinddg import config as C
 from jinddg.dataset import attach_if, attach_mpnn, collate, to_device
 from jinddg.egnn.pairformer_epi import PairformerEpi, N_AA
-from jinddg.evaluation.eval_double_mut import (attach_geom, load_dms_double, load_dms_multi,
+from jinddg.evaluation.multi_mut_data import (attach_geom, load_dms_double, load_dms_multi,
                              build_combo_arrays)
 
 

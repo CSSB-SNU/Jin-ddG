@@ -27,10 +27,68 @@ from jinddg import config as C
 from jinddg.egnn.model import build_model
 from jinddg.egnn.losses import expected_ddg_from_logits
 from jinddg.egnn._teamgm_import import ImplementationType, OuterProduct, PairformerBlock
-from jinddg.egnn.pairformer_epistasis import build_pair_features, pair_input_dim
 
-N_AA = 20          # target-AA axis = config.AA_ORDER[:20]
+N_AA = 20          # target-AA axis = config.AA_ORDER[:20]  -- NOT config.N_AA, which is 21
 N_AA_IN = 21       # WT one-hot incl. X (=20)
+
+
+# --------------------------------------------------------------------------- #
+# Pair featurisation                                                          #
+#                                                                             #
+# Merged in from egnn/pairformer_epistasis.py on 2026-08-31. That module also  #
+# carried a PairformerEpistasis model predicting the full [L,L,400] double     #
+# grid directly; it was superseded by the residual PairformerEpi below, had no #
+# importer left, and its train/eval drivers were already gone from disk -- so  #
+# only its featuriser survives, and it now lives next to its one caller.       #
+# --------------------------------------------------------------------------- #
+def _rbf(dist: torch.Tensor, centers: torch.Tensor, width: float) -> torch.Tensor:
+    """Gaussian RBF expansion. dist[...] -> [..., K]."""
+    z = (dist.unsqueeze(-1) - centers) / width
+    return torch.exp(-z * z)
+
+
+# backbone-atom index in mpnn_X[L,4,3] (N, CA, C, O); we use N/CA/C
+_BB_ATOMS = (0, 1, 2)
+_N_ATOM_PAIRS = len(_BB_ATOMS) * len(_BB_ATOMS)     # 9 ordered (a,b) maps
+
+
+def pair_input_dim(relpos_k: int, rbf_k: int) -> int:
+    return (2 * relpos_k + 1 + 1) + _N_ATOM_PAIRS * rbf_k   # relpos one-hot (+inter-chain) + RBF maps
+
+
+def build_pair_features(d: dict, device, relpos_k: int, rbf_k: int,
+                        rbf_max: float) -> torch.Tensor:
+    """[L, L, pair_input_dim] relpos + backbone-atom RBF distance maps.
+
+    Uses mpnn_X (N/CA/C/O) gathered to graph-node order via mpnn_node_to_full, and
+    mpnn_residue_idx / mpnn_chain_enc for the relative-position encoding."""
+    n = int(d["num_nodes"])
+    n2f = d["mpnn_node_to_full"].to(device).long()
+    X = d["mpnn_X"].to(device).float()[n2f]                      # [L, 4, 3] per graph node
+    resid = d["mpnn_residue_idx"].to(device).long()[n2f]         # [L]
+    chain = d["mpnn_chain_enc"].to(device).long()[n2f]           # [L]
+
+    # ---- relative position encoding (AF2-style) + inter-chain bit ----
+    diff = (resid[:, None] - resid[None, :]).clamp(-relpos_k, relpos_k) + relpos_k   # [L,L] in 0..2k
+    same_chain = (chain[:, None] == chain[None, :])                                  # [L,L]
+    n_relbins = 2 * relpos_k + 1
+    relpos = F.one_hot(diff, num_classes=n_relbins).float()                          # [L,L,2k+1]
+    relpos = relpos * same_chain.unsqueeze(-1).float()                               # zero out cross-chain
+    inter = (~same_chain).float().unsqueeze(-1)                                      # [L,L,1]
+    relpos = torch.cat([relpos, inter], dim=-1)                                      # [L,L,2k+2]
+
+    # ---- backbone-atom pairwise RBF distance maps ----
+    centers = torch.linspace(0.0, rbf_max, rbf_k, device=device)
+    width = rbf_max / rbf_k
+    maps = []
+    for a in _BB_ATOMS:
+        xa = X[:, a, :]                                                             # [L,3]
+        for b in _BB_ATOMS:
+            xb = X[:, b, :]
+            dist = torch.cdist(xa, xb)                                              # [L,L]
+            maps.append(_rbf(dist, centers, width))                                 # [L,L,K]
+    rbf = torch.cat(maps, dim=-1)                                                   # [L,L,9K]
+    return torch.cat([relpos, rbf], dim=-1)                                         # [L,L,pair_in]
 
 
 class SoftGate(nn.Module):
