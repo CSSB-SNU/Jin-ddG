@@ -20,10 +20,12 @@ pandas = "*"
 gemmi = "*"              # read complex PDBs (CA coords) -- same as FoldX pipeline
 biopython = "*"          # Bio.Align.PairwiseAligner for DMS seq -> structure mapping
 scikit-learn = "*"       # f1 / confusion matrix / roc_auc metrics
-tqdm = "*"
 pyyaml = "*"             # YAML run configs
-matplotlib = "*"         # correlation / result plots
-easydict = ">=1.13,<2"
+matplotlib-base = "*"    # correlation / result plots. -base, NOT matplotlib: the full package pulls
+                         # pyside6 -> qt6-main, which is 11,044 files (19% of every file this
+                         # environment installs) for 313 MB of Qt we never load -- every figure
+                         # here is Agg. Install cost is metadata-bound, so that is the single
+                         # biggest lever on `pixi install` wall time.
 # team-gm Pairformer import-time deps (pure-python). Heavy/fragile ones
 # (lightning, cuequivariance_torch) are NOT installed -- only imported at module
 # top-level and never called under implementation=PYTORCH, so
@@ -32,8 +34,11 @@ einops = "*"             # team-gm layers (rearrange)
 pydantic = "*"           # Pairformer.Config BaseModel
 jaxtyping = "*"          # team_gm.typecheck shape annotations
 beartype = "*"           # team_gm.typecheck runtime checker
-wandb = "*"              # experiment tracking
-python-pptx = ">=1.0.2,<2"
+
+# NOT dependencies, on purpose. `wandb.enabled` still exists as a knob, but the import is lazy
+# and wrapped (a missing wandb prints "continuing without"), so tracking is opt-in: `pixi add
+# wandb`. tqdm and easydict had zero importers in this package; python-pptx is used only by two
+# deck-building scripts under analysis/, which is not shipped.
 
 [tasks]
 # All of these must be launched THROUGH SLURM, e.g.:

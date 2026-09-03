@@ -65,6 +65,21 @@ CONDA_OVERRIDE_CUDA=12.0 pixi install     # on a node WITH internet
 node. On a cluster, install once where there is internet and run everything else through the
 scheduler; `run.slurm` wraps the common calls.
 
+**Put the checkout on local disk, not a shared network home.** The environment is 145 packages /
+~40k files, and `pixi install` is bound by per-file metadata operations rather than bandwidth: it
+hardlinks from the package cache, so what costs time is *extracting* those files. Measured here,
+same lockfile, cold cache:
+
+| target filesystem | cold `pixi install` |
+|---|---|
+| local disk | **2 min 20 s** |
+| shared network home (NFS) | 5 min 15 s |
+| shared network home, before the dependency trim (234 pkgs / 57k files) | 29 min |
+
+If the checkout must live on a network filesystem, point the package cache at local disk
+(`export PIXI_CACHE_DIR=/local/scratch/rattler`) -- the extract then happens on the fast disk and
+only the hardlinks land on the slow one.
+
 ## Data roots
 
 `jinddg/config.py` resolves each external root as `$ENV` → `configs/local.yaml` → `<repo>/<name>`.
