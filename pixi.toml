@@ -1,7 +1,7 @@
 [workspace]
-name = "metalearning"
+name = "jin-ddg"
 version = "0.1.0"
-description = "EGNN residue-wise ddG-class model (FoldX train -> DMS eval)"
+description = "Jin-ddG: per-residue antibody-antigen ΔΔG distributions, trained on FoldX distillation and evaluated on DMS"
 channels = ["conda-forge"]
 platforms = ["linux-64"]
 
