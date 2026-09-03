@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""End-to-end ΔΔG scoring for one antibody-antigen complex, from a PDB file.
+
+Everything between a structure and a per-mutation ΔΔG table happens here: the interface residue
+graph is derived from the PDB with the same rule the model was trained on, ProteinMPNN supplies the
+inverse-folding node feature, and the distogram head is decoded into a table of predicted ΔΔG.
+
+    python score.py --pdbfile complex.pdb --ab_chains H,L --ag_chains A \
+        --single_ddG_weights weights/single/*.pt --out ddg.csv
+
+With --multi_mut, the same run also scores whole variants. A variant's ΔΔG is the CONVOLUTION of
+its per-mutation distributions (not a sum of point estimates), so the reported quantity is a
+distribution: its mean, and the tail mass below each --tail threshold.
+
+SELF-CONTAINED ON PURPOSE. The cache builders (jinddg/data/) and the analysis helpers are not part
+of the shipped package, so the featurisation and the distogram convolution are implemented here
+rather than imported. The only inputs are this repo, the weights, and a ProteinMPNN clone.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import glob
+import re
+import sys
+import tempfile
+from collections import OrderedDict, defaultdict
+from pathlib import Path
+
+import numpy as np
+import torch
+from scipy.fft import irfft, next_fast_len, rfft
+from scipy.spatial import cKDTree
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from jinddg import config as C                                              # noqa: E402
+from jinddg.dataset import (_mpnn_logp, _mpnn_model, attach_if, attach_mpnn,  # noqa: E402
+                            collate, to_device)
+from jinddg.evaluation.multi_mut_data import attach_geom, build_combo_arrays  # noqa: E402
+from jinddg.model import build_model, expected_ddg_from_logits              # noqa: E402
+
+# The node rule the model was trained on: a residue is an interface node when its CA is within
+# 10 A of the other side's CA, OR any non-hydrogen atom is within 6 A of the other side.
+NODE_HEAVY, NODE_CA = 6.0, 10.0
+EDGE_CUTOFF = 4.5                 # edge rule
+CONTEXT_RADIUS = 6.0              # the _ctx6 generation appends a 6 A shell around the targets
+BB = ("N", "CA", "C", "O")
+DX = 0.05                         # composition grid (A of ddG); fine enough that the composed mean
+                                  # equals the sum of component means to float precision
+
+
+# --------------------------------------------------------------------------- #
+# PDB -> residue graph
+# --------------------------------------------------------------------------- #
+
+def read_pdb(pdb: Path) -> "OrderedDict":
+    """-> {(chain, resseq): {"aa": one-letter, "atoms": {name: xyz}}} in file order.
+
+    Only the 20 standard residues survive. altloc keeps the first occurrence of each atom name, and
+    hydrogens are dropped so the 6 A heavy-atom test matches the training rule."""
+    res: "OrderedDict" = OrderedDict()
+    for ln in open(pdb):
+        if not ln.startswith("ATOM"):
+            continue
+        aa = C.THREE_TO_ONE.get(ln[17:20].strip())
+        if aa is None:
+            continue
+        if ln[16] not in (" ", "A"):
+            continue
+        key = (ln[21], int(ln[22:26]))
+        e = res.setdefault(key, {"aa": aa, "atoms": OrderedDict()})
+        name = ln[12:16].strip()
+        if ln[76:78].strip() == "H" or name.startswith("H"):
+            continue
+        e["atoms"].setdefault(name, (float(ln[30:38]), float(ln[38:46]), float(ln[46:54])))
+    if not res:
+        raise SystemExit(f"{pdb}: no standard-residue ATOM records read")
+    return res
+
+
+def build_graph(cid: str, pdb: Path, ab: list, ag: list, keep_sites: set,
+                context_radius: float = CONTEXT_RADIUS):
+    """Interface graph: target nodes (indices 0..n_core-1) ++ a context shell.
+
+    Targets are the interface residues by the training rule, UNION `keep_sites` (so a site named in
+    --multi_mut is always addressable even if it sits just outside the interface). Context nodes
+    feed message passing but carry mask=0, so they can never be scored."""
+    res = read_pdb(pdb)
+    side_of = {k: ("ab" if k[0] in ab else "ag" if k[0] in ag else None) for k in res}
+    unknown = {k[0] for k in res if side_of[k] is None}
+    keys = [k for k in res if side_of[k] is not None and "CA" in res[k]["atoms"]]
+    if not keys:
+        raise SystemExit(f"no residues on chains {ab} / {ag}; chains present: "
+                         f"{sorted({k[0] for k in res})}")
+
+    def cross_within(cut: float, ca_only: bool) -> set:
+        xyz, owner = [], []
+        for k in keys:
+            atoms = [res[k]["atoms"]["CA"]] if ca_only else list(res[k]["atoms"].values())
+            for v in atoms:
+                xyz.append(v); owner.append(k)
+        xyz = np.asarray(xyz, float)
+        hit = set()
+        pairs = cKDTree(xyz).query_pairs(r=cut, output_type="ndarray")
+        for i, j in pairs:
+            ki, kj = owner[i], owner[j]
+            if side_of[ki] != side_of[kj]:
+                hit.add(ki); hit.add(kj)
+        return hit
+
+    iface = cross_within(NODE_HEAVY, False) | cross_within(NODE_CA, True)
+    targets = [k for k in keys if k in iface or k in keep_sites]
+    if not targets:
+        raise SystemExit("no interface residues found -- are --ab_chains / --ag_chains correct?")
+
+    ctx: list = []
+    if context_radius and context_radius > 0:
+        txyz, sel = [], set(targets)
+        for k in targets:
+            txyz.extend(res[k]["atoms"].values())
+        tree = cKDTree(np.asarray(txyz, float))
+        for k in keys:
+            if k in sel:
+                continue
+            av = np.asarray(list(res[k]["atoms"].values()), float)
+            if len(tree.query_ball_point(av, r=context_radius, return_length=True).nonzero()[0]):
+                ctx.append(k)
+    nodes = targets + ctx
+    n_core = len(targets)
+
+    xyz2, own2 = [], []
+    for i, k in enumerate(nodes):
+        for v in res[k]["atoms"].values():
+            xyz2.append(v); own2.append(i)
+    xyz2 = np.asarray(xyz2, float); own2 = np.asarray(own2)
+    best: dict = {}
+    pr = cKDTree(xyz2).query_pairs(r=EDGE_CUTOFF, output_type="ndarray")
+    if pr.size:
+        a2, b2 = own2[pr[:, 0]], own2[pr[:, 1]]
+        mm = a2 != b2
+        dd = np.linalg.norm(xyz2[pr[mm, 0]] - xyz2[pr[mm, 1]], axis=1)
+        for u, v, dist in zip(a2[mm], b2[mm], dd):
+            lo, hi = (int(u), int(v)) if u < v else (int(v), int(u))
+            if (lo, hi) not in best or dist < best[(lo, hi)]:
+                best[(lo, hi)] = float(dist)
+    if not best:
+        raise SystemExit("graph has no edges at 4.5 A -- the structure is probably not a complex")
+
+    side = np.array([0 if side_of[k] == "ab" else 1 for k in nodes], dtype=np.int64)
+    ei = torch.tensor([[lo, hi] for lo, hi in best], dtype=torch.long).t().contiguous()
+    ea = torch.tensor([[dist, 1.0 if side[lo] != side[hi] else 0.0]
+                       for (lo, hi), dist in best.items()], dtype=torch.float32)
+    n = len(nodes)
+    d = {"cid": cid, "num_nodes": n, "label_version": 2, "n_core": n_core,
+         "aa_idx": torch.tensor([C.aa_to_idx(res[k]["aa"]) for k in nodes], dtype=torch.long),
+         "side": torch.from_numpy(side),
+         "pos": torch.tensor([res[k]["atoms"]["CA"] for k in nodes], dtype=torch.float32),
+         "edge_index": torch.cat([ei, ei.flip(0)], 1), "edge_attr": torch.cat([ea, ea], 0),
+         "y": torch.full((n, C.N_TARGETS), C.IGNORE_INDEX, dtype=torch.int8),
+         "mask": torch.zeros((n, C.N_TARGETS), dtype=torch.float32),
+         "node_chain": [k[0] for k in nodes], "node_label_seq": [k[1] for k in nodes],
+         "node_side": [side_of[k] for k in nodes], "node_aa": [res[k]["aa"] for k in nodes]}
+    return d, len(iface), len(best), sorted(unknown)
+
+
+def build_mpnn_struct(cid: str, pdb: Path, ab: list, ag: list) -> dict:
+    """ProteinMPNN encoder inputs over the whole complex, ab chains then ag chains, with the
+    standard +100 residue-index gap between chains."""
+    res = read_pdb(pdb)
+    order = list(ab) + list(ag)
+    by_chain = defaultdict(list)
+    for k in res:
+        if k[0] in order and all(b in res[k]["atoms"] for b in BB):
+            by_chain[k[0]].append(k)
+    X, aa, ridx, cenc, seq_map = [], [], [], [], {}
+    off, row = 0, 0
+    for ci, ch in enumerate(order):
+        for j, k in enumerate(sorted(by_chain[ch], key=lambda t: t[1])):
+            X.append([res[k]["atoms"][b] for b in BB])
+            aa.append(C.aa_to_idx(res[k]["aa"]))
+            ridx.append(off + j); cenc.append(ci + 1)
+            seq_map[k] = row; row += 1
+        off += len(by_chain[ch]) + 100
+    return {"cid": cid, "X": torch.tensor(X, dtype=torch.float32),
+            "aa": torch.tensor(aa, dtype=torch.long),
+            "residue_idx": torch.tensor(ridx, dtype=torch.long),
+            "chain_enc": torch.tensor(cenc, dtype=torch.long),
+            "mask": torch.ones(len(aa), dtype=torch.float32), "seq_map": seq_map}
+
+
+def build_if(struct: dict, ab: list, ag: list, dev: str) -> dict:
+    """bound + unbound inverse-folding log-probs. `unbound` re-runs each partner block on its own
+    (VH+VL stay together), reusing the bound coordinates -- nothing is refolded. The model reads
+    both, and their difference is what isolates the BINDING contribution of a substitution."""
+    model = _mpnn_model(dev)
+    X = struct["X"].to(dev); mask = struct["mask"].to(dev)
+    ridx = struct["residue_idx"].to(dev); cenc = struct["chain_enc"].to(dev)
+    bound = _mpnn_logp(model, X, mask, ridx, cenc)
+    inv = {row: ch for (ch, _ls), row in struct["seq_map"].items()}
+    chain_of = [inv[i] for i in range(X.shape[0])]
+    unbound = torch.zeros(X.shape[0], 20, dtype=torch.float32)
+    for grp in (set(ab), set(ag)):
+        sel = torch.tensor([c in grp for c in chain_of], dtype=torch.bool, device=X.device)
+        if sel.sum():
+            unbound[sel.nonzero(as_tuple=True)[0].cpu()] = _mpnn_logp(
+                model, X[sel], mask[sel], ridx[sel], cenc[sel])
+    return {"cid": struct["cid"], "bound": bound, "unbound": unbound,
+            "seq_map": struct["seq_map"], "feat_version": 1,
+            "n_chains": int(cenc.max()), "unbound_mode": "2block"}
+
+
+def featurise(pdb: Path, ab: list, ag: list, keep_sites: set, dev: str, quiet: bool = False):
+    """PDB -> (graph dict on CPU, collated batch on device, virtual-CB coords on device)."""
+    cid = pdb.stem
+    d, n_iface, n_edge, unknown = build_graph(cid, pdb, ab, ag, keep_sites)
+    if unknown and not quiet:
+        print(f"[score] ignoring chains not named in --ab_chains/--ag_chains: {unknown}")
+    struct = build_mpnn_struct(cid, pdb, ab, ag)
+    iflog = build_if(struct, ab, ag, dev)
+    # attach_mpnn / attach_if own the gather into graph-node order; hand them the freshly built
+    # features through `path` so that logic is reused rather than reimplemented here.
+    with tempfile.TemporaryDirectory() as td:
+        mp, ip = Path(td) / "mpnn.pt", Path(td) / "if.pt"
+        torch.save(struct, mp); torch.save(iflog, ip)
+        attach_mpnn(d, cid, dms=True, required=True, path=mp)
+        attach_if(d, cid, dms=True, required=True, want_unbound=True, path=ip)
+    attach_geom(d)
+    if not quiet:
+        print(f"[score] {cid}: {d['n_core']} interface targets (+{d['num_nodes'] - d['n_core']} "
+              f"context), {n_edge} edges, {n_iface} residues at the interface")
+    b = to_device(collate([d]), dev)
+    return d, b, d["cb_pos"].to(dev).float()
+
+
+# --------------------------------------------------------------------------- #
+# distogram composition:  P[ddG(variant)] = conv of the per-mutation distributions
+# --------------------------------------------------------------------------- #
+
+def to_grid(prob, centers, lo: float, n: int, dx: float = DX) -> np.ndarray:
+    """Resample a discrete distribution onto a uniform grid, SPLITTING each bin's mass linearly
+    between its two neighbouring grid points. Nearest-bin rounding would merge centres and shift
+    mass by up to dx/2 per term, and those shifts add across a convolution; splitting preserves
+    both the total mass and the first moment exactly."""
+    out = np.zeros(n)
+    pos = (np.asarray(centers, float) - lo) / dx
+    i0 = np.floor(pos).astype(int)
+    w1 = pos - i0
+    np.add.at(out, np.clip(i0, 0, n - 1), np.asarray(prob, float) * (1 - w1))
+    np.add.at(out, np.clip(i0 + 1, 0, n - 1), np.asarray(prob, float) * w1)
+    s = out.sum()
+    return out / s if s > 0 else out
+
+
+def compose(dists, dx: float = DX):
+    """dists = [(prob, centers), ...] -> (grid, pmf) of their sum, by one rfft per term."""
+    los = [float(np.min(c)) for _p, c in dists]
+    his = [float(np.max(c)) for _p, c in dists]
+    lo, hi = sum(los), sum(his)
+    span = max(int(np.ceil((hi - lo) / dx)) + 2, 2)
+    per = [int(np.ceil((h - l) / dx)) + 2 for l, h in zip(los, his)]
+    nfft = next_fast_len(span + sum(per))
+    acc = None
+    for (p, c), l, m in zip(dists, los, per):
+        g = to_grid(p, c, l, m, dx)
+        F = rfft(g, nfft)
+        acc = F if acc is None else acc * F
+    pmf = irfft(acc, nfft)[:span]
+    pmf = np.clip(pmf, 0, None)
+    s = pmf.sum()
+    if s > 0:
+        pmf /= s
+    return lo + np.arange(span) * dx, pmf
+
+
+def mean_of(grid, pmf) -> float:
+    return float((grid * pmf).sum())
+
+
+def tail_at(grid, pmf, T: float) -> float:
+    """Interpolated CDF at T, so the answer does not depend on where the grid origin happens to
+    fall (which differs between variants of different length)."""
+    cdf = np.cumsum(pmf)
+    return float(np.interp(T, grid, cdf, left=0.0, right=1.0))
+
+
+# --------------------------------------------------------------------------- #
+# mutation specs
+# --------------------------------------------------------------------------- #
+
+TOKEN = re.compile(r"^(?:(?P<chain>[A-Za-z0-9]):)?(?P<wt>[A-Z])(?P<pos>-?\d+)(?P<mt>[A-Z])$")
+
+
+def parse_variant(spec: str) -> list:
+    """'G50A_E51R_P100G' or 'H:G50A_L:E51R' -> [(chain|None, pos, wt, mt), ...]"""
+    out = []
+    for tok in spec.split("_"):
+        m = TOKEN.match(tok.strip())
+        if not m:
+            raise SystemExit(f"--multi_mut: cannot parse {tok!r}. Expected <WT><pos><MT>, "
+                             f"optionally chain-qualified as H:G50A, joined by '_'.")
+        out.append((m["chain"], int(m["pos"]), m["wt"], m["mt"]))
+    if not out:
+        raise SystemExit(f"--multi_mut: empty spec {spec!r}")
+    return out
+
+
+def resolve_site(d: dict, chain, pos: int, wt: str) -> int:
+    """(chain, pos, wt) -> graph node index, refusing to guess.
+
+    The wild-type letter is verified against the structure, so a spec written against a different
+    numbering fails here instead of silently scoring the wrong residue."""
+    hits = [i for i in range(d["n_core"])
+            if d["node_label_seq"][i] == pos and (chain is None or d["node_chain"][i] == chain)]
+    if not hits:
+        near = sorted({(d["node_chain"][i], d["node_label_seq"][i], d["node_aa"][i])
+                       for i in range(d["n_core"])
+                       if abs(d["node_label_seq"][i] - pos) <= 2})
+        raise SystemExit(f"residue {chain or '?'}:{pos} is not a scorable node. "
+                         f"Nearby nodes: {near[:8]}")
+    if len(hits) > 1:
+        cand = [(d["node_chain"][i], d["node_label_seq"][i], d["node_aa"][i]) for i in hits]
+        raise SystemExit(f"residue {pos} is ambiguous across chains {cand}. "
+                         f"Qualify it, e.g. {cand[0][0]}:{wt}{pos}<MT>.")
+    i = hits[0]
+    if d["node_aa"][i] != wt:
+        raise SystemExit(f"{d['node_chain'][i]}:{pos} is {d['node_aa'][i]} in the structure, "
+                         f"not {wt} -- check the numbering of your mutation spec.")
+    return i
+
+
+# --------------------------------------------------------------------------- #
+# scoring
+# --------------------------------------------------------------------------- #
+
+def expand_weights(patterns) -> list:
+    out = []
+    for p in patterns:
+        hits = sorted(glob.glob(p))
+        if not hits:
+            raise SystemExit(f"--single_ddG_weights: nothing matches {p!r}")
+        out.extend(hits)
+    return out
+
+
+@torch.no_grad()
+def single_distograms(ckpts: list, b: dict, dev: str, quiet: bool = False):
+    """-> (prob [L,20,n_bins] averaged over members, centers).
+
+    Averaging the DISTRIBUTIONS is what the shipped single read-out does: the 4-member mean, not a
+    mean of decoded scalars."""
+    acc, centers, nb = None, None, None
+    for p in ckpts:
+        ck = torch.load(p, map_location=dev, weights_only=False)
+        m = build_model(ck["model_kwargs"]).to(dev)
+        m.load_state_dict(ck["model_state"], strict=False); m.eval()
+        nt = int(ck["model_kwargs"].get("n_targets", C.N_TARGETS))
+        nb = int(ck["model_kwargs"].get("n_classes", 15))
+        scheme = ck.get("config", {}).get("data", {}).get("bin_scheme", "nu15")
+        _edges, centers = C.dist_bins(scheme, -4.0, 8.0, nb)
+        h = m.encode(b)
+        lg = m.head(h).view(-1, nt, nb)
+        if getattr(m, "lws", False):
+            lg = lg * m.lws_scale
+        pr = torch.softmax(lg, -1)
+        acc = pr if acc is None else acc + pr
+        if not quiet:
+            print(f"[score] single member: {Path(p).parent.name}/{Path(p).name}")
+    return (acc / len(ckpts)).cpu().numpy(), np.asarray(centers, float)
+
+
+@torch.no_grad()
+def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str):
+    """-> (residual pmf [Q, n_res_bins], residual centers, own-single prob [L,20,n_bins], centers).
+
+    The deployed multi read-out is ONE model end to end: the singles it composes and the epsilon it
+    composes them with both come from this checkpoint, so they are read from the same forward pass."""
+    from jinddg.model.model_multi_mut import PairformerEpi
+    ck = torch.load(ckpt, map_location=dev, weights_only=False)
+    mm = PairformerEpi(**ck["model_kwargs"]).to(dev)
+    mm.load_state_dict(ck["model_state"], strict=False); mm.eval()
+    combos = [([i for i, _a in v], [a for _i, a in v]) for v in variants]
+    arr, _ = build_combo_arrays(combos, 0, dev)
+    wt = b["aa_idx"]
+    h, s, lg = mm.encode_single(b, return_logits=True)
+    z = mm.pair_reps(h, d, wt, b["side"], dev)
+    rl, _sum_s = mm.residual_logits(s, z, wt, cb, arr)
+    pr = torch.softmax(rl, -1).cpu().numpy() if rl.numel() else None
+    own = torch.softmax(lg, -1).cpu().numpy()
+    nb = own.shape[-1]
+    _e, cen = C.dist_bins("nu15", -4.0, 8.0, nb)
+    return pr, np.asarray(mm.res_centers, float), own, np.asarray(cen, float)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Predict ddG for every interface substitution of an antibody-antigen complex.")
+    ap.add_argument("--pdbfile", required=True, help="the antibody-antigen complex")
+    ap.add_argument("--ab_chains", required=True, help="antibody chain ids, e.g. H,L")
+    ap.add_argument("--ag_chains", required=True, help="antigen chain ids, e.g. A")
+    ap.add_argument("--single_ddG_weights", nargs="+", required=True, metavar="CKPT",
+                    help="one or more single-mutation checkpoints; globs allowed. Passing all "
+                         "members scores the ensemble, which is the shipped read-out.")
+    ap.add_argument("--multi_ddG_weights", default=None, metavar="CKPT",
+                    help="epsilon-head checkpoint. Only used with --multi_mut; without it a "
+                         "variant is scored as the convolution of its independent mutations.")
+    ap.add_argument("--multi_mut", action="append", default=[], metavar="SPEC",
+                    help="a variant, e.g. G50A_E51R_P100G (repeatable). Chain-qualify an "
+                         "ambiguous position as H:G50A.")
+    ap.add_argument("--out", default="ddg.csv", help="per-substitution table")
+    ap.add_argument("--multi_out", default=None,
+                    help="per-variant table (default: <out stem>_multi.csv)")
+    ap.add_argument("--tail", type=float, nargs="+", default=[-0.5, -1.0], metavar="T",
+                    help="report P[ddG < T] at these thresholds")
+    ap.add_argument("--antibody_only", action="store_true",
+                    help="score only antibody-side residues (default: both sides)")
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    a = ap.parse_args()
+
+    pdb = Path(a.pdbfile)
+    if not pdb.exists():
+        raise SystemExit(f"{pdb}: no such file")
+    ab = [c for c in a.ab_chains.replace(",", " ").split() if c]
+    ag = [c for c in a.ag_chains.replace(",", " ").split() if c]
+    if set(ab) & set(ag):
+        raise SystemExit(f"--ab_chains and --ag_chains overlap: {sorted(set(ab) & set(ag))}")
+    variants_spec = [parse_variant(s) for s in a.multi_mut]
+
+    # sites named in --multi_mut are forced into the target set before the graph is built
+    keep = {(ch, pos) for v in variants_spec for (ch, pos, _w, _m) in v if ch is not None}
+    d, b, cb = featurise(pdb, ab, ag, keep, a.device)
+
+    ckpts = expand_weights(a.single_ddG_weights)
+    prob, centers = single_distograms(ckpts, b, a.device, quiet=False)
+    ev = expected_ddg_from_logits(torch.from_numpy(np.log(np.clip(prob, 1e-12, None))),
+                                 centers=centers).numpy()          # [L,20] E[ddG]
+
+    # ---- per-substitution table -------------------------------------------------------------- #
+    # NOTE on the tail columns: nu15 has exactly ONE bin below -0.5 (centre -1.339), so for a
+    # SINGLE substitution every threshold at or below -0.5 returns that bin's mass and the
+    # columns coincide. They separate only for a variant, where the convolution spreads mass.
+    rows = []
+    for i in range(d["n_core"]):
+        if a.antibody_only and d["node_side"][i] != "ab":
+            continue
+        wt = d["node_aa"][i]
+        for j, mt in enumerate(C.AA_ORDER):
+            if mt == wt:                       # the WT self-column is masked everywhere
+                continue
+            g = np.array([float(ev[i, j])])
+            tails = [tail_at(*compose([(prob[i, j], centers)]), T) for T in a.tail]
+            rows.append([d["node_chain"][i], d["node_label_seq"][i], wt, mt,
+                         round(float(ev[i, j]), 4), d["node_side"][i]]
+                        + [round(t, 4) for t in tails])
+    hdr = ["chain", "position", "wt_aa", "mt_aa", "pred_ddg", "side"] + \
+          [f"p_ddg_lt_{T:g}" for T in a.tail]
+    with open(a.out, "w", newline="") as fh:
+        w = csv.writer(fh); w.writerow(hdr); w.writerows(rows)
+    print(f"[score] wrote {a.out}  ({len(rows)} substitutions over {d['n_core']} residues)")
+    if len([T for T in a.tail if T <= -0.552]) > 1:
+        print("[score] note: nu15 has one bin below -0.552, so single-substitution tail columns "
+              "at or below that edge are identical by construction (they differ for variants)")
+
+    if not variants_spec:
+        return 0
+
+    # ---- per-variant table ------------------------------------------------------------------- #
+    resolved = []
+    for spec in variants_spec:
+        v = []
+        for (ch, pos, wt, mt) in spec:
+            i = resolve_site(d, ch, pos, wt)
+            v.append((i, C.aa_to_idx(mt)))
+        if len({i for i, _ in v}) != len(v):
+            raise SystemExit("a variant names the same residue twice")
+        resolved.append(v)
+
+    eps_pr = eps_cen = None
+    if a.multi_ddG_weights:
+        eps_pr, eps_cen, own, own_cen = epsilon_residual(
+            a.multi_ddG_weights, d, b, cb, resolved, a.device)
+        comp_prob, comp_cen = own, own_cen       # deployed: the epsilon head's OWN singles
+        print(f"[score] epsilon head: {Path(a.multi_ddG_weights).parent.name}"
+              f"/{Path(a.multi_ddG_weights).name}")
+    else:
+        comp_prob, comp_cen = prob, centers
+        print("[score] no --multi_ddG_weights: variants scored as independent mutations "
+              "(convolution only, no epistasis term)")
+
+    mrows = []
+    for q, (spec, v) in enumerate(zip(a.multi_mut, resolved)):
+        dists = [(comp_prob[i, j], comp_cen) for i, j in v]
+        add = float(sum(expected_ddg_from_logits(
+            torch.from_numpy(np.log(np.clip(comp_prob[i, j], 1e-12, None)))[None],
+            centers=comp_cen).item() for i, j in v))
+        if eps_pr is not None and q < len(eps_pr):
+            dists = dists + [(eps_pr[q], eps_cen)]
+        grid, pmf = compose(dists)
+        mrows.append([spec, len(v), round(add, 4), round(mean_of(grid, pmf), 4)]
+                     + [round(tail_at(grid, pmf, T), 4) for T in a.tail])
+    mhdr = ["variant", "n_mut", "additive_ddg", "pred_ddg"] + \
+           [f"p_ddg_lt_{T:g}" for T in a.tail]
+    mout = a.multi_out or str(Path(a.out).with_name(Path(a.out).stem + "_multi.csv"))
+    with open(mout, "w", newline="") as fh:
+        w = csv.writer(fh); w.writerow(mhdr); w.writerows(mrows)
+    print(f"[score] wrote {mout}  ({len(mrows)} variant(s))")
+    for r in mrows:
+        print("        " + "  ".join(f"{h}={x}" for h, x in zip(mhdr, r)))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
