@@ -1,69 +1,131 @@
-# EGNN residue-wise ΔΔG-class model
+# Jin-ddG
 
-Predict, per interface residue, the 3-class effect of an **alanine** substitution
-on antibody–antigen binding, from a complex's interface graph. Trained on FoldX
-alanine-scan ΔΔG over SAbDab complexes; evaluated on real **DMS** data.
+Predicts, for one antibody–antigen complex, a **distribution over ΔΔG for every
+(interface residue, target amino acid) pair** — a full saturation scan in a single forward
+pass. Trained by distillation on FoldX ΔΔG over SAbDab complexes, meta-learned against
+experimental deep mutational scanning (DMS), and evaluated on DMS.
 
-```
-ΔΔG < -0.85  -> stabilizing   (class 0)
--0.85..0.85  -> neutral       (class 1)
-ΔΔG >= 0.85  -> destabilizing  (class 2)
-```
-The classes are **ordinal** (0 < 1 < 2), so the loss is order-aware (see below).
+The head emits a 15-bin distribution per cell (`nu15`: five bins below ΔΔG = 0 and ten above,
+with a hard edge at zero), which gives two read-outs from one prediction:
+
+| read-out | quantity | used for |
+|---|---|---|
+| bulk | `E[ΔΔG]` | ranking mutations by predicted effect |
+| tail | `P[ΔΔG < T]` | picking stabilizers, which a mean over a skewed distribution washes out |
+
+A second head handles multiple mutations: the per-mutation distributions and a learned
+residual ε are **convolved**, so a variant's prediction is the distribution of the sum rather
+than a sum of point estimates.
 
 ## Layout
+
 | path | role |
-|------|------|
-| `config.py` | FoldX data paths, thresholds, DMS→PDB map / target map, AA vocab |
-| `data_prep/prepare_graphs.py` | attach CA coords + node features + label + loss-mask → `cache/graphs/<cid>.pt` |
-| `data_prep/splits.py` | train/val/test split + **CDR-cluster leakage exclusion** → `cache/split.json` |
-| `data_prep/dms_mapping.py` | align DMS VH/VL → structure → graph node; ΔΔG-class labels → `cache/dms_labels.json` |
-| `egnn/model.py` | pure-PyTorch EGNN (no torch_geometric) + (D→3) head |
-| `egnn/losses.py` | `masked_emd_loss` (ordinal, default), `masked_focal_loss` (baseline) |
-| `dataset.py` | graph dataset + flat-batch collate |
-| `train.py` | training loop, DMS-val early stopping, checkpoints |
-| `eval_dms.py` | residue-wise DMS metrics (acc, ordinal-MAE, macro-F1, per-class, AUROC) |
+|---|---|
+| `jinddg/config.py` | dataclass config, data roots, DMS roster, bin schemes, generation namespaces |
+| `jinddg/dataset.py` | graph dataset + flat-batch collate; reads the FoldX ΔΔG tree and can run ProteinMPNN itself |
+| `jinddg/model/model_single_mut.py` | EGNN backbone + per-cell distogram head |
+| `jinddg/model/model_multi_mut.py` | `PairformerEpi`: pairwise ε residual on top of a frozen single-mutation model |
+| `jinddg/model/team-gm` | vendored Pairformer blocks (git submodule; see `.gitmodules`) |
+| `jinddg/train/train_model_single_mut.py` | single-mutation training loop |
+| `jinddg/train/train_model_multi_mut.py` | ε-head training loop |
+| `jinddg/train/losses.py` | distribution CE / EMD, plus the stabilizer-tail ranking aux loss |
+| `jinddg/train/metalearn.py` | L2RW meta-reweighting |
+| `jinddg/evaluation/` | DMS metrics, correlation, ε-head evaluation, multi-mutation data |
+| `configs/{data,model,train,wandb}.yaml` | the shipped recipe, one file per domain |
+| `ckpt/MANIFEST.json` | provenance of the released weights |
 | `run.slurm` | SLURM launchers |
 
-## Environment (pixi)
+Clone with the submodule:
+
 ```bash
-export PATH=/home/psh/.pixi/bin:$PATH
-CONDA_OVERRIDE_CUDA=12.0 pixi install      # ON THE LOGIN NODE (needs internet)
+git clone --recurse-submodules https://github.com/shp2001/Jin-ddG.git
+# or, in an existing clone
+git submodule update --init --recursive
 ```
-The login node has **no GPU**, so `CONDA_OVERRIDE_CUDA=12.0` forces CUDA-enabled
-pytorch builds. Compute nodes have **no internet**, so install once on the login
-node; everything else runs through SLURM. Bare `python` is blocked on the login
-node — always wrap in `srun`/`sbatch`.
+
+## What this repository does not carry
+
+- **Weights.** `ckpt/` holds a copy of the released model (623 MB); only its manifest is in the
+  index. How the weights ship (release asset / LFS) is not settled — see `.gitignore`.
+- **Caches, runs and figures.** `cache/`, `runs/` and `figures/` are rebuildable outputs.
+- **The cache builders** (`jinddg/data/`). Nothing in the package imports them: `dataset.py`
+  reads the FoldX tree and builds interface features on its own. They exist to reproduce the
+  paper's caches from raw input and are kept out of the shipped package on purpose.
+- **Absolute paths.** The package carries none; a recipient's data roots are declared once, in
+  `configs/local.yaml` or the environment (below).
+
+## Environment
+
+```bash
+export PATH="$HOME/.pixi/bin:$PATH"
+CONDA_OVERRIDE_CUDA=12.0 pixi install     # on a node WITH internet
+```
+
+`CONDA_OVERRIDE_CUDA` forces CUDA-enabled PyTorch even when the solver runs on a GPU-less login
+node. On a cluster, install once where there is internet and run everything else through the
+scheduler; `run.slurm` wraps the common calls.
+
+## Data roots
+
+`jinddg/config.py` resolves each external root as `$ENV` → `configs/local.yaml` → `<repo>/<name>`.
+Create `configs/local.yaml` (gitignored) or export the variables:
+
+| name | env var | what it is |
+|---|---|---|
+| `foldx` | `MLDDG_FOLDX` | the FoldX output tree (structures, ΔΔG, DMS tables) |
+| `cache` | `MLDDG_CACHE` | every prepared input the model reads |
+| `skempi_v2.csv` | `MLDDG_SKEMPI_CSV` | SKEMPI v2, `;`-delimited |
+| `skempi_overlap_check` | `MLDDG_SKEMPI_OVERLAP` | the SKEMPI overlap audit tree |
+
+Two further variables namespace the artifacts, so one checkout can hold several generations
+without them overwriting each other: `MLGRAPH_NS` selects the graph caches and `MLRUN_NS` the
+results tree (runs, figures, prediction dumps). The published generation is
+`MLGRAPH_NS=_ctx6 MLRUN_NS=_nogipr`.
 
 ## Run
-```bash
-# 1. augment graphs (CA coords + features + labels + mask)  [~5 min, 16 procs]
-srun -p h100 --qos=cssb_h100 -c 16 --mem=32G pixi run python -m jinddg.data_prep.prepare_graphs --procs 16
-# 2. split with CDR-cluster leakage control, and DMS node labels
-srun -p h100 --qos=cssb_h100 -c 4 --mem=16G pixi run python -m jinddg.data_prep.splits
-srun -p h100 --qos=cssb_h100 -c 4 --mem=16G pixi run python -m jinddg.data_prep.dms_mapping --verbose
-# 3. train (GPU) then evaluate on DMS test
-srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 8 --mem=32G pixi run python -m jinddg.training.train --run-name v1
-srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 4 --mem=16G pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/v1/best.pt --split test
-```
-`run.slurm` wraps these: `bash run.slurm {prepare|splits|dmsmap|overfit|train <name>|eval <name>}`.
 
-## Design notes
-- **Inputs** come from `/home/psh/FoldX`. The graph cache (`data/graph_residue`) has
-  only node identity + edges; coordinates are read from `data/complexes/<cid>.pdb`
-  (renumbered to `label_seq`, so `(chain,label_seq)` joins exactly).
-- **Ordinal loss** (`masked_emd_loss`, default): squared Earth-Mover's Distance
-  between the predicted softmax and the one-hot target over the *ordered* classes.
-  An error grows with ordinal distance, so destab→stabilizing (off by 2) costs more
-  than destab→neutral (off by 1) — unlike plain CE/focal. Class imbalance
-  (stabilizing ≈3.9%) is handled with inverse-frequency `alpha`; an optional focal
-  modulator `(1-p_true)^gamma` down-weights easy nodes. `--loss focal` switches to
-  the order-blind baseline for comparison.
-- **Loss mask**: interface nodes without a FoldX ΔΔG are excluded from the loss.
-- **Leakage control**: DMS complexes *and every training complex sharing their CDR
-  cluster* are removed from training (`splits.py` asserts disjointness).
-- **DMS eval** compares the model's per-node prediction to the DMS **alanine**
-  mutation (`mt_aa=='A'`) at each mapped position; experimental class from
-  ΔΔG = −RT·ln(relative_affinity), same ±0.85 bins; `non_binding`→destab.
-  Positions in CDRs numbered non-sequentially (Kabat) are conservatively skipped,
-  so a few antibodies (e.g. Tixagevimab) are under-covered rather than mislabeled.
+```bash
+# single-mutation model; the shipped configs already encode the default recipe
+python -m jinddg.train.train_model_single_mut --run-name v1
+
+# any field can be overridden without editing a file
+python -m jinddg.train.train_model_single_mut --run-name v1 \
+    --set train.cv_fold=2 --set train.epochs=50 --set model.dim=256
+
+# multiple-mutation ε head, on top of a frozen single-mutation checkpoint
+python -m jinddg.train.train_model_multi_mut --init-ckpt runs/v1/best.pt --fold 0
+
+# evaluation
+python -m jinddg.evaluation.eval_dms --ckpt runs/v1/best.pt --split test
+python -m jinddg.evaluation.eval_correlation --ckpt runs/v1/best.pt
+python -m jinddg.evaluation.eval_pairformer_epi --ckpt runs/eps/best.pt
+```
+
+`bash run.slurm {overfit|train <name>|eval <name> [split]}` submits the same calls through SLURM.
+
+## Configuration
+
+`configs/{data,model,train,wandb}.yaml` — one file per domain, holding the shipped recipe, so a
+plain run needs no `--config` at all. Two ways to change it:
+
+- `--set section.key=value`, repeatable, type-coerced and validated against the dataclasses
+  (an unknown key or a bad enum raises rather than being ignored).
+- `--config experiment.yaml`, an overlay naming any subset of sections and keys, applied on top of
+  the base files; `--set` still wins over it.
+
+The bin layouts live in `model.yaml` and the DMS roster in `data.yaml` — data tables, kept in the
+config file of the domain they belong to rather than in code.
+
+### What the shipped configs encode
+
+| | |
+|---|---|
+| target | 15-bin `nu15` ΔΔG distribution (`data.label_mode=distribution`, `model.n_classes=15`) |
+| labels | FoldX distillation (`data.label_source=foldx`) |
+| features | ProteinMPNN interface logits, bound **and** unbound; no protein language model |
+| backbone | EGNN, `model.dim=128`, `model.layers=4` |
+| loss | distribution cross-entropy + a λ = 3 stabilizer-tail ranking term |
+| training | L2RW meta-learning with a DMS meta-validation probe, 5-fold antigen-cluster CV |
+
+The folds never split an antigen: complexes are clustered at 40 % antigen sequence identity, so
+an antibody's antigen is never seen in training when that antibody is scored.

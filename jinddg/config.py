@@ -644,7 +644,7 @@ def _build_section(cls, d: dict, where: str):
     return cls(**{k: d[k] for k in d})
 
 def load_config(path=None) -> "Config":
-    """Build the config from configs/{data,model,train,eval,wandb}.yaml.
+    """Build the config from configs/{data,model,train,wandb}.yaml.
 
     One format, one file per domain. The base files hold the SHIPPED recipe, so a plain run needs no
     --config at all. `path`, when given, is an experiment file overlaid on top of them: it may name
@@ -660,8 +660,8 @@ def load_config(path=None) -> "Config":
         f = CONFIG_DIR / f"{sec}.yaml"
         if not f.exists():
             raise FileNotFoundError(
-                f"{f} missing. The config lives in configs/{{data,model,train,eval,wandb}}.yaml; "
-                f"all five are required.")
+                f"{f} missing. The config lives in configs/{{data,model,train,wandb}}.yaml; "
+                f"all four are required.")
         raw[sec] = _read(f)
         raw[sec].pop(TABLE_KEYS.get(sec, ""), None)   # tables, not fields -- see TABLE_KEYS
     src = {sec: str(CONFIG_DIR / f"{sec}.yaml") for sec in _SECTIONS}

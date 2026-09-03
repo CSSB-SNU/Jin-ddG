@@ -1,12 +1,13 @@
 # ---------------------------------------------------------------------------
-# What this repo tracks: the pipeline source (data_prep/, egnn/, train*.py,
-# eval*.py, config.py, dataset.py), the benchmark drivers under bench/*.py, the
-# vendored figure fonts, and the docs that ship with them. Everything else here
-# is either a generated artifact, a machine-local cache, or one-off scratch.
+# What this repo tracks: the SHIPPED PACKAGE and nothing else -- jinddg/ (config, dataset, the
+# two models, the two trainers, the evaluators, the team-gm submodule), configs/*.yaml, pixi.toml
+# + pixi.lock, run.slurm, ckpt/MANIFEST.json and the two docs. Everything else in this working
+# tree is a generated artifact, a machine-local cache, a benchmark driver or one-off scratch, and
+# each exclusion below says why.
 #
-# Rule of thumb: if `data_prep/*` or a training run can rebuild it, it is not
-# tracked. Weights and figures are NOT recoverable from this repo -- see the
-# "Every pre-ctx6 generation is GONE" note in CLAUDE.md.
+# Rule of thumb: if a training run or a cache builder can rebuild it, it is not tracked. Weights
+# and figures are NOT recoverable from this repo -- see the "Every pre-ctx6 generation is GONE"
+# note in CLAUDE.md.
 # ---------------------------------------------------------------------------
 
 # pixi environment (9.9G, reproducible from pixi.toml + pixi.lock)
