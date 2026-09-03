@@ -52,8 +52,13 @@ time is *extracting* ~40k files. Measured on the same lockfile with a cold cache
 
 | target filesystem | cold `pixi install` |
 |---|---|
-| local disk | **2 min 20 s** |
+| local disk (xfs, 1 GB/s) | **2 min 59 s** |
+| RAM disk (tmpfs), for reference | 2 min 21 s |
 | shared network home (NFS) | 5 min 15 s |
+| shared network home, before the dependency trim (234 pkgs / 57k files) | 29 min |
+
+Re-installing on a machine whose package cache is already warm takes **36 s**, because pixi then
+only has to place hardlinks.
 
 If the checkout has to live on a network filesystem, put the package cache on local disk
 (`export PIXI_CACHE_DIR=/local/scratch/rattler`): the extract then happens on the fast disk and
