@@ -30,7 +30,7 @@ than a sum of point estimates.
 | `jinddg/train/train_model_multi_mut.py` | ε-head training loop |
 | `jinddg/train/losses.py` | distribution CE / EMD, plus the stabilizer-tail ranking aux loss |
 | `jinddg/train/metalearn.py` | L2RW meta-reweighting |
-| `jinddg/evaluation/` | DMS metrics, correlation, ε-head evaluation, multi-mutation data |
+| `jinddg/evaluation/` | DMS metrics, ε-head evaluation, multi-mutation data loaders |
 | `configs/{data,model,train,wandb}.yaml` | the shipped recipe, one file per domain |
 | `ckpt/MANIFEST.json` | provenance of the released weights |
 | `run.slurm` | SLURM launchers |
@@ -97,7 +97,6 @@ python -m jinddg.train.train_model_multi_mut --init-ckpt runs/v1/best.pt --fold 
 
 # evaluation
 python -m jinddg.evaluation.eval_dms --ckpt runs/v1/best.pt --split test
-python -m jinddg.evaluation.eval_correlation --ckpt runs/v1/best.pt
 python -m jinddg.evaluation.eval_pairformer_epi --ckpt runs/eps/best.pt
 ```
 

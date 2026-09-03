@@ -27,7 +27,7 @@ easydict = ">=1.13,<2"
 # team-gm Pairformer import-time deps (pure-python). Heavy/fragile ones
 # (lightning, cuequivariance_torch) are NOT installed -- only imported at module
 # top-level and never called under implementation=PYTORCH, so
-# egnn/_teamgm_import.py injects lightweight sys.modules stubs instead.
+# jinddg/model/_teamgm_import.py injects lightweight sys.modules stubs instead.
 einops = "*"             # team-gm layers (rearrange)
 pydantic = "*"           # Pairformer.Config BaseModel
 jaxtyping = "*"          # team_gm.typecheck shape annotations
@@ -37,10 +37,13 @@ python-pptx = ">=1.0.2,<2"
 
 [tasks]
 # All of these must be launched THROUGH SLURM, e.g.:
-#   srun -p h100 --qos=cssb_h100 -c 8 --mem=32G pixi run prepare --procs 8
-#   srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 8 --mem=32G pixi run train
-prepare = "python -m data_prep.prepare_graphs"
-splits  = "python -m data_prep.splits"
-dmsmap  = "python -m data_prep.dms_mapping"
-train   = "python train.py"
-evaldms = "python eval_dms.py"
+#   srun -p gpu --gres=gpu:1 -c 8 --mem=32G pixi run train --run-name v1
+#   srun -p gpu --gres=gpu:1 -c 4 --mem=16G pixi run evaldms --ckpt runs/v1/best.pt
+# (bash run.slurm picks the partition for you.)
+#
+# There are no prepare/splits/dmsmap tasks: those pointed at a `data_prep` package that no longer
+# exists -- the cache builders live in jinddg/data/ and are NOT part of the shipped package
+# (run.slurm says the same). Run them by module path when you need them.
+train    = "python -m jinddg.train.train_model_single_mut"
+trainepi = "python -m jinddg.train.train_model_multi_mut"
+evaldms  = "python -m jinddg.evaluation.eval_dms"

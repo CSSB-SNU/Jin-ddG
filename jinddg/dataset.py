@@ -21,8 +21,8 @@ from jinddg import config as C
 
 
 def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False, path=None) -> dict:
-    """Merge the FULL-complex ProteinMPNN encoder inputs (built by data_prep/build_mpnn_struct.py)
-    into a residue-graph dict IN PLACE, as PER-GRAPH (not flattened/padded) tensors:
+    """Merge the FULL-complex ProteinMPNN encoder inputs into a residue-graph dict IN PLACE, as
+    PER-GRAPH (not flattened/padded) tensors:
       mpnn_X[L,4,3] (N/CA/C/O), mpnn_residue_idx[L], mpnn_chain_enc[L], mpnn_mask[L],
       mpnn_node_to_full[N]  -- each graph node's row in the full structure, via
       seq_map[(node_chain, node_label_seq)].
@@ -34,7 +34,8 @@ def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False, path=None)
     if not p.exists():
         if required:
             raise FileNotFoundError(
-                f"mpnn struct missing for {cid}: {p}; run data_prep/build_mpnn_struct.py")
+                f"mpnn struct missing for {cid}: {p}. The builder is no longer shipped, so this "
+                f"cache has to be present already.")
         return d
     a = torch.load(p, map_location="cpu", weights_only=False)
     seq_map = a["seq_map"]                          # {(chain, label_seq): full_idx}
@@ -74,19 +75,14 @@ def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False, path=None)
 # --------------------------------------------------------------------------- #
 # ProteinMPNN inverse-folding, on demand                                       #
 #                                                                              #
-# The IF log-probs are the one node feature the shipped model cannot do without, and they come from
-# a pretrained ProteinMPNN rather than from anything in this repo. Someone who received this package
-# has two situations, and both are served here:
+# IF log-probs are the one node feature the shipped model cannot do without, and they come from a
+# pretrained ProteinMPNN, not from this repo. attach_if reads cache/if_logits/<cid>.pt; with
+# `data.if_autobuild=true` (or JINDDG_IF_AUTOBUILD=1) a missing entry is computed here and written
+# to that cache instead of raising. A fixed featuriser with no labels in it, so computing it at
+# load time is identical to precomputing it.
 #
-#   * the logits are already cached  -> attach_if reads cache/if_logits/<cid>.pt, as before
-#   * they are not                   -> with if_autobuild on, ProteinMPNN is run HERE, the result is
-#                                       written to that same cache, and every later epoch/fold reads
-#                                       the cache. It is a fixed featuriser with no labels in it, so
-#                                       computing it at load time is identical to precomputing it.
-#
-# Autobuild is OFF by default. It loads a ~1.7M-parameter network and runs one forward per complex,
-# which is cheap but not free, and silently doing it would hide a missing cache that on this machine
-# means something is wrong. `data.if_autobuild=true` (or JINDDG_IF_AUTOBUILD=1) turns it on.
+# OFF by default: it loads a ~1.7M-parameter network per process, and silently building would hide
+# a missing cache, which on this machine means something is wrong.
 # --------------------------------------------------------------------------- #
 _MPNN_MODEL = None                      # lazily built, reused across every complex in a process
 IF_AUTOBUILD = os.environ.get("JINDDG_IF_AUTOBUILD", "") not in ("", "0", "false", "False")
@@ -160,7 +156,7 @@ def compute_if_logits(cid: str, device: str = "cpu", save: bool = True) -> dict:
               rather than wrong.
 
     (bound - unbound) is what isolates the BINDING contribution of a mutation, which is why both
-    are needed. Ported from data_prep/build_if_logits.py so this module can produce the feature
+    are needed. Ported from jinddg/data/build_if_logits.py so this module can produce the feature
     itself instead of only reading someone else's cache."""
     sp = C.mpnn_struct_path(cid)
     if not sp.exists():
@@ -200,7 +196,7 @@ def compute_if_logits(cid: str, device: str = "cpu", save: bool = True) -> dict:
 
 def attach_if(d: dict, cid: str, dms: bool, required: bool = False,
               want_unbound: bool = True, path=None, autobuild: "bool | None" = None) -> dict:
-    """Merge ProteinMPNN inverse-folding per-residue log-probs (data_prep/build_if_logits.py)
+    """Merge ProteinMPNN inverse-folding per-residue log-probs (jinddg/data/build_if_logits.py)
     into a residue-graph dict IN PLACE, gathered to GRAPH-NODE order:
       if_bound[N,20]    log P(aa | full-complex structure)  (partner context included)
       if_unbound[N,20]  log P(aa | chain-alone structure)   (optional; want_unbound)
@@ -249,9 +245,8 @@ def _load_foldx_ddg() -> dict:
     axis. The alanine-only table it used to fall back to is gone: it was a strict subset of the
     saturation scan, and nothing has trained on alanine-only since the mutation axis went to 20.
 
-    Inlined from data_prep/prepare_graphs.py on 2026-08-31: this was dataset.py's last dependency on
-    the data-prep package, and it is 25 lines of TSV parsing. Keeping it here is what lets training
-    and inference run from this module alone, with data_prep excluded from the deployed package."""
+    Inlined from jinddg/data/prepare_graphs.py on 2026-08-31 -- 25 lines of TSV parsing that were
+    dataset.py's last dependency on the cache builders, which the deployed package excludes."""
     import pandas as pd
     df = pd.read_csv(C.DDG_SAT_TSV, sep="\t",
                      usecols=["complex_id", "chain", "label_seq", "mut_aa", "ddG"])
@@ -284,10 +279,9 @@ class GraphDataset(Dataset):
                  cache_map: "dict | None" = None):
         # cache_map (cid -> graph dir) overrides the single cache_dir, so a UNION of graph
         # sources (e.g. SAbDab graphs_reg + general_protein graphs_reg) can be loaded; cids are
-        # disjoint. source_map (cid -> "foldx"/"gp"/"dms"/"skempi") routes the PER-CID cache for the
-        # union. It was called esm_source_map, but ESM was never its only consumer -- the IF-logit
-        # path reads it too, to decide whether a cid's logits come from the DMS cache. ESM went away
-        # on 2026-08-31; this did not.
+        # disjoint. source_map (cid -> "foldx"/"gp"/"dms"/"skempi") routes the PER-CID cache for
+        # the union, and the IF-logit path reads it to decide whether a cid's logits come from
+        # the DMS cache.
         if cache_map is not None:
             self.paths = [cache_map[c] / f"{c}.pt" for c in cids
                           if (cache_map[c] / f"{c}.pt").exists()]

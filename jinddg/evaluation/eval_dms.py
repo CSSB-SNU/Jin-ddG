@@ -9,7 +9,7 @@ standalone and inside -m jinddg.train.train_model_single_mut (DMS-val early stop
 Reports accuracy, macro-F1, per-class precision/recall, confusion matrix, binary AUROCs, and
 (reg/dist) Spearman/Pearson + stab-enrichment EF@ratio%.
 
-  srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 4 --mem=16G \
+  srun -p gpu --gres=gpu:1 -c 4 --mem=16G \
     pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/<run>/best.pt --split test
 """
 from __future__ import annotations
@@ -297,6 +297,17 @@ def main() -> int:
     a = ap.parse_args()
     cfg = C.apply_overrides(C.load_config(a.config), a.overrides)
     mode = cfg.data.mutation_mode
+    # The scoring path must match the head, exactly as the trainer sets it up: a distribution head
+    # emits [N,20,n_bins] and is reduced to an expected ΔΔG with the SCHEME'S OWN bin centers
+    # (nu15 is non-uniform, so a uniform grid would bias every score). Without reg/dist the 15 bin
+    # logits were read as 3 ordinal classes -- argmax returned a bin index compared against
+    # dms_class, which is why this reported acc~0.03 and AUROC<0.5 on a good checkpoint.
+    label_mode = cfg.data.label_mode
+    reg_mode = label_mode == "reg"
+    distribution_mode = label_mode == "distribution"
+    _, dist_centers = (C.dist_bins(cfg.data.bin_scheme, cfg.data.dist_lo, cfg.data.dist_hi,
+                                   cfg.model.n_classes) if distribution_mode else (None, None))
+    dist_lh = (cfg.data.dist_lo, cfg.data.dist_hi, dist_centers) if distribution_mode else None
     # val and test are the SAME set (splits.py assigns every DMS complex to both -- there is no
     # holdout; the leak-free split is the antigen-cluster CV, not this one), so "both" reports the
     # identical numbers twice. Kept as a CLI flag only; the eval config section it used to read was
@@ -311,14 +322,25 @@ def main() -> int:
                 split[k] = [c for c in split[k] if c not in excl]
         print(f"[eval] excluded {len(excl)} cids from {a.exclude_json}; "
               f"val={len(split.get('val', []))} test={len(split.get('test', []))}")
-    by_cid = load_dms_labels()
+    # A continuous head (reg / distribution) is scored against MEASURED ΔΔG, so it needs the
+    # continuous label cache -- the 3-class file carries no 'ddg' and every label would be
+    # skipped ("no labels"). Same rule the trainer applies before calling evaluate().
+    cont_mode = reg_mode or distribution_mode
+    dms_labels_path = C.REG_DMS_LABELS_JSON if cont_mode else C.DMS_LABELS_JSON
+    if not dms_labels_path.exists():
+        raise FileNotFoundError(
+            f"{dms_labels_path} missing -- label_mode={label_mode} needs the continuous DMS "
+            f"labels (jinddg/data/dms_mapping.py --reg)")
+    by_cid = load_dms_labels(dms_labels_path)
     ckpt = torch.load(a.ckpt, map_location=a.device, weights_only=False)
     model = build_model(ckpt["model_kwargs"]).to(a.device)
     model.load_state_dict(ckpt["model_state"])
-    print(f"[eval] mutation_mode={mode}")
+    print(f"[eval] mutation_mode={mode}  labels={dms_labels_path.name}  "
+          f"scoring={'continuous' if cont_mode else 'ord3'}")
 
     for name in (["val", "test"] if split_sel == "both" else [split_sel]):
-        m = evaluate(model, split[name], by_cid, a.device, mode=mode)
+        m = evaluate(model, split[name], by_cid, a.device, mode=mode,
+                     reg=reg_mode, dist=dist_lh)
         print_metrics(name, m)
         for ab, s in m["per_antibody"].items():
             print(f"      {ab:24s} n={s['n']:3d} acc={s['accuracy']:.3f}")

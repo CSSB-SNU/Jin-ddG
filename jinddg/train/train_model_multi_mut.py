@@ -162,7 +162,7 @@ def load_skempi_multi(max_nmut: int = 0):
 
 def load_skempi_aug_multi(path):
     """cid -> [(nodes, aas, ddg_exp)] for the Prompt-DDG SKEMPI_v2_aug MULTI labels
-    (built by data_prep/build_skempi_aug_labels.py; src=skempi_aug, n>=2). Node/aa indices already
+    (src=skempi_aug, n>=2; the cache must be present -- its builder is no longer shipped). Node/aa indices already
     map onto the SKEMPI graph nodes, so the loader mirrors load_skempi_multi -- same schema, different
     file. ddg_exp is a Prompt-DDG PSEUDO-label (distillation target), not experimental."""
     d = json.loads(Path(path).read_text())
@@ -317,13 +317,13 @@ def main() -> None:
     ap.add_argument("--use-skempi", type=int, default=0,
                     help="1 = add SKEMPI multi (general PPI + ab-ag) to training, excluding SKEMPI "
                          "complexes whose antigen overlaps this fold's held-out DMS antigens (leak-safe).")
-    # ---- Prompt-DDG SKEMPI_v2_aug distillation (build_skempi_aug_labels.py) ----
+    # ---- Prompt-DDG SKEMPI_v2_aug distillation ----
     ap.add_argument("--use-skempi-aug", type=int, default=0,
                     help="1 = train on the Prompt-DDG SKEMPI_v2_aug MULTI labels (skempi_aug_path). "
                          "Reuses the SKEMPI graph/if/mpnn caches; DMS-homologous PDBs already excluded "
                          "at build time.")
     ap.add_argument("--skempi-aug-path", default=str(C.CACHE_DIR / "skempi_aug_labels.json"),
-                    help="path to the aug MULTI label cache (data_prep/build_skempi_aug_labels.py).")
+                    help="path to the aug MULTI label cache (prebuilt; no builder ships with this).")
     ap.add_argument("--skempi-aug-only", type=int, default=0,
                     help="1 = train ONLY on SKEMPI-aug (skip DMS train complexes) and eval on ALL 9 DMS "
                          "(validation==eval, no CV). The SKEMPI-aug distillation experiment.")

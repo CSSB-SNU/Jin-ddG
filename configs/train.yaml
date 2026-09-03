@@ -12,12 +12,11 @@ weight_decay: 0.0001
 
 batch_size: 32
 
-# {"emd","focal","huber"} -- huber = continuous-ΔΔG
-# regression (needs data.label_mode=reg, n_classes=1)
+# distogram loss over data.bin_scheme's bins (the only head left).
 # allowed: distribution_ce | distribution_emd
 loss: distribution_ce
 
-# --- STAB-TAIL RANKING aux loss (egnn.losses.masked_stab_rank_loss): per-complex pairwise margin
+# --- STAB-TAIL RANKING aux loss (jinddg.train.losses.masked_stab_rank_loss): per-complex pairwise margin
 # that pushes true strong-stabilizers' tail-mass P[ΔΔG<thresh] above non-stabilizers' -> directly
 # targets EF@top-p% while distribution_ce keeps bulk. distribution mode only; added via aux_loss_fn.
 # Named huber_* for historical reasons, but these are NOT huber-only: the shipped

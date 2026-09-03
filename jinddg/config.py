@@ -293,11 +293,9 @@ THREE_TO_ONE = {
     "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
 }
 
-# Data tables (configs/bins.yaml, configs/dms.yaml)                            #
-#                                                                              #
-# These are DATA, not code: fitted bin edges and the DMS roster. They were ~130 lines of literals
-# in the middle of this file, which is what made it unreadable. Loaded once at import; a consumer
-# still just reads C.DIST_BIN_SCHEMES / C.DMS_PDB as before.
+# Data tables: the `bins` block of configs/model.yaml, the `dms` block of configs/data.yaml.
+# Fitted bin edges and the DMS roster -- data, not code. Loaded once at import; consumers still
+# read C.DIST_BIN_SCHEMES / C.DMS_PDB.
 # Data tables live INSIDE the config file of the domain they belong to -- the bin layouts in
 # model.yaml, the DMS roster in data.yaml -- so there is one file per domain and no extra ones.
 # load_config() pops these keys before validating, since they are tables rather than fields.
@@ -340,7 +338,7 @@ MULTI_MAX_NMUT = 9
 
 # ============================================================================
 # DMS ROSTER
-# Which antibodies exist, what they bind, which are excluded (configs/dms.yaml).
+# Which antibodies exist, what they bind, which are excluded (`dms` block of configs/data.yaml).
 # ============================================================================
 
 _DMS = _table("data")
@@ -355,9 +353,6 @@ EPISTASIS_AB_ORDER: list = _DMS["epistasis_ab_order"]   # fixed per-antibody pan
 
 EXCLUDE_CIDS = set(_DMS["exclude_cids"])           # FoldX scFv builder bug -> coincident nodes
 
-EXCLUDE_DMS_ABS = set(_DMS["exclude_dms_abs"])     # dropped from the EXPERIMENTAL side only;
-
-EXCLUDE_DMS_CIDS = set(_DMS["exclude_dms_cids"])   # the FoldX pseudo-labels still carry them
 
 def dms_graph_path(cid: str) -> Path:
     """Graph used for DMS eval: the expanded one if built, else the interface graph."""
@@ -404,21 +399,17 @@ def dms_antibody_cids() -> dict[str, str]:
                 cid = resolve_cid(pdb)
             except ValueError:
                 cid = None
-        if ab in EXCLUDE_DMS_ABS or cid in EXCLUDE_DMS_CIDS:
-            continue
         if cid is not None and (GRAPH_CACHE / f"{cid}.pt").exists():
             out[ab] = cid
     return out
 
 def dms_reg_cids() -> list[str]:
-    """Every DMS complex with a continuous-ΔΔG eval graph, MINUS the DMS-side exclusions.
+    """Every DMS complex with a continuous-ΔΔG eval graph.
 
-    -m jinddg.train.train_model_single_mut builds its CV folds from the CACHE, not from DMS_PDB -- the cache is the ground truth
-    for "which complexes actually have graphs". There are four such fold-construction sites, so the
-    glob lives here: an exclusion added to EXCLUDE_DMS_CIDS cannot survive in one of them unnoticed.
+    The CV folds come from the CACHE, not from DMS_PDB: the cache is the ground truth for "which
+    complexes actually have graphs". Four fold-construction sites share this one glob.
     """
-    return sorted(p.stem for p in DMS_REG_GRAPH_CACHE.glob("*.pt")
-                  if p.stem not in EXCLUDE_DMS_CIDS)
+    return sorted(p.stem for p in DMS_REG_GRAPH_CACHE.glob("*.pt"))
 
 def ensure_extra_dirs() -> None:
     for d in (EXTRA_DIR, EXTRA_CIF):

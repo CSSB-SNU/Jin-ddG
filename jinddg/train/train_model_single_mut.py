@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Train the EGNN residue-wise ddG-class model.
+"""Train the EGNN residue-wise ΔΔG model.
 
-Training labels = continuous FoldX (and pseudo-label) ΔΔG; loss is selected by
-train.loss (default Huber regression for label_mode=reg; masked_emd/focal for the
-class modes). Model selection / early stopping = DMS-val select_metric
-(eval_dms.evaluate); configs/default.yaml uses spearman. Best checkpoint ->
-runs/<run>/best.pt.
+Labels = continuous FoldX ΔΔG, binned by the distogram head; train.loss is distribution_ce
+(default) or distribution_emd. Checkpoint selection = train.select_metric on train.select_on
+(spearman / test), via eval_dms.evaluate. Best checkpoint -> runs/<run>/best.pt.
 
-  srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 8 --mem=32G \
-    pixi run python -m jinddg.train.train_model_single_mut --config configs/default.yaml --run-name v1 --set train.epochs=60
-  # tiny overfit sanity:
-  srun -p h100 --qos=cssb_h100 --gres=gpu:1 -c 4 --mem=16G \
-    pixi run python -m jinddg.train.train_model_single_mut --config configs/default.yaml --run-name overfit \
-    --set train.max_graphs=20 --set train.epochs=50
+The shipped recipe lives in configs/{data,model,train,wandb}.yaml, so no --config is needed;
+per-run tweaks go through --set. `bash run.slurm train <name>` picks this cluster's GPU queue.
+
+  srun -p gpu --gres=gpu:1 -c 8 --mem=32G \
+    pixi run python -m jinddg.train.train_model_single_mut --run-name v1 --set train.epochs=60
 """
 from __future__ import annotations
 
@@ -260,7 +257,8 @@ def dg_ranking_pass(model, pairs, value, device, opt, *, margin, batch_pairs,
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default=None, help="YAML config (default: configs/default.yaml)")
+    ap.add_argument("--config", default=None,
+                    help="experiment overlay on configs/{data,model,train,wandb}.yaml (optional)")
     ap.add_argument("--set", dest="overrides", action="append", default=[],
                     help="override config, e.g. --set train.epochs=80 --set data.mutation_mode=all")
     ap.add_argument("--run-name", default=None)
@@ -341,10 +339,11 @@ def main() -> int:
                          "{dms, skempi, dms+skempi} (the SKEMPI meta-val pools now carry continuous ΔΔG)")
     if cont_mode and train_source == "skempi" and not C.SKEMPI_REG_GRAPH_CACHE.exists():
         raise FileNotFoundError(f"cont label_mode + train_source=skempi needs the continuous leak-free "
-                                f"SKEMPI cache {C.SKEMPI_REG_GRAPH_CACHE} (run data_prep.build_skempi_reg_labels)")
+                                f"SKEMPI cache {C.SKEMPI_REG_GRAPH_CACHE}, which has to be present "
+                                f"already -- its builder is no longer shipped")
     if cont_mode and train_source == "dms" and not C.DMS_REG_GRAPH_CACHE.exists():
         raise FileNotFoundError(f"cont label_mode + train_source=dms needs the DMS continuous cache "
-                                f"{C.DMS_REG_GRAPH_CACHE} (run data_prep.build_dms_reg_labels)")
+                                f"{C.DMS_REG_GRAPH_CACHE} (run jinddg.data.build_dms_reg_labels)")
     if train_source == "dms" and cfg.train.cv_folds <= 0:
         raise ValueError("train_source=dms requires cv_folds>0 (DMS finetune is leak-free OOF only)")
     if cfg.train.dms_keep_clusters:                # EXPERIMENTAL-DMS data-size ablation
@@ -426,7 +425,7 @@ def main() -> int:
         cache_map.update({c: gp_cache for c in sk_train_cids})
         source_map = {c: "dms" for c in dms_train_cids}
         source_map.update({c: "skempi" for c in sk_train_cids})
-        # interleave so a max_graphs smoke cap spans both sources (loader shuffles anyway)
+        # interleave so any prefix of the list spans both sources (the loader shuffles anyway)
         train_cids = [c for pair in zip_longest(dms_train_cids, sk_train_cids) for c in pair if c]
         train_cache_dir = C.DMS_REG_GRAPH_CACHE     # default; cache_map overrides per cid
         print(f"[train] TRAIN source = DMS+SKEMPI direct real-ΔΔG ({label_mode}, CV "
@@ -437,9 +436,8 @@ def main() -> int:
         train_cids = list(split["train"])
         if label_source in ("foldx+gp", "foldx+gp+proteinmpnn+bacycle"):
             # UNION: SAbDab + general_protein FoldX pseudo-labels (dedicated caches). cids disjoint;
-            # route each cid's graph to its own cache. Interleave so a train.max_graphs cap
-            # (smoke) spans both sources (the loader shuffles anyway). cont_mode -> continuous-ΔΔG
-            # graphs_reg caches; ord3/class mode -> the 3-class graphs caches (kept at -0.85/0.85).
+            # route each cid's graph to its own cache. Interleave so any prefix spans both sources
+            # (the loader shuffles anyway). cont_mode -> the continuous-ΔΔG graphs_reg caches.
             from itertools import zip_longest
             sab_cache = C.REG_GRAPH_CACHE if cont_mode else C.GRAPH_CACHE
             gp_cache = C.GP_REG_GRAPH_CACHE if cont_mode else C.GP_GRAPH_CACHE

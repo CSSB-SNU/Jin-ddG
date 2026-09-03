@@ -1,13 +1,13 @@
 # ---------------------------------------------------------------------------
 # What this repo tracks: the SHIPPED PACKAGE and nothing else -- jinddg/ (config, dataset, the
 # two models, the two trainers, the evaluators, the team-gm submodule), configs/*.yaml, pixi.toml
-# + pixi.lock, run.slurm, ckpt/MANIFEST.json and the two docs. Everything else in this working
+# + pixi.lock, run.slurm, ckpt/MANIFEST.json and README.md. Everything else in this working
 # tree is a generated artifact, a machine-local cache, a benchmark driver or one-off scratch, and
 # each exclusion below says why.
 #
 # Rule of thumb: if a training run or a cache builder can rebuild it, it is not tracked. Weights
-# and figures are NOT recoverable from this repo -- see the "Every pre-ctx6 generation is GONE"
-# note in CLAUDE.md.
+# and figures are NOT recoverable from this repo: every pre-ctx6 generation was deleted outright
+# on 2026-08-28, with no tarball and no fallback.
 # ---------------------------------------------------------------------------
 
 # pixi environment (9.9G, reproducible from pixi.toml + pixi.lock)
@@ -106,7 +106,7 @@ assets/
 # team-ab/ = PD-L1 de-novo design deliverables handed to the wet-lab team
 # (per-design outputs, figures and pymol sessions; no source).
 /team-ab/
-# team-gm/ is a tracked SUBMODULE, not ignorable: egnn/_teamgm_import.py loads the
+# team-gm/ is a tracked SUBMODULE, not ignorable: jinddg/model/_teamgm_import.py loads the
 # Pairformer blocks the multi-mutation head is built from. See .gitmodules.
 .scratch/
 .quarantine/
@@ -122,3 +122,8 @@ jinddg/data/
 # because the shipped package must carry no absolute path: a recipient's roots are not ours, and a
 # baked-in default fails as a missing file mid-run instead of at import.
 configs/local.yaml
+
+# CLAUDE.md = the working notebook for this machine's agent sessions (standing decisions, retired
+# generations, cluster topology, absolute paths). Untracked on 2026-09-03: it is operator state,
+# not part of the shipped package, and it churns on every session. README.md is the shipped doc.
+CLAUDE.md

@@ -33,13 +33,9 @@ N_AA_IN = 21       # WT one-hot incl. X (=20)
 
 
 # --------------------------------------------------------------------------- #
-# Pair featurisation                                                          #
-#                                                                             #
-# Merged in from model/pairformer_epistasis.py on 2026-08-31. That module also  #
-# carried a PairformerEpistasis model predicting the full [L,L,400] double     #
-# grid directly; it was superseded by the residual PairformerEpi below, had no #
-# importer left, and its train/eval drivers were already gone from disk -- so  #
-# only its featuriser survives, and it now lives next to its one caller.       #
+# Pair featurisation -- merged in from model/pairformer_epistasis.py (2026-08-31). Only the
+# featuriser survived that module; its full-[L,L,400] PairformerEpistasis model was superseded
+# by the residual PairformerEpi below.
 # --------------------------------------------------------------------------- #
 def _rbf(dist: torch.Tensor, centers: torch.Tensor, width: float) -> torch.Tensor:
     """Gaussian RBF expansion. dist[...] -> [..., K]."""
