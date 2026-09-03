@@ -289,12 +289,12 @@ Fix: put a **leading space inside the quote** so `srun` is space-preceded:
 ```bash
 # canonical pattern — note the SPACE right after the opening quote
 ssh -i ~/.ssh/id_rsa cssb-master ' srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=32G -t 300 \
-  pixi run --manifest-path /home/psh/MetaLearning/pixi.toml \
-  python -u /home/psh/MetaLearning/train.py --config configs/phase2_foldx_ml.yaml --run-name myrun \
-  > /home/psh/MetaLearning/runs/myrun.log 2>&1'
+  pixi run --manifest-path /home/psh/Jin-ddG/pixi.toml \
+  python -u /home/psh/Jin-ddG/train.py --config configs/phase2_foldx_ml.yaml --run-name myrun \
+  > /home/psh/Jin-ddG/runs/myrun.log 2>&1'
 ```
 
-- Always pass `--manifest-path /home/psh/MetaLearning/pixi.toml` and **absolute
+- Always pass `--manifest-path /home/psh/Jin-ddG/pixi.toml` and **absolute
   paths** — the ssh/srun shell does not `cd` and does not persist `cd`.
 - Diagnosing the model (any forward pass) should run on a **GPU** node
   (`--gres=gpu:A6000:1`), per standing user preference — not on CPU.
@@ -308,7 +308,7 @@ runs through SLURM:
 
 ```bash
 export PATH=/home/psh/.pixi/bin:$PATH
-CONDA_OVERRIDE_CUDA=12.0 pixi install --manifest-path /home/psh/MetaLearning/pixi.toml
+CONDA_OVERRIDE_CUDA=12.0 pixi install --manifest-path /home/psh/Jin-ddG/pixi.toml
 ```
 
 Deps are pinned in `pixi.toml` + `pixi.lock` (committed); `.pixi/` (9.9G) is gitignored.
