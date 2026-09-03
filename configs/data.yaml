@@ -56,7 +56,8 @@ label_source: foldx
 #   cid_override        the three complexes built locally rather than taken from FoldX
 #   exclude_cids        FoldX scFv complexes with a builder bug (duplicate chain)
 #   exclude_dms_*       dropped from the EXPERIMENTAL side only; FoldX pseudo-labels keep them
-#   epistasis_ab_order  fixed panel order for the per-antibody multi-mutation figures
+#   epistasis_ab_order  fixed panel order for the per-antibody multi-mutation figures.
+
 dms:
   pdb: {ABC101_Trastuzumab: 6oge, ABC102_Pertuzumab: 6oge, ABC103_Atezolizumab: 5xxy, ABC106_Bevacizumab: 1bj1, ABC108_Adalimumab: 3wd5,
     ABC109_Durvalumab: 5xj4, ABC110_Avelumab: 5grj, ABC111_Ipilimumab: 5tru, ABC114_Ustekinumab: 3hmx, ABC115_Infliximab: 4g3y,
@@ -69,8 +70,8 @@ dms:
     ABC111_Ipilimumab: CTLA4, ABC114_Ustekinumab: IL23, ABC148_anti-IL2: IL2, ABC149_anti-HIV-gp41: gp41, ABC173_anti-GIPR: GIPR,
     ABC130_Bamlanivimab: SARS2-RBD, ABC134_Tixagevimab: SARS2-RBD, Dupilumab: IL4R, ABC120_anti-BCL2: BCL2}
   cid_override: {ABC101_Trastuzumab: 6oge_DE_A, ABC102_Pertuzumab: 6oge_BC_A, ABC111_Ipilimumab: 5tru_HL_C}
-  epistasis_ab_order: [ABC111_Ipilimumab, ABC101_Trastuzumab, ABC102_Pertuzumab, ABC117_Pembrolizumab, ABC110_Avelumab,
-    ABC130_Bamlanivimab, ABC108_Adalimumab, ABC149_anti-HIV-gp41]
+  epistasis_ab_order: [ABC110_Avelumab, ABC102_Pertuzumab, ABC111_Ipilimumab, ABC101_Trastuzumab, ABC117_Pembrolizumab,
+    ABC149_anti-HIV-gp41, ABC108_Adalimumab, ABC130_Bamlanivimab]
   exclude_cids: [3h3b_dD_B, 4f9l_dD_A, 4yjz_lL_E, 9mgb_Ee_O]
   exclude_dms_abs: [ABC173_anti-GIPR]
   exclude_dms_cids: [6dkj_HL_C]
