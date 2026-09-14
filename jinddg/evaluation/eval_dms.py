@@ -206,6 +206,12 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
         # ratio%, and report enrichment vs the target's base rate; mean over VALID targets.
         def _ef_at(T: float) -> dict:
             lt = centers < T
+            # The tail mass is QUANTISED: no bin centre below T means the score is 0 for every
+            # cell, argsort returns the input order and the EF is a meaningless constant. Under
+            # g15 (lowest centre -0.39) that is true of -0.5, -0.55 and -1.0 alike. Report
+            # nothing rather than a number that looks like a measurement.
+            if not lt.any():
+                return {}
             # one EF per VALID target (>=1 cell true<T), KEYED BY cid: enrichment is always reported
             # per antibody ([[enrichment-per-antibody-only]]), and keeping the individual values lets
             # a caller pool them across folds / put them in the per-epoch history.
@@ -222,9 +228,9 @@ def evaluate(model, cids, by_cid, device, cache_dir=C.GRAPH_CACHE,
                 order = np.argsort(-tail, kind="stable")      # most-stabilizing tail-mass first
                 efs[str(c)] = float((ddg[order][:k] < T).mean() / base)
             return efs
-        # tracked EVERY epoch: EF@ratio% at the stabilizing thresholds the user watches. -0.55 is the
-        # nu15 strong-stab bin-0 edge -> the class-balance comparison threshold (true ΔΔG<-0.55 =
-        # bin 0; ranked by P[ΔΔG<-0.55], same hit definition across uniform and nu15 for a fair EF).
+        # Tracked every epoch. These three are nu15-era thresholds (-0.55 was its bin-0 edge) and
+        # are kept for comparability with that generation's history; under g15 none of them selects
+        # a bin, so all three come back NaN rather than a constant.
         for T, key in ((-0.5, "05"), (-1.0, "10"), (-0.55, "055")):
             efs = _ef_at(T)
             m[f"enrich_ef10_{key}"] = float(np.mean(list(efs.values()))) if efs else float("nan")

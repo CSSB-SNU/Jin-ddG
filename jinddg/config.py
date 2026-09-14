@@ -332,7 +332,7 @@ def dist_bins(scheme: str, lo: float, hi: float, n_classes: int):
     """Return (edges, centers) for a distogram bin scheme.
       "uniform": edges = linspace(lo,hi,n_classes+1), centers = bin midpoints  (edges=None sentinel
                  for the loss so it keeps the fast floor-binning path).
-      "nu15": the non-uniform table from model.yaml (edges is a real list -> bucketize path).
+      "g15"/"nu15": the non-uniform table from model.yaml (edges is a real list -> bucketize path).
     Returns edges as None for uniform (loss uses lo/hi floor), else a list of len n_classes+1."""
     if scheme == "uniform":
         w = (hi - lo) / n_classes

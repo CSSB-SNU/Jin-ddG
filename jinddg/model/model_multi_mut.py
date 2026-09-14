@@ -126,7 +126,7 @@ class PairformerEpi(nn.Module):
                             f"experimental arm that was removed 2026-07-26 (the DCI pair-feature "
                             f"family). The checkpoint predates the current head; retrain it.")
         kw = dict(egnn_kwargs)
-        kw["n_classes"] = n_bins                              # single head emits the nu15 distribution
+        kw["n_classes"] = n_bins                              # single head emits the binned distribution
         self.egnn = build_model(kw)                           # frozen EGNN backbone + single head
         self.egnn_kwargs = dict(egnn_kwargs)
         dim = int(kw.get("dim", 128))

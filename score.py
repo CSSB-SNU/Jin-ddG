@@ -149,7 +149,8 @@ def build_graph(cid: str, pdb: Path, ab: list, ag: list, keep_sites: set,
             if (lo, hi) not in best or dist < best[(lo, hi)]:
                 best[(lo, hi)] = float(dist)
     if not best:
-        raise SystemExit("graph has no edges at 4.5 A -- the structure is probably not a complex")
+        raise SystemExit(f"graph has no edges at {EDGE_CUTOFF} A -- the structure is probably "
+                         f"not a complex")
 
     side = np.array([0 if side_of[k] == "ab" else 1 for k in nodes], dtype=np.int64)
     ei = torch.tensor([[lo, hi] for lo, hi in best], dtype=torch.long).t().contiguous()
@@ -373,7 +374,7 @@ def single_distograms(ckpts: list, b: dict, dev: str, quiet: bool = False):
         m = build_model(ck["model_kwargs"]).to(dev)
         m.load_state_dict(ck["model_state"], strict=False); m.eval()
         nt = int(ck["model_kwargs"].get("n_targets", C.N_TARGETS))
-        nb = int(ck["model_kwargs"].get("n_classes", 15))
+        nb = int(ck["model_kwargs"]["n_classes"])
         edges, centers, scheme = bins_of(ck, nb)
         # Averaging distributions across members is only defined on a shared bin grid.
         if seen is not None and scheme != seen:
@@ -438,8 +439,10 @@ def main() -> int:
     ap.add_argument("--out", default="ddg.csv", help="per-substitution table")
     ap.add_argument("--multi_out", default=None,
                     help="per-variant table (default: <out stem>_multi.csv)")
-    ap.add_argument("--tail", type=float, nargs="+", default=[-0.5, -1.0], metavar="T",
-                    help="report P[ddG < T] at these thresholds")
+    ap.add_argument("--tail", type=float, nargs="+", default=None, metavar="T",
+                    help="report P[ddG < T] at these thresholds. Default: the two lowest interior "
+                         "bin edges of the checkpoint's own scheme, which are the smallest "
+                         "thresholds a single substitution can express (-0.26 and -0.10 under g15).")
     ap.add_argument("--antibody_only", action="store_true",
                     help="score only antibody-side residues (default: both sides)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -463,6 +466,18 @@ def main() -> int:
     ev = expected_ddg_from_logits(torch.from_numpy(np.log(np.clip(prob, 1e-12, None))),
                                  centers=centers).numpy()          # [L,20] E[ddG]
 
+    # A single substitution's distribution lives on [min(centers), max(centers)], so a threshold
+    # below the lowest CENTRE has no mass to the left of it and P[ddG < T] is 0 for every cell --
+    # silently, and the old nu15-era defaults of -0.5 / -1.0 did exactly that under g15. Default to
+    # thresholds the scheme can express, and say so when the caller asks for one it cannot.
+    if a.tail is None:
+        a.tail = [float(edges[1]), float(edges[2])] if edges is not None else [-0.5, -1.0]
+    floor = float(np.min(centers))
+    dead = [T for T in a.tail if T <= floor]
+    if dead:
+        print(f"[score] warning: {dead} lie at or below the lowest bin centre ({floor:g}); their "
+              f"single-substitution columns are 0 for every cell by construction")
+
     # ---- per-substitution table -------------------------------------------------------------- #
     rows = []
     for i in range(d["n_core"]):
@@ -482,11 +497,10 @@ def main() -> int:
     with open(a.out, "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(hdr); w.writerows(rows)
     print(f"[score] wrote {a.out}  ({len(rows)} substitutions over {d['n_core']} residues)")
-    # Below the lowest INTERIOR edge the scheme has a single open bin, so for one substitution every
-    # threshold under it reports that bin's mass and the columns coincide. Read from the scheme
-    # rather than assumed: the edge moved from -0.5519 (nu15) to -0.26 (g15).
+    # The lowest bin is open below the lowest interior edge, so for one substitution every
+    # threshold under it reports that same bin's mass and the columns coincide.
     lo_edge = float(edges[1]) if edges is not None else None
-    if lo_edge is not None and len([T for T in a.tail if T <= lo_edge]) > 1:
+    if lo_edge is not None and len([T for T in a.tail if floor < T <= lo_edge]) > 1:
         print(f"[score] note: the lowest bin is open below {lo_edge:g}, so single-substitution "
               f"tail columns at or below it are identical (they differ for variants)")
 
