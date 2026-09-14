@@ -5,12 +5,12 @@ Everything between a structure and a per-mutation ΔΔG table happens here: the 
 graph is derived from the PDB with the same rule the model was trained on, ProteinMPNN supplies the
 inverse-folding node feature, and the distogram head is decoded into a table of predicted ΔΔG.
 
-    python score.py --pdbfile complex.pdb --ab_chains H,L --ag_chains A \
-        --single_ddG_weights weights/single/*.pt --out ddg.csv
+    python score.py --pdbfile complex.pdb --ab_chains H,L --ag_chains A --out ddg.csv
 
-With --multi_mut, the same run also scores whole variants. A variant's ΔΔG is the CONVOLUTION of
-its per-mutation distributions (not a sum of point estimates), so the reported quantity is a
-distribution: its mean, and the tail mass below each --tail threshold.
+The weights default to the shipped model in ckpt/ (the 4-member ensemble mean), so a bare run
+scores the default. With --multi_mut the same run also scores whole variants: a variant's ΔΔG is
+the CONVOLUTION of its per-mutation distributions, not a sum of point estimates, so the reported
+quantity is a distribution -- its mean, and the tail mass below each --tail threshold.
 
 SELF-CONTAINED ON PURPOSE. The cache builders (jinddg/data/) and the analysis helpers are not part
 of the shipped package, so the featurisation and the distogram convolution are implemented here
@@ -44,6 +44,11 @@ from jinddg.model import build_model, expected_ddg_from_logits              # no
 NODE_HEAVY, NODE_CA = 6.0, 10.0
 EDGE_CUTOFF = 4.5                 # edge rule
 CONTEXT_RADIUS = 6.0              # the _ctx6 generation appends a 6 A shell around the targets
+
+# The shipped weights, relative to this file, so a bare run scores the default model.
+CKPT_DIR = Path(__file__).resolve().parent / "ckpt"
+SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "*" / "fold*.pt")
+MULTI_CKPT_GLOB = str(CKPT_DIR / "multi_mut" / "fold*.pt")
 BB = ("N", "CA", "C", "O")
 DX = 0.05                         # composition grid (A of ddG); fine enough that the composed mean
                                   # equals the sum of component means to float precision
@@ -342,21 +347,38 @@ def expand_weights(patterns) -> list:
     return out
 
 
+def bins_of(ck: dict, nb: int):
+    """-> (edges, centers) for a checkpoint, from the bin scheme IT was trained with.
+
+    Never defaulted: a checkpoint scored against the wrong scheme returns plausible numbers on the
+    wrong scale, silently. dist_bins ignores lo/hi for a named scheme."""
+    data = ck.get("config", {}).get("data", {})
+    scheme = data.get("bin_scheme")
+    if not scheme:
+        raise SystemExit("checkpoint does not record data.bin_scheme -- refusing to guess it")
+    # lo/hi are read only by the "uniform" scheme; a named one carries its own edges.
+    edges, centers = C.dist_bins(scheme, data.get("dist_lo", 0.0), data.get("dist_hi", 0.0), nb)
+    return edges, centers, scheme
+
+
 @torch.no_grad()
 def single_distograms(ckpts: list, b: dict, dev: str, quiet: bool = False):
-    """-> (prob [L,20,n_bins] averaged over members, centers).
+    """-> (prob [L,20,n_bins] averaged over members, centers, edges).
 
     Averaging the DISTRIBUTIONS is what the shipped single read-out does: the 4-member mean, not a
     mean of decoded scalars."""
-    acc, centers, nb = None, None, None
+    acc, centers, edges, nb, seen = None, None, None, None, None
     for p in ckpts:
         ck = torch.load(p, map_location=dev, weights_only=False)
         m = build_model(ck["model_kwargs"]).to(dev)
         m.load_state_dict(ck["model_state"], strict=False); m.eval()
         nt = int(ck["model_kwargs"].get("n_targets", C.N_TARGETS))
         nb = int(ck["model_kwargs"].get("n_classes", 15))
-        scheme = ck.get("config", {}).get("data", {}).get("bin_scheme", "nu15")
-        _edges, centers = C.dist_bins(scheme, -4.0, 8.0, nb)
+        edges, centers, scheme = bins_of(ck, nb)
+        # Averaging distributions across members is only defined on a shared bin grid.
+        if seen is not None and scheme != seen:
+            raise SystemExit(f"members disagree on bin_scheme: {seen} vs {scheme}")
+        seen = scheme
         h = m.encode(b)
         lg = m.head(h).view(-1, nt, nb)
         if getattr(m, "lws", False):
@@ -365,11 +387,13 @@ def single_distograms(ckpts: list, b: dict, dev: str, quiet: bool = False):
         acc = pr if acc is None else acc + pr
         if not quiet:
             print(f"[score] single member: {Path(p).parent.name}/{Path(p).name}")
-    return (acc / len(ckpts)).cpu().numpy(), np.asarray(centers, float)
+    if not quiet:
+        print(f"[score] {len(ckpts)} checkpoints averaged; bin scheme {seen} ({nb} bins)")
+    return (acc / len(ckpts)).cpu().numpy(), np.asarray(centers, float), edges
 
 
 @torch.no_grad()
-def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str):
+def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str, centers):
     """-> (residual pmf [Q, n_res_bins], residual centers, own-single prob [L,20,n_bins], centers).
 
     The deployed multi read-out is ONE model end to end: the singles it composes and the epsilon it
@@ -386,9 +410,13 @@ def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str):
     rl, _sum_s = mm.residual_logits(s, z, wt, cb, arr)
     pr = torch.softmax(rl, -1).cpu().numpy() if rl.numel() else None
     own = torch.softmax(lg, -1).cpu().numpy()
-    nb = own.shape[-1]
-    _e, cen = C.dist_bins("nu15", -4.0, 8.0, nb)
-    return pr, np.asarray(mm.res_centers, float), own, np.asarray(cen, float)
+    # The epsilon checkpoint carries no config block, so its single-track grid is taken from the
+    # single-mutation checkpoints, which do record one. Same scheme by construction: the head is
+    # warm-started from the default member. A bin-count mismatch means they are not, so stop.
+    cen = np.asarray(centers, float)
+    if own.shape[-1] != len(cen):
+        raise SystemExit(f"epsilon head has {own.shape[-1]} bins, singles have {len(cen)}")
+    return pr, np.asarray(mm.res_centers, float), own, cen
 
 
 def main() -> int:
@@ -397,12 +425,13 @@ def main() -> int:
     ap.add_argument("--pdbfile", required=True, help="the antibody-antigen complex")
     ap.add_argument("--ab_chains", required=True, help="antibody chain ids, e.g. H,L")
     ap.add_argument("--ag_chains", required=True, help="antigen chain ids, e.g. A")
-    ap.add_argument("--single_ddG_weights", nargs="+", required=True, metavar="CKPT",
-                    help="one or more single-mutation checkpoints; globs allowed. Passing all "
-                         "members scores the ensemble, which is the shipped read-out.")
+    ap.add_argument("--single_ddG_weights", nargs="+", metavar="CKPT", default=[SINGLE_CKPTS],
+                    help="single-mutation checkpoints; globs allowed. The default is every "
+                         "shipped member, which IS the read-out: the 4-member ensemble mean.")
     ap.add_argument("--multi_ddG_weights", default=None, metavar="CKPT",
-                    help="epsilon-head checkpoint. Only used with --multi_mut; without it a "
-                         "variant is scored as the convolution of its independent mutations.")
+                    help=f"epsilon-head checkpoint, used only with --multi_mut; without it a "
+                         f"variant is the convolution of its independent mutations. Pass "
+                         f"{MULTI_CKPT_GLOB} to use a shipped fold.")
     ap.add_argument("--multi_mut", action="append", default=[], metavar="SPEC",
                     help="a variant, e.g. G50A_E51R_P100G (repeatable). Chain-qualify an "
                          "ambiguous position as H:G50A.")
@@ -430,14 +459,11 @@ def main() -> int:
     d, b, cb = featurise(pdb, ab, ag, keep, a.device)
 
     ckpts = expand_weights(a.single_ddG_weights)
-    prob, centers = single_distograms(ckpts, b, a.device, quiet=False)
+    prob, centers, edges = single_distograms(ckpts, b, a.device, quiet=False)
     ev = expected_ddg_from_logits(torch.from_numpy(np.log(np.clip(prob, 1e-12, None))),
                                  centers=centers).numpy()          # [L,20] E[ddG]
 
     # ---- per-substitution table -------------------------------------------------------------- #
-    # NOTE on the tail columns: nu15 has exactly ONE bin below -0.5 (centre -1.339), so for a
-    # SINGLE substitution every threshold at or below -0.5 returns that bin's mass and the
-    # columns coincide. They separate only for a variant, where the convolution spreads mass.
     rows = []
     for i in range(d["n_core"]):
         if a.antibody_only and d["node_side"][i] != "ab":
@@ -456,9 +482,13 @@ def main() -> int:
     with open(a.out, "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(hdr); w.writerows(rows)
     print(f"[score] wrote {a.out}  ({len(rows)} substitutions over {d['n_core']} residues)")
-    if len([T for T in a.tail if T <= -0.552]) > 1:
-        print("[score] note: nu15 has one bin below -0.552, so single-substitution tail columns "
-              "at or below that edge are identical by construction (they differ for variants)")
+    # Below the lowest INTERIOR edge the scheme has a single open bin, so for one substitution every
+    # threshold under it reports that bin's mass and the columns coincide. Read from the scheme
+    # rather than assumed: the edge moved from -0.5519 (nu15) to -0.26 (g15).
+    lo_edge = float(edges[1]) if edges is not None else None
+    if lo_edge is not None and len([T for T in a.tail if T <= lo_edge]) > 1:
+        print(f"[score] note: the lowest bin is open below {lo_edge:g}, so single-substitution "
+              f"tail columns at or below it are identical (they differ for variants)")
 
     if not variants_spec:
         return 0
@@ -477,7 +507,7 @@ def main() -> int:
     eps_pr = eps_cen = None
     if a.multi_ddG_weights:
         eps_pr, eps_cen, own, own_cen = epsilon_residual(
-            a.multi_ddG_weights, d, b, cb, resolved, a.device)
+            a.multi_ddG_weights, d, b, cb, resolved, a.device, centers)
         comp_prob, comp_cen = own, own_cen       # deployed: the epsilon head's OWN singles
         print(f"[score] epsilon head: {Path(a.multi_ddG_weights).parent.name}"
               f"/{Path(a.multi_ddG_weights).name}")

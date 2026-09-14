@@ -145,21 +145,26 @@ def inverse_freq_alpha(counts, n_classes: int, device=None,
 
 
 def masked_stab_rank_loss(logits: torch.Tensor, y_cont: torch.Tensor, mask: torch.Tensor,
-                          batch_ids: torch.Tensor, centers, thresh: float = -0.5,
+                          batch_ids: torch.Tensor, centers, s_thr: float = 0.0,
+                          exp_thr: float = -0.5,
                           margin: float = 0.1, neg_cap: int = 20) -> torch.Tensor:
     """PER-COMPLEX pairwise-margin loss that pushes the stabilizing-tail score of TRUE strong-stabilizers
-    (y_cont < thresh) ABOVE that of non-stabilizers (y_cont >= thresh) -- directly targets EF@top-p%.
+    (y_cont < exp_thr) ABOVE that of non-stabilizers (y_cont >= exp_thr) -- directly targets EF@top-p%.
 
-    Per-cell stab-score s = P[ΔΔG < thresh] = sum of softmax over bins whose CENTER < thresh (exactly the
-    tail-mass EF ranks by). Per graph: mean over (positive, hard-negative) pairs of
-    softplus(margin - (s_pos - s_neg)); the neg_cap HARDEST negatives (highest s -- the ones that would
-    displace true stabilizers from the top-p%) are used. Only the stab/non-stab BOUNDARY is penalised
-    (not full-list order), so bulk ranking is left largely intact. Graphs with 0 positives OR 0 negatives
-    contribute nothing; returns the scalar mean over contributing graphs (0 if none).
+    TWO thresholds, because they do different jobs and used to be one number:
+      `s_thr`   PREDICTION side, QUANTISED. Score s = P[ΔΔG < s_thr], over bins whose CENTER < s_thr,
+                so it moves only in whole bins and an unlucky value selects NOTHING -- which is what
+                happened: under g15 (min center -0.39) the old shipped -0.5 emptied the selection and
+                this term returned exactly 0 with no gradient while train.log printed "ON".
+      `exp_thr` LABEL side, continuous. Splits positives from negatives on y_cont.
+
+    Per graph: mean over (positive, hard-negative) pairs of softplus(margin - (s_pos - s_neg)), using
+    the neg_cap HARDEST negatives. Only the stab/non-stab boundary is penalised, so bulk ranking is
+    left largely intact. Graphs with 0 positives or 0 negatives contribute nothing.
     logits [N,T,d], y_cont/mask [N,T], batch_ids [N]; centers len d (per-bin ΔΔG, same as eval)."""
     N, T, d = logits.shape
     cen = torch.as_tensor(centers, device=logits.device, dtype=logits.dtype)
-    lt = cen < thresh                                            # [d] stabilizing-tail bins
+    lt = cen < s_thr                                             # [d] tail bins making up the score
     if int(lt.sum()) == 0:
         return logits.sum() * 0.0
     s = F.softmax(logits, dim=-1)[..., lt].sum(-1).reshape(-1)   # [N*T] tail-mass per cell
@@ -173,7 +178,7 @@ def masked_stab_rank_loss(logits: torch.Tensor, y_cont: torch.Tensor, mask: torc
             continue
         yg = y[sel]
         sg = s[sel]
-        pos = yg < thresh
+        pos = yg < exp_thr
         if int(pos.sum()) == 0 or int((~pos).sum()) == 0:
             continue
         s_pos = sg[pos]

@@ -226,6 +226,85 @@ def load_foldx_complex(cid: str, device):
     return d, b, cb
 
 
+def epi_reweight_step(model, base, eps_var, probe, res_edges_t, opt, meta_lr: float,
+                      clip: float = 5.0):
+    """L2RW (Ren et al. 2018) for the ε head: reweight PSEUDO-LABELLED variants by how much each one
+    helps the loss on a REAL-DMS probe complex (user 2026-09-08).
+
+    Why this exists. The single-mut trainer has L2RW; this one never did. The pseudo-label sources
+    (FoldX multi, or the ε head's own predictions) carry no experimental signal at all, so nothing in
+    the old recipe could tell a useful pseudo-label from a misleading one. The DMS multi-mutation
+    labels — the set the supervised ε head was trained on — become the meta-val PROBE instead, and
+    the meta-gradient decides per variant how much the pseudo-label is worth.
+
+    `base` is the per-variant loss vector [Q] of the TRAIN complex, grad-carrying and NOT yet reduced;
+    one weight per variant ('entry' granularity in the single-mut sense). Thousands of variants per
+    complex make Ren's all-zero collapse effectively impossible, which is why there is no per-complex
+    option here.
+
+    `probe` = (bundle, res_target) for ONE DMS complex, where bundle is what PairformerEpi.forward
+    consumes — that method exists precisely so torch.func.functional_call can run the virtual step;
+    see its docstring. In distogram mode forward returns (res_logits, sum_s), so the probe loss is the
+    SAME residual CE as training, measured on real ΔΔG.
+
+    Returns (loss_value, w_mean, w_frac_zero) or None when the step is degenerate.
+    """
+    from torch.func import functional_call
+    if base.numel() == 0:
+        return None
+    params = dict(model.named_parameters())
+    tr = [n for n, p in params.items() if p.requires_grad]
+    if not tr:
+        return None
+
+    l_f = (eps_var * base).sum()                       # value 0; the graph carries d/d eps
+    grads = torch.autograd.grad(l_f, [params[n] for n in tr], create_graph=True, allow_unused=True)
+    gmap = dict(zip(tr, grads))
+    theta_hat = {n: (p - meta_lr * gmap[n] if gmap.get(n) is not None else p)
+                 for n, p in params.items()}
+
+    bundle_v, tgt_v = probe
+    was = model.training
+    model.eval()
+    try:
+        out_v = functional_call(model, theta_hat, (bundle_v,))
+        res_logits_v, sum_s_v = out_v
+        if res_logits_v.numel() == 0:
+            return None
+        # residual target recomputed from THIS forward's own sum_s, not cached: the additive base
+        # moves as the trunk moves, and a stale `add` would make the probe measure the wrong residual.
+        res_t_v = tgt_v - sum_s_v.detach()
+        l_val = masked_distribution_ce_loss(
+            res_logits_v.unsqueeze(1), res_t_v.unsqueeze(1),
+            torch.ones_like(res_t_v).unsqueeze(1), edges=res_edges_t, reduction="mean")
+    finally:
+        if was:
+            model.train()
+
+    grad_eps = torch.autograd.grad(l_val, eps_var, retain_graph=True)[0]
+    w_tilde = (-grad_eps).clamp(min=0.0)                        # Ren Eq. 7-9 hard clamp
+    den = w_tilde.sum()
+    if float(den) <= 0.0:
+        # DEGENERATE: every variant's gradient points AWAY from reducing the probe loss, so the
+        # clamp zeroes all of them. metalearn.reweight_step's contract for an unusable meta step is
+        # to return None and let the caller "fall back to the standard step" -- the same contract is
+        # extended here, because the alternative is what fold 3 actually did: l_hat = 0, a zero
+        # gradient, and opt.step() called anyway. AdamW applies WEIGHT DECAY on a zero gradient, so
+        # 3,914 consecutive degenerate steps decayed the head toward zero while learning nothing
+        # (loss 0.0133 vs 0.65-0.90 on the other folds, w=0 frac 1.00).
+        return None
+    w = w_tilde / den
+
+    l_hat = (w.detach() * base).sum()
+    if not torch.isfinite(l_hat):
+        raise RuntimeError(f"[pfepi-l2rw] non-finite reweighted loss ({float(l_hat)})")
+    opt.zero_grad()
+    l_hat.backward()
+    torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], clip)
+    opt.step()
+    return float(l_hat.detach()), float(w.mean()), float((w == 0).float().mean())
+
+
 def _stratify_by_n(variants, cap, rng):
     """Sample `cap` variants spread as evenly as possible across the distinct n_mut orders present
     (remainder to LOWER orders first), then uniformly within each order. Prevents a complex dominated
@@ -252,6 +331,70 @@ def load_skempi_complex(cid: str, device):
     d = torch.load(p, map_location="cpu", weights_only=False)
     attach_mpnn(d, cid, dms=False, required=True)
     attach_if(d, cid, dms=False, required=True, want_unbound=True)
+    attach_geom(d)
+    b = to_device(collate([d]), device)
+    cb = d["cb_pos"].to(device).float()
+    return d, b, cb
+
+
+# RESTORED 2026-09-08. Commit 1258a56 ("dataset.py stands alone") deleted these two with the dead
+# `ddgsrc` train_source branches, on the correct observation that the TRAINER no longer reached
+# them. It missed that they are also the ddg_sources loaders FIVE external drivers import from this
+# module: bench/predict_ours_skempi_full.py and analysis/{skempi_abag_multi_eval,
+# skempi_abag_single_eval,augdb_epi_transfer,flu_landscape_diag}.py. Every one of them has been
+# dying on ImportError since; it surfaced when the g15 rebuild ran STAGE 2 task 3 (SKEMPI multi,
+# our arm) and the job failed at import. Verbatim from 1258a56^ apart from the package move
+# jinddg.data_prep.ddg_sources -> jinddg.data.ddg_sources. They are NOT wired back into the
+# trainer -- the dead branches stay dead; these are importable helpers only.
+def load_ddg_sources_multi(kinds, drop_nonbinders=True, max_load=0, rng=None, include_skempi=False,
+                           interactions=("abag", "ppi")):
+    """bare cid -> {'kind': label_kind, 'variants': [(nodes, aas, ddg_exp, binding)]} for the
+    ddg_sources MULTI subset (n_mut>=2) whose interaction is in `interactions`. By default EXCLUDES
+    src=skempi (handled by --use-skempi in the supervised trainer to avoid double-count); pass
+    include_skempi=True to KEEP the DB's skempi records (the meta trainer includes ALL DBs and has no
+    separate SKEMPI path). Asserts ONE label_kind per cid. For HUBER_KINDS, censored non-binders
+    (binding==0, lower-bound ddg) are dropped when drop_nonbinders; for proxy kinds they are kept
+    (binder/non-binder order is informative). max_load caps variants/complex (dense apparent_kd/enrichment)."""
+    import jinddg.data.ddg_sources as D
+    raw = json.loads(D.DDG_LABELS_JSON.read_text())
+    recs = raw["records"] if isinstance(raw, dict) and "records" in raw else raw
+    out, seen_kind = {}, {}
+    for r in recs:
+        if r.get("interaction") not in interactions or int(r["n_mut"]) < 2:
+            continue
+        if r.get("src") == "skempi" and not include_skempi:
+            continue
+        lk = r.get("label_kind", "ddg")
+        if lk not in kinds:
+            continue
+        b = int(r.get("binding", 1))
+        if drop_nonbinders and lk in HUBER_KINDS and b == 0:
+            continue
+        cid = r["cid"]
+        if cid in seen_kind and seen_kind[cid] != lk:
+            raise ValueError(f"{cid}: mixed label_kind {seen_kind[cid]} vs {lk}")
+        seen_kind[cid] = lk
+        nodes = [int(m["node_idx"]) for m in r["muts"]]
+        aas = [int(m["aa_idx"]) for m in r["muts"]]
+        out.setdefault(cid, {"kind": lk, "variants": []})["variants"].append(
+            (nodes, aas, float(r["ddg_exp"]), b))
+    if max_load:
+        for cid, e in out.items():
+            if len(e["variants"]) > max_load:
+                e["variants"] = rng.sample(e["variants"], max_load)
+    return out
+
+
+def load_ddg_sources_complex(cid, device):
+    """ddg_sources src graph + mpnn/if(bound+unbound)/geom from D.src_* paths -> (d,b,cb) or None.
+    Mirrors load_skempi_complex but reads the ddg_sources namespace via attach_*(path=...)."""
+    import jinddg.data.ddg_sources as D
+    p = D.src_graph_path(cid)
+    if not p.exists():
+        return None
+    d = torch.load(p, map_location="cpu", weights_only=False)
+    attach_mpnn(d, cid, dms=False, required=True, path=D.src_mpnn_path(cid))
+    attach_if(d, cid, dms=False, required=True, want_unbound=True, path=D.src_if_path(cid))
     attach_geom(d)
     b = to_device(collate([d]), device)
     cb = d["cb_pos"].to(device).float()
@@ -406,11 +549,28 @@ def main() -> None:
                     help="1 = add a per-variant correction MLP on the single-effect MULTISET moments "
                          "[Σs,mean,std,max,min,n] -- a structure-free UNIVERSAL non-monotone reorder term. "
                          "Test with --use-pair-rep 0 to isolate it from the pairwise ε.")
-    ap.add_argument("--bin-scheme", default="nu15")
+    ap.add_argument("--bin-scheme", default="auto",
+                    help="bin layout used to DECODE the frozen backbone's single distogram into the "
+                         "scalar Σs the residual is defined against. 'auto' (default) INHERITS it from "
+                         "--init-ckpt's own config, which is the only value that can be right: the "
+                         "centers are the backbone's, not this head's. An explicit scheme is checked "
+                         "against the checkpoint and raises on disagreement. WHY: this used to default "
+                         "to a literal 'nu15' and the ctx6_nogipr_leakfree heads were trained decoding "
+                         "g15 backbones with nu15 centers -- a silent +0.32 kcal/mol per-mutation "
+                         "offset in the residual target, which the deployed read-out (g15 singles) "
+                         "then carried as a +0.32*n_mut bias. Never reintroduce a literal default.")
     ap.add_argument("--n-bins", type=int, default=15)
     ap.add_argument("--dist-lo", type=float, default=-4.0)
     ap.add_argument("--dist-hi", type=float, default=8.0)
     ap.add_argument("--val-every", type=int, default=1)
+    # --- L2RW metalearning on pseudo-labels, DMS multi as the probe (user 2026-09-08) ---
+    ap.add_argument("--metalearn", type=int, default=0,
+                    help="1 = reweight each pseudo-labelled variant by its meta-gradient on a REAL-DMS "
+                         "probe complex (Ren 2018). Requires --epi-output distogram. Does its own "
+                         "zero_grad/step, so --grad-accum is ignored while it is on.")
+    ap.add_argument("--meta-lr", type=float, default=0.001, help="virtual SGD step size for L2RW")
+    ap.add_argument("--meta-probe-cap", type=int, default=256,
+                    help="max DMS variants per probe complex (the meta-val batch)")
     ap.add_argument("--patience", type=int, default=0,
                     help="early-stop after this many consecutive EVALS with no improvement in the best "
                          "score (0 = off, run all epochs). Best ckpt is still the best-scoring epoch.")
@@ -467,7 +627,28 @@ def main() -> None:
         print(f"[pfepi] fold {a.fold}/{folds['k']}  held-out antigens={fold.get('test_antigens')}  "
               f"test_cids={sorted(test_cids)}  train complexes={len(train_cids)}", flush=True)
 
-    # ---- bins (nu15 single centers + edges for the single distribution-CE loss) + model warm-start ----
+    # ---- warm-start ckpt FIRST, because the single bin scheme belongs to IT, not to this head ----
+    ck_path = sorted(glob.glob(a.init_ckpt))[-1] if "*" in a.init_ckpt else a.init_ckpt
+    ck = torch.load(ck_path, map_location="cpu", weights_only=False)
+    _bb = (ck.get("config") or {}).get("data", {})
+    _bb_scheme = _bb.get("bin_scheme")
+    _bb_ncls = int(ck["model_kwargs"].get("n_classes", a.n_bins))
+    if a.bin_scheme == "auto":
+        if not _bb_scheme:
+            raise SystemExit(
+                f"[pfepi] --bin-scheme auto but {ck_path} carries no config.data.bin_scheme. "
+                f"Pass the backbone's scheme explicitly instead of letting a default decide it.")
+        a.bin_scheme = _bb_scheme
+        print(f"[pfepi] bin_scheme INHERITED from backbone: {a.bin_scheme}", flush=True)
+    elif _bb_scheme and a.bin_scheme != _bb_scheme:
+        raise SystemExit(
+            f"[pfepi] bin_scheme MISMATCH: --bin-scheme {a.bin_scheme} but the backbone "
+            f"{ck_path} was trained with {_bb_scheme}. Decoding its distogram with the other "
+            f"scheme's centers silently biases the residual target (nu15 vs g15 differ by "
+            f"~0.32 kcal/mol per mutation). Drop the flag to inherit, or fix the value.")
+    if _bb_ncls != a.n_bins:
+        raise SystemExit(f"[pfepi] --n-bins {a.n_bins} != backbone n_classes {_bb_ncls} ({ck_path})")
+    # ---- bins (backbone single centers + edges for the single distribution-CE loss) ----
     edges, centers = C.dist_bins(a.bin_scheme, a.dist_lo, a.dist_hi, a.n_bins)
     # residual-distogram bins (distogram mode): UNIFORM over [res_lo, res_hi], n_bins bins
     res_edges = res_centers = res_edges_t = None
@@ -478,8 +659,6 @@ def main() -> None:
         print(f"[pfepi] epi_output=DISTOGRAM: residual n_bins={a.n_bins} over [{a.res_lo},{a.res_hi}] "
               f"(CE-trained, magnitude-reweighted)", flush=True)
     ctail_thresh = [float(x) for x in a.ctail_thresh.split(",") if x.strip()]
-    ck_path = sorted(glob.glob(a.init_ckpt))[-1] if "*" in a.init_ckpt else a.init_ckpt
-    ck = torch.load(ck_path, map_location="cpu", weights_only=False)
     model = PairformerEpi(
         egnn_kwargs=ck["model_kwargs"], centers=centers, n_bins=a.n_bins,
         d_single=a.d_single, d_pair=a.d_pair, n_block=a.n_block, p_drop=a.p_drop,
@@ -718,6 +897,81 @@ def main() -> None:
         pooled = float(spearmanr(pp, pe).correlation) if len(pp) > 2 else float("nan")
         return avg, pooled
 
+    # step_loss returns a SCALAR, but L2RW has to weight the variants individually, so the
+    # pre-reduction [Q] vector is handed back through this box. Cleared by the caller each step;
+    # left empty for every loss family except the distogram ddg one, which is the only path
+    # metalearning supports.
+    _hold: dict = {}
+
+    # --- L2RW probe pool: REAL DMS multi-mutation complexes -----------------------------------
+    # The probe is the experimental set the supervised ε head was trained on. It is used here as the
+    # meta-val signal ONLY -- no DMS gradient enters the model directly -- so a run whose training
+    # source is pseudo-labels stays pseudo-label-trained; DMS just decides which pseudo-labels count.
+    # HONEST CAVEAT to carry into any write-up: DMS is therefore no longer an untouched held-out set
+    # for this arm, exactly as scripts/sbatch_pfepi_foldx_pretrain.sh already warns about its own
+    # DMS-selected epoch.
+    probe_pool = []
+    if a.metalearn:
+        if a.epi_output != "distogram":
+            raise SystemExit("[pfepi-l2rw] --metalearn requires --epi-output distogram")
+        # L2RW differentiates the virtual step, so every op on the path needs a DOUBLE backward.
+        # The Pairformer attention goes through F.scaled_dot_product_attention, whose flash and
+        # mem-efficient kernels have no double-backward: the meta step dies with
+        #   "derivative for aten::_scaled_dot_product_efficient_attention_backward is not implemented".
+        # The MATH backend does support it. It materialises the [L,L] attention matrix, which is why
+        # it is not the default -- but L is capped at --max-l 400 here, so that is 160k entries per
+        # head and the extra memory is negligible next to the Pairformer's pair track.
+        if torch.cuda.is_available():
+            torch.backends.cuda.enable_flash_sdp(False)
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+            torch.backends.cuda.enable_math_sdp(True)
+            print("[pfepi] SDPA forced to the MATH backend (flash/mem-efficient have no "
+                  "double-backward, which L2RW requires)", flush=True)
+        # min_nmut=2 so the probe spans DOUBLES as well as n>=3: the ε head's own selection metric
+        # (`all_avg`) is per-antibody Spearman over double+multi COMBINED, so a probe that saw only
+        # n>=3 would steer the weights by a different objective than the one the checkpoint is chosen
+        # on. load_dms_multi yields (ab, nodes, aas, ddg) -- index 0 is the ANTIBODY NAME, not nodes.
+        # LEAK-FREE, FOLD-MATCHED (user 2026-09-08). Fold f is EVALUATED on the epistasis antibodies
+        # cache/epistasis_cv_bb_folds.json assigns to fold f, so those must not enter fold f's probe
+        # -- a meta-gradient taken on them would tune the weights on the eval set. The file is
+        # `backbone_aligned` with cid_fold == cid_backbone_fold for all 8 cids (verified), which is
+        # what makes "fold f's holdout" the same set for the backbone, the supervised ε head and this
+        # probe. Fold f keeps the other 6-7 complexes.
+        _bbf = json.loads(Path(a.folds).read_text())
+        _ho = {c for c, ff in _bbf["cid_fold"].items() if int(ff) == int(a.fold)}
+        dmulti = load_dms_multi(min_nmut=2)
+        skipped_ho = sorted(set(dmulti) & _ho)
+        for pc in sorted(dmulti):
+            if pc in _ho:
+                continue
+            got = load_complex(pc, dev)
+            if got is None:
+                continue
+            pd_, pb, pcb = got
+            # Filter FIRST, then STRATIFY BY n_mut -- never a head slice. The probe source spans
+            # n_mut 2..9 (C.MULTI_MAX_NMUT bounds it), but a plain `[:cap]` takes whatever order the
+            # label file happens to list first: measured, 3wd5_HL_A's 8,489 variants gave a probe of
+            # only n=2 and n=3, and 6oge_BC_A's gave n=2 alone. The meta-gradient would then reward
+            # pseudo-labels that help LOW-order variants and say nothing about high-order ones --
+            # the exact failure _stratify_by_n exists to prevent on the training side.
+            L_p = int(pd_["num_nodes"])
+            cand = [(list(v[1]), list(v[2]), float(v[3])) for v in dmulti[pc]
+                    if v[1] and max(v[1]) < L_p and min(v[1]) >= 0
+                    and all(0 <= x < C.N_AA for x in v[2])]
+            if len(cand) < 2:
+                continue
+            pv = (_stratify_by_n(cand, a.meta_probe_cap, rng)
+                  if len(cand) > a.meta_probe_cap else cand)
+            pn = [v[0] for v in pv]; pa = [v[1] for v in pv]
+            ptgt = torch.tensor([v[2] for v in pv], device=dev, dtype=torch.float32)
+            pcombo, _ = build_combo_arrays(list(zip(pn, pa)), 0, dev)
+            probe_pool.append(((pb, pd_, pcb, pcombo, dev), ptgt))
+        if not probe_pool:
+            raise SystemExit("[pfepi-l2rw] --metalearn but the DMS multi probe pool is empty")
+        print(f"[pfepi] L2RW ON: {len(probe_pool)} DMS probe complexes (fold {a.fold} holdout "
+              f"EXCLUDED: {skipped_ho}), meta_lr={a.meta_lr}, cap={a.meta_probe_cap}/complex "
+              f"stratified by n_mut", flush=True)
+
     def step_loss(cid):
         d, b, cb, variants = cache[cid]
         # FoldX-multi entries are held on the HOST (see the merge block): 4967 complexes x ~9 MB of
@@ -768,7 +1022,9 @@ def main() -> None:
                         eps_raw.unsqueeze(1), res_t.unsqueeze(1),
                         torch.ones_like(res_t).unsqueeze(1), edges=res_edges_t,
                         reduction="none").reshape(-1)
-                    loss = loss + (w * ce).mean()
+                    _base_vec = w * ce                      # [Q] per-variant, PRE-reduction
+                    _hold["base"] = _base_vec               # L2RW weights these; None when off
+                    loss = loss + _base_vec.mean()
                     # composed tail-mass rank AUX: directly optimize P[ΔΔG(M)<T] ordering (n>=ctail_min_n)
                     if a.ctail_rank_weight > 0:
                         n3 = (nmut >= a.ctail_min_n)
@@ -808,12 +1064,25 @@ def main() -> None:
     for ep in range(a.epochs):
         model.train()
         random.Random(a.seed + ep).shuffle(use_cids)
-        t0 = time.time(); sum_l = 0.0; nb = 0
+        t0 = time.time(); sum_l = 0.0; nb = 0; n_meta = 0; w0 = 0.0
         opt.zero_grad()
         for i, cid in enumerate(use_cids):
+            _hold.clear()
             loss = step_loss(cid)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"non-finite loss at {cid}: {float(loss)}")
+            base_vec = _hold.get("base")
+            if a.metalearn and base_vec is not None and probe_pool:
+                # L2RW: this complex's variants are PSEUDO-labelled; a real-DMS probe decides how much
+                # each one counts. epi_reweight_step owns zero_grad/backward/step, so skip the normal
+                # accumulation entirely rather than double-stepping.
+                eps_var = torch.zeros(base_vec.numel(), device=dev, requires_grad=True)
+                out = epi_reweight_step(model, base_vec, eps_var,
+                                        probe_pool[i % len(probe_pool)], res_edges_t, opt, a.meta_lr)
+                if out is not None:
+                    sum_l += out[0]; nb += 1; n_meta += 1; w0 += out[2]
+                    continue
+                opt.zero_grad()          # the meta step bailed; fall back to a clean standard step
             (loss / a.grad_accum).backward()
             sum_l += float(loss.detach()); nb += 1
             if (i + 1) % a.grad_accum == 0 or (i + 1) == len(use_cids):
@@ -821,7 +1090,11 @@ def main() -> None:
                 opt.step(); opt.zero_grad()
         dt = time.time() - t0
         rec = {"epoch": ep, "loss": sum_l / max(nb, 1)}
+        if a.metalearn and n_meta:
+            rec["meta_steps"] = n_meta; rec["w_frac_zero"] = w0 / n_meta
         line = f"[ep {ep:03d}] loss {rec['loss']:.4f} ({dt:.0f}s)"
+        if a.metalearn and n_meta:
+            line += f" [L2RW {n_meta} steps, w=0 frac {w0 / n_meta:.2f}]"
         if ep % a.val_every == 0 or ep == a.epochs - 1:
             if a.skempi_cv:
                 # held-out SKEMPI fold; complexes preloaded once, so the loader is a dict lookup

@@ -326,10 +326,27 @@ def main() -> int:
         if not (distribution_mode and dist_centers is not None):
             raise ValueError("train.stab_rank_weight>0 requires the distribution head "
                              "(label_mode=distribution) with bin centers")
+        # The bin selection is `center < s_thr` and it is QUANTISED, so an unlucky s_thr selects
+        # NOTHING and masked_stab_rank_loss returns exactly 0 with 0 gradient -- which is how g15 +
+        # thresh=-0.5 trained all 20 ctx6_nogipr_leakfree l2rwsr runs with lambda=3 contributing
+        # nothing while this very banner printed "ON". Never advertise the term without proving it
+        # can fire: a run that cannot is a wrong experiment, not a slow one.
+        _n_tail = int(sum(1 for c in dist_centers if float(c) < float(cfg.train.stab_rank_s_thr)))
+        if _n_tail == 0:
+            raise ValueError(
+                f"train.stab_rank_weight={cfg.train.stab_rank_weight} but s_thr="
+                f"{cfg.train.stab_rank_s_thr} selects 0 of {len(dist_centers)} bins as the "
+                f"stabilizing tail (most negative center = {min(float(c) for c in dist_centers)}), "
+                f"so masked_stab_rank_loss would return 0 with no gradient for the whole run. "
+                f"Raise train.stab_rank_s_thr above the most negative center (0.0 works in every "
+                f"shipped scheme) or set stab_rank_weight=0 to turn the term off on purpose.")
         print(f"[train] STAB-TAIL RANK LOSS ON (weight={cfg.train.stab_rank_weight}, "
-              f"thresh={cfg.train.stab_rank_thresh}, margin={cfg.train.stab_rank_margin}, "
-              f"neg_cap={cfg.train.stab_rank_neg_cap}): per-complex pairwise margin pushing true "
-              f"stabilizers' P[ΔΔG<{cfg.train.stab_rank_thresh}] above hard negatives", flush=True)
+              f"s_thr={cfg.train.stab_rank_s_thr}, exp_thr={cfg.train.stab_rank_exp_thr}, "
+              f"margin={cfg.train.stab_rank_margin}, neg_cap={cfg.train.stab_rank_neg_cap}): "
+              f"per-complex pairwise margin pushing true stabilizers (y<"
+              f"{cfg.train.stab_rank_exp_thr}) above hard negatives on the score "
+              f"P[ΔΔG<{cfg.train.stab_rank_s_thr}] = {_n_tail}/{len(dist_centers)} leading bins",
+              flush=True)
     if distribution_mode and (cfg.model.n_classes < 2
                               or cfg.train.loss not in ("distribution_ce", "distribution_emd")):
         raise ValueError("data.label_mode=distribution requires model.n_classes>=2 (= #bins) "
@@ -357,6 +374,13 @@ def main() -> int:
                 f"subset is built in its own branch -- the knob would shrink only part of the "
                 f"experimental data and the run would still exit 0")
     label_source = getattr(cfg.data, "label_source", "foldx")
+    if cfg.train.leakfree_foldx and train_source != "foldx":
+        # Guard here as well as at the filter site: for train_source in {skempi, dms, dms+skempi}
+        # the FoldX branch is never reached, so the knob would be silently ignored and the run
+        # would exit 0 having advertised itself as leak-free.
+        raise ValueError(f"train.leakfree_foldx=true filters the SAbDab FoldX distillation set and "
+                         f"requires data.train_source=foldx; got train_source={train_source!r}. "
+                         f"It applies to BOTH the foldx+gp pretrain and the foldx-only fine-tune.")
     if label_source not in ("foldx", "foldx+gp") and not cont_mode:
         raise ValueError(f"data.label_source={label_source} requires a continuous-ΔΔG "
                          f"label_mode (reg or distribution)")
@@ -434,6 +458,43 @@ def main() -> int:
               f"{len(train_cids)} graphs", flush=True)
     else:
         train_cids = list(split["train"])
+        n_sab_all = len(train_cids)
+        lf_rec = None
+        if cfg.train.leakfree_foldx:
+            # LEAK-FREE FoldX DISTILLATION SET (user 2026-09-03, extended to the fine-tune
+            # 2026-09-04). Keep only the complexes proven BELOW 40% antigen sequence identity to
+            # EVERY antigen fold cv_fold holds out. This applies to BOTH stages: the foldx+gp
+            # pretrain and the foldx-only L2RW fine-tune, because the fine-tune's own train set is
+            # the same SAbDab distillation pool and contains the held-out antibody's own complex.
+            # load_fold() raises if the exclusion file is missing or was built against a different
+            # DMS roster -- a reflowed split would otherwise pair this fold's list with a
+            # different holdout.
+            from jinddg.data.build_leakfree_pretrain_sets import load_fold
+            if cfg.train.cv_folds <= 0:
+                raise ValueError("train.leakfree_foldx requires cv_folds>0 -- the held-out fold "
+                                 "whose homologs it must exclude only exists under "
+                                 "antigen-cluster CV")
+            kf = cfg.train.cv_fold % cfg.train.cv_folds
+            lf_rec = load_fold(kf)
+            sab_keep = set(lf_rec["sab_keep"])
+            # Every kept cid must exist in the universe we just read. A silent mismatch here (a
+            # stale exclusion file, a rebuilt split) would quietly shrink the train set and still
+            # exit 0, so it is an error rather than a set intersection.
+            miss_s = sorted(sab_keep - set(train_cids))
+            if miss_s:
+                raise SystemExit(
+                    f"[train] leakfree fold {kf}: {len(miss_s)} SAbDab kept cids are not in "
+                    f"split['train'] -- the exclusion file is stale. Rebuild: python -m "
+                    f"jinddg.data.build_leakfree_pretrain_sets --stage all --force. "
+                    f"Examples {miss_s[:5]}")
+            train_cids = [c for c in train_cids if c in sab_keep]
+            if not train_cids:
+                raise SystemExit(f"[train] leakfree fold {kf} left 0 SAbDab complexes")
+            print(f"[train] LEAK-FREE FoldX fold {kf} (holdout {sorted(lf_rec['holdout'])}): "
+                  f"SAbDab {len(train_cids)}/{n_sab_all} kept "
+                  f"(-{n_sab_all - len(train_cids)}) at antigen seq-id < "
+                  f"{lf_rec['meta']['seqid_min']}; worst kept "
+                  f"{lf_rec['worst_kept_seqid']['sab']}", flush=True)
         if label_source in ("foldx+gp", "foldx+gp+proteinmpnn+bacycle"):
             # UNION: SAbDab + general_protein FoldX pseudo-labels (dedicated caches). cids disjoint;
             # route each cid's graph to its own cache. Interleave so any prefix spans both sources
@@ -442,14 +503,37 @@ def main() -> int:
             sab_cache = C.REG_GRAPH_CACHE if cont_mode else C.GRAPH_CACHE
             gp_cache = C.GP_REG_GRAPH_CACHE if cont_mode else C.GP_GRAPH_CACHE
             gp_cids = sorted(p.stem for p in gp_cache.glob("*.pt"))
+            n_gp_all = len(gp_cids)
+            if lf_rec is not None:
+                gp_keep = set(lf_rec["gp_keep"])
+                miss_g = sorted(gp_keep - set(gp_cids))
+                if miss_g:
+                    raise SystemExit(
+                        f"[train] leakfree: {len(miss_g)} gp kept cids are not in the live graph "
+                        f"cache -- the exclusion file is stale. Rebuild: python -m "
+                        f"jinddg.data.build_leakfree_pretrain_sets --stage all --force. "
+                        f"Examples {miss_g[:5]}")
+                gp_cids = [c for c in gp_cids if c in gp_keep]
+                if not gp_cids:
+                    raise SystemExit("[train] leakfree left 0 gp complexes")
+                print(f"[train] LEAK-FREE gp: {len(gp_cids)}/{n_gp_all} kept "
+                      f"(-{n_gp_all - len(gp_cids)}) at chain seq-id < "
+                      f"{lf_rec['meta']['seqid_min']}; worst kept "
+                      f"{lf_rec['worst_kept_seqid']['gp']}", flush=True)
+            n_sab_keep = len(train_cids)
             cache_map = {c: sab_cache for c in train_cids}
             cache_map.update({c: gp_cache for c in gp_cids})
             source_map = {c: "foldx" for c in train_cids}
             source_map.update({c: "general_protein" for c in gp_cids})
             train_cids = [c for pair in zip_longest(train_cids, gp_cids) for c in pair if c]
             print(f"[train] label_source=foldx+gp ({'reg' if cont_mode else 'ord3/class'} caches): "
-                  f"{len(split['train'])} SAbDab + {len(gp_cids)} gp = {len(train_cids)} train graphs",
+                  f"{n_sab_keep} SAbDab + {len(gp_cids)} gp = {len(train_cids)} train graphs",
                   flush=True)
+        else:
+            # foldx-only (the L2RW fine-tune). train_cids is already the leak-free SAbDab subset
+            # when the knob is on; say so in the log so the two stages are auditable the same way.
+            print(f"[train] label_source=foldx: {len(train_cids)} SAbDab train graphs"
+                  f"{'' if lf_rec is None else ' (leak-free subset)'}", flush=True)
     val_cids = split.get("val", [])
     # 40% leak control: drop DMS complexes whose antigen is >=40% seq-id to a SKEMPI
     # antigen. Only for the CLASS SKEMPI train set (all complexes incl. leaky). For cont_mode
@@ -802,7 +886,9 @@ def main() -> int:
                 def aux_loss_fn(logits, bb, _mask=eff_mask, _prev=_prev_aux):
                     srl = cfg.train.stab_rank_weight * masked_stab_rank_loss(
                         logits, bb["y"], _mask, bb["batch"], centers=dist_centers,
-                        thresh=cfg.train.stab_rank_thresh, margin=cfg.train.stab_rank_margin,
+                        s_thr=cfg.train.stab_rank_s_thr,
+                        exp_thr=cfg.train.stab_rank_exp_thr,
+                        margin=cfg.train.stab_rank_margin,
                         neg_cap=cfg.train.stab_rank_neg_cap)
                     return srl if _prev is None else _prev(logits, bb) + srl
             wstats = None

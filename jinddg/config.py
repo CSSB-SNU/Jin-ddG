@@ -69,10 +69,11 @@ RUN_NS = os.environ.get("MLRUN_NS", "")
 # re-keying them would mean rebuilding tens of GB for no reason.
 GEN_NS = f"{GRAPH_NS}{RUN_NS}"
 
-# The generation the repo currently CALLS the default (user 2026-08-29): ctx6 graphs, nogipr data
-# revision. Kept as data rather than prose so a driver can assert it instead of trusting that
-# whoever launched it exported the right pair.
-DEFAULT_GENERATION = ("_ctx6", "_nogipr")
+# The default generation: ctx6 graphs, nogipr data revision, leak-free retrain with g15 bins.
+# Data rather than prose so a driver can assert it instead of trusting the launcher's environment.
+# The retired ("_ctx6", "_nogipr") weights are still on disk and answer to the same drivers, so
+# this pair is the only thing between a run and last revision's numbers.
+DEFAULT_GENERATION = ("_ctx6", "_nogipr_leakfree")
 
 def assert_default_generation(who: str = "") -> None:
     """Hard-fail unless this process is in the DEFAULT generation.
@@ -159,8 +160,20 @@ MPNN_STRUCT_CACHE = CACHE_DIR / "mpnn_struct"
 # third-party repo + weights. The default location is the clone used on this machine; a deployed
 # user points JINDDG_MPNN_REPO at their own clone instead. dataset.compute_if_logits loads it and
 # raises with these paths named when it is absent.
-MPNN_REPO = Path(os.environ.get("JINDDG_MPNN_REPO", "")) if os.environ.get("JINDDG_MPNN_REPO") \
-    else HERE / "bench" / "repos" / "ProteinMPNN"
+def _find_mpnn_repo() -> "Path":
+    """JINDDG_MPNN_REPO, else the first candidate that exists, else the README's location.
+
+    `./ProteinMPNN` is what the README's clone step produces; `bench/repos/` is the dev tree, which
+    is not part of the distribution."""
+    env = os.environ.get("JINDDG_MPNN_REPO", "")
+    if env:
+        return Path(env)
+    for c in (HERE / "ProteinMPNN", HERE / "bench" / "repos" / "ProteinMPNN"):
+        if c.is_dir():
+            return c
+    return HERE / "ProteinMPNN"
+
+MPNN_REPO = _find_mpnn_repo()
 
 MPNN_WEIGHTS = MPNN_REPO / "soluble_model_weights" / "v_48_020.pt"
 
@@ -451,10 +464,9 @@ def pred_dump(name: str) -> Path:
 def gen_dir(base: str = "agseq40") -> str:
     """Name of the runs/ (and figures/) subdirectory for the ACTIVE generation.
 
-    Follows BOTH namespace axes, exactly like RUNS_GEN -- `_ctx6` + `_nogipr` -> "ctx6_nogipr".
-    It used to key off MLGRAPH_NS alone, which made every caller's DEFAULT point at the previous
-    data revision's weights: all 21 call sites use it to build a checkpoint or ε-head glob, so a
-    driver run in the nogipr generation would have scored the retired ctx6 heads and said nothing.
+    Follows BOTH namespace axes, like RUNS_GEN: `_ctx6` + `_nogipr_leakfree` ->
+    "ctx6_nogipr_leakfree". Keying off MLGRAPH_NS alone would point every caller's checkpoint glob
+    at the previous data revision's weights, silently.
     """
     return (base if GRAPH_NS == "" else GRAPH_NS.lstrip("_")) + RUN_NS
 
@@ -468,9 +480,9 @@ def member_epochs(key: str = "e_spearman") -> dict:
     stop, because the wrong epoch silently scores a different model.
 
     `key` picks WHICH selected epoch: "e_spearman" (bulk, the default) or "e_ef" (stabilizer
-    enrichment). The two differ per generation (agseq40 default_nu15 = 18/8, ctx6 = 7/25), and
-    checkpoints are pruned to exactly those epochs, so asking for the wrong one raises at load
-    time rather than silently scoring a different model."""
+    enrichment). Checkpoints are pruned to exactly the selected epoch, so asking for one that was
+    never selected raises at load time rather than silently scoring a different model. The shipped
+    generation selected only "e_spearman" -- (5, 1, 1, 1) -- so "e_ef" has no answer here."""
     import json as _json
     sweep = {"default_nu15": "d128_L4", "d128L12": "d128_L12",
              "d256L12": "d256_L12", "d384L12": "d384_L12"}
@@ -556,7 +568,8 @@ class TrainCfg:
     huber_stab_weight: float
     huber_stab_thresh: float
     stab_rank_weight: float
-    stab_rank_thresh: float
+    stab_rank_s_thr: float
+    stab_rank_exp_thr: float
     stab_rank_margin: float
     stab_rank_neg_cap: int
     gamma: float
@@ -584,6 +597,7 @@ class TrainCfg:
     cv_folds: int
     cv_fold: int
     dms_keep_clusters: str
+    leakfree_foldx: bool
 
 @dataclass
 class WandbCfg:
@@ -602,7 +616,7 @@ _ENUMS = {
     "data.mutation_mode": {"ala", "all"},
     "data.train_source": {"foldx", "skempi", "dms", "dms+skempi"},
     "data.label_mode": {"distribution"},
-    "data.bin_scheme": {"uniform", "nu15"},
+    "data.bin_scheme": {"uniform", "nu15", "g15"},
     "data.label_source": {"foldx", "foldx+gp"},
     "train.loss": {"distribution_ce", "distribution_emd"},
     "train.select_metric": {"macro_f1", "acc", "auroc_destab", "auroc_stab", "mean_auroc",

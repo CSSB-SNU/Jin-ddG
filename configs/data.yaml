@@ -38,9 +38,9 @@ dist_hi: 8.0
 # dist_hi]) or an equal-FREQUENCY scheme (DIST_BIN_SCHEMES;
 # 0 is a hard edge and the stabilising bins are wide, for
 # class balance). n_classes must match the scheme's bin
-# count: nu15 -> 15.
-# allowed: nu15 | uniform
-bin_scheme: nu15
+# count: g15 and nu15 -> 15.
+# allowed: g15 | nu15 | uniform
+bin_scheme: g15
 
 # which continuous-ΔΔG cache supplies the TRAIN labels.
 # "foldx" = cache/graphs_reg (SAbDab FoldX saturation, the

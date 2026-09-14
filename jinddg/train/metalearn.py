@@ -188,7 +188,26 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg, al
         # Ren et al. 2018 (Eq. 7-9): w = max(-grad_eps, 0) / sum (hard clamp -> ~half 0).
         w_tilde = (-grad_eps).clamp(min=0.0)
         denom = w_tilde.sum()
-        w = (w_tilde / denom) if float(denom) > 0.0 else w_tilde      # delta(.) degenerate case
+        if float(denom) <= 0.0:
+            # DEGENERATE: the clamp zeroed EVERY weight, i.e. no sample's gradient points toward
+            # reducing the meta-val loss. Returning None routes the caller to its standard
+            # mean-loss step, the same contract this function already uses for an empty batch.
+            #
+            # It used to fall through with w = all-zeros, which makes l_hat the aux terms alone --
+            # exactly 0 when there are none -- and then still ran opt.zero_grad/backward/step. AdamW
+            # applies WEIGHT DECAY on a zero gradient, so a degenerate step does not merely waste
+            # time, it decays the model while learning nothing. Measured in the multi-mut port of
+            # this algorithm (train_model_multi_mut.epi_reweight_step), where the aux cushion does
+            # not exist: one fold hit w_frac_zero = 1.00 for all 3,914 steps of an epoch and its
+            # loss read 0.0133 against 0.65-0.90 on the folds that were learning.
+            #
+            # NOT a fix to any shipped checkpoint. Every deployed ctx6_nogipr_leakfree single-mut run
+            # was audited over 20 runs x 30 epochs: w_frac_zero stayed in 0.53-0.77 and never once
+            # reached 0.99, so this branch never fired there. `meta_weight_unit=entry` is why --
+            # thousands of per-cell weights make an all-zero draw ~impossible. This closes the
+            # latent path, it does not change history.
+            return None
+        w = w_tilde / denom
 
     # 6) real reweighted update with AdamW (reuse the train forward's loss graph)
     l_hat = (w.detach() * base).sum()

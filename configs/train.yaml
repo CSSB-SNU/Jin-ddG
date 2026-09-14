@@ -28,11 +28,18 @@ huber_stab_weight: 1.0
 # "stabilizing" cutoff for that upweight
 huber_stab_thresh: -0.85
 
-# 0 = off; λ scaling the stab-tail ranking term added to the loss
-stab_rank_weight: 3.0
+# λ on the stab-tail ranking aux term. 0 = OFF, which is what the shipped g15
+# model was trained with: under g15 the old single -0.5 knob selected no bin, so
+# the term contributed exactly 0 in every deployed run. Pinned to 0 so that is
+# stated rather than resting on a bin-edge coincidence.
+stab_rank_weight: 0.0
 
-# stabilizer cutoff (pos = y<thresh); tail-mass = P[ΔΔG<thresh]
-stab_rank_thresh: -0.5
+# Only read when stab_rank_weight > 0.
+# s_thr   prediction side: score = P[ΔΔG < s_thr], over bins whose CENTER < s_thr,
+#         so it moves in whole bins. 0.0 is populated under every scheme.
+# exp_thr label side: positives are y_cont < exp_thr, on the continuous label.
+stab_rank_s_thr: 0.0
+stab_rank_exp_thr: -0.5
 
 # margin in the softplus(margin-(s_pos-s_neg)) pairwise term
 stab_rank_margin: 0.1
@@ -145,3 +152,18 @@ cv_fold: 0
 # list, an unknown id, or an empty result raises.
 dms_keep_clusters: ""
 
+
+# --- LEAK-FREE FoldX DISTILLATION SET ----------------------------------------
+# true (the shipped default): restrict the FoldX training universe to complexes
+# below 40% sequence identity to every antigen held out by fold `cv_fold`.
+# SAbDab is judged on its antigen chain(s), general-protein dimers on the MAX
+# over both chains. Lists come from cache/leakfree_pretrain/fold{cv_fold}.json
+# (jinddg.data.build_leakfree_pretrain_sets).
+#
+# Applies to BOTH stages: the pretrain and the L2RW fine-tune draw from the same
+# SAbDab pool, which contains the held-out antibody's own complex under FoldX
+# pseudo-labels, so cleaning only the pretrain leaves the same hole.
+#
+# Requires cv_folds>0 and data.train_source=foldx. Raises if the exclusion file
+# is missing or was built against a different DMS roster.
+leakfree_foldx: true

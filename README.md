@@ -44,14 +44,17 @@ git clone https://github.com/dauparas/ProteinMPNN
 export JINDDG_MPNN_REPO=$PWD/ProteinMPNN
 ```
 
-5. Model checkpoints will be released here. Until then, pass your own to `--single_ddG_weights`
-   and `--multi_ddG_weights`.
+5. The default model ships in `ckpt/`, so nothing else is needed:
+
+   - `ckpt/single_mut/<member>/fold{0..4}.pt` — the 4-member ensemble, one fixed epoch each. Their
+     mean IS the single-mutation read-out, and it is what `--single_ddG_weights` defaults to.
+   - `ckpt/multi_mut/fold{0..4}.pt` — the ε head, used only with `--multi_mut`.
+   - `ckpt/MANIFEST.json` — source run, epoch and sha256 of every file.
 
 ## Scoring
 
 ```bash
-python score.py --pdbfile <path_to_complex_pdb> --ab_chains <chain_ids> --ag_chains <chain_ids> \
-    --single_ddG_weights <path_to_weights> [additional_arguments]
+python score.py --pdbfile <path_to_complex_pdb> --ab_chains <chain_ids> --ag_chains <chain_ids>
 ```
 
 One command goes from a PDB file to a ΔΔG table: it builds the interface residue graph, runs
@@ -61,8 +64,8 @@ Arguments:
 
 - `--pdbfile` — the antibody–antigen complex.
 - `--ab_chains` / `--ag_chains` — chain ids on each side, e.g. `H,L` and `A`.
-- `--single_ddG_weights` — one or more checkpoints; globs accepted. Pass every ensemble member for
-  the shipped read-out.
+- `--single_ddG_weights` — checkpoints; globs accepted. Defaults to every shipped member, which is
+  the read-out: their ensemble mean.
 - `--multi_ddG_weights` — the epistasis-head checkpoint, used only with `--multi_mut`.
 - `--multi_mut` — a variant to score, repeatable.
 - `--out` — per-substitution table (default `ddg.csv`).
@@ -86,8 +89,7 @@ ambiguous. Without `--multi_ddG_weights` the variant is scored as independent mu
 
 ```bash
 python score.py --pdbfile complex.pdb --ab_chains H,L --ag_chains A \
-    --single_ddG_weights weights/single/*.pt \
-    --multi_ddG_weights weights/epsilon.pt \
+    --multi_ddG_weights ckpt/multi_mut/fold0.pt \
     --multi_mut G50A_E51R_P100G
 ```
 
@@ -99,5 +101,7 @@ H:S31A_H:Y32A_H:T33A,3,0.9856,0.5462,0.4382,0.3938
 ```
 
 The wild-type letter in each token is checked against the structure, so a mis-numbered spec fails
-instead of scoring the wrong residue. The bin layout has one bin below −0.5, so the two tail
-columns coincide for a single substitution and separate only for a variant.
+instead of scoring the wrong residue. The lowest bin is open below the scheme's lowest interior
+edge (−0.26 under g15), so for a single substitution every `--tail` threshold at or under it
+reports that one bin's mass; the columns separate only for a variant, where the convolution spreads
+mass. `score.py` prints a note when the thresholds you pass fall that way.
