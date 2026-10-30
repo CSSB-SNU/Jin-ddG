@@ -7,10 +7,12 @@ inverse-folding node feature, and the distogram head is decoded into a table of 
 
     python score.py --pdbfile complex.pdb --ab_chains H,L --ag_chains A --out ddg.csv
 
-The weights default to the shipped model in ckpt/ (the 4-member ensemble mean), so a bare run
-scores the default. With --multi_mut the same run also scores whole variants: a variant's ΔΔG is
-the CONVOLUTION of its per-mutation distributions, not a sum of point estimates, so the reported
-quantity is a distribution -- its mean, and the tail mass below each --tail threshold.
+The weights default to the shipped model in ckpt/ (the mean of 4 members x 5 folds), so a bare
+run scores the default. With --multi_mut the same run also scores whole variants: a variant's ΔΔG
+is the CONVOLUTION of its per-mutation distributions, not a sum of point estimates, so the
+reported quantity is a distribution -- its mean, and the tail mass below each --tail threshold.
+The variant table is a DIFFERENT model from the per-substitution table: the multi read-out is the
+default member alone, end to end. See --multi_single_weights.
 
 SELF-CONTAINED ON PURPOSE. The cache builders (jinddg/data/) and the analysis helpers are not part
 of the shipped package, so the featurisation and the distogram convolution are implemented here
@@ -48,6 +50,8 @@ CONTEXT_RADIUS = 6.0              # the _ctx6 generation appends a 6 A shell aro
 # The shipped weights, relative to this file, so a bare run scores the default model.
 CKPT_DIR = Path(__file__).resolve().parent / "ckpt"
 SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "*" / "fold*.pt")
+# The MULTI read-out is the default member alone, end to end -- see --multi_single_weights.
+MULTI_SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "d128L4" / "fold*.pt")
 MULTI_CKPT_GLOB = str(CKPT_DIR / "multi_mut" / "fold*.pt")
 BB = ("N", "CA", "C", "O")
 DX = 0.05                         # composition grid (A of ddG); fine enough that the composed mean
@@ -382,8 +386,6 @@ def single_distograms(ckpts: list, b: dict, dev: str, quiet: bool = False):
         seen = scheme
         h = m.encode(b)
         lg = m.head(h).view(-1, nt, nb)
-        if getattr(m, "lws", False):
-            lg = lg * m.lws_scale
         pr = torch.softmax(lg, -1)
         acc = pr if acc is None else acc + pr
         if not quiet:
@@ -395,10 +397,13 @@ def single_distograms(ckpts: list, b: dict, dev: str, quiet: bool = False):
 
 @torch.no_grad()
 def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str, centers):
-    """-> (residual pmf [Q, n_res_bins], residual centers, own-single prob [L,20,n_bins], centers).
+    """-> (residual pmf [Q, n_res_bins], residual centers).
 
-    The deployed multi read-out is ONE model end to end: the singles it composes and the epsilon it
-    composes them with both come from this checkpoint, so they are read from the same forward pass."""
+    ONLY the residual comes from this checkpoint. Its own single track is read too -- the head was
+    trained conditioned on it, so `residual_logits` must see it -- but it is NOT what the variant
+    is composed from: epistasis training moved that track, and composing it would be a different
+    decomposition from the one the paper reports. The composed singles are the pristine backbone's
+    (--multi_single_weights), which is what `analysis/multi_epi_ens_ef.py` deploys."""
     from jinddg.model.model_multi_mut import PairformerEpi
     ck = torch.load(ckpt, map_location=dev, weights_only=False)
     mm = PairformerEpi(**ck["model_kwargs"]).to(dev)
@@ -410,14 +415,12 @@ def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str, 
     z = mm.pair_reps(h, d, wt, b["side"], dev)
     rl, _sum_s = mm.residual_logits(s, z, wt, cb, arr)
     pr = torch.softmax(rl, -1).cpu().numpy() if rl.numel() else None
-    own = torch.softmax(lg, -1).cpu().numpy()
-    # The epsilon checkpoint carries no config block, so its single-track grid is taken from the
-    # single-mutation checkpoints, which do record one. Same scheme by construction: the head is
-    # warm-started from the default member. A bin-count mismatch means they are not, so stop.
-    cen = np.asarray(centers, float)
-    if own.shape[-1] != len(cen):
-        raise SystemExit(f"epsilon head has {own.shape[-1]} bins, singles have {len(cen)}")
-    return pr, np.asarray(mm.res_centers, float), own, cen
+    # The epsilon checkpoint carries no config block, so the bin scheme is the singles'. Same
+    # scheme by construction: the head is warm-started from the default member. A bin-count
+    # mismatch means it is not the matching generation, so stop rather than compose two grids.
+    if lg.shape[-1] != len(centers):
+        raise SystemExit(f"epsilon head has {lg.shape[-1]} bins, singles have {len(centers)}")
+    return pr, np.asarray(mm.res_centers, float)
 
 
 def main() -> int:
@@ -433,6 +436,12 @@ def main() -> int:
                     help=f"epsilon-head checkpoint, used only with --multi_mut; without it a "
                          f"variant is the convolution of its independent mutations. Pass "
                          f"{MULTI_CKPT_GLOB} to use a shipped fold.")
+    ap.add_argument("--multi_single_weights", nargs="+", metavar="CKPT",
+                    default=[MULTI_SINGLE_CKPTS],
+                    help="the SINGLE-mutation checkpoints a variant is composed from; globs "
+                         "allowed. Defaults to the default member's five folds, because the "
+                         "multi read-out is that ONE member end to end -- not the 4-member "
+                         "ensemble the per-substitution table uses.")
     ap.add_argument("--multi_mut", action="append", default=[], metavar="SPEC",
                     help="a variant, e.g. G50A_E51R_P100G (repeatable). Chain-qualify an "
                          "ambiguous position as H:G50A.")
@@ -442,7 +451,7 @@ def main() -> int:
     ap.add_argument("--tail", type=float, nargs="+", default=None, metavar="T",
                     help="report P[ddG < T] at these thresholds. Default: the two lowest interior "
                          "bin edges of the checkpoint's own scheme, which are the smallest "
-                         "thresholds a single substitution can express (-0.26 and -0.10 under g15).")
+                         "thresholds a single substitution can express (-0.26 and -0.10 under the shipped scheme).")
     ap.add_argument("--antibody_only", action="store_true",
                     help="score only antibody-side residues (default: both sides)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -468,7 +477,7 @@ def main() -> int:
 
     # A single substitution's distribution lives on [min(centers), max(centers)], so a threshold
     # below the lowest CENTRE has no mass to the left of it and P[ddG < T] is 0 for every cell --
-    # silently, and the old nu15-era defaults of -0.5 / -1.0 did exactly that under g15. Default to
+    # silently. A fixed -0.5 / -1.0 default did exactly that under the shipped scheme. Default to
     # thresholds the scheme can express, and say so when the caller asks for one it cannot.
     if a.tail is None:
         a.tail = [float(edges[1]), float(edges[2])] if edges is not None else [-0.5, -1.0]
@@ -518,15 +527,29 @@ def main() -> int:
             raise SystemExit("a variant names the same residue twice")
         resolved.append(v)
 
+    # A variant is composed from the DEFAULT MEMBER's singles, not from the ensemble that produced
+    # the table above -- the deployed multi read-out is that one member end to end. So a variant's
+    # additive_ddg does NOT equal the sum of its mutations' pred_ddg rows, by construction.
+    mck = expand_weights(a.multi_single_weights)
+    comp_prob, comp_cen, _e = single_distograms(mck, b, a.device, quiet=True)
+    print(f"[score] variant singles: {len(mck)} checkpoint(s) from "
+          f"{Path(mck[0]).parent.name}/ (the multi read-out is the default member alone, so "
+          f"additive_ddg is not the sum of the table's pred_ddg rows)")
+
     eps_pr = eps_cen = None
     if a.multi_ddG_weights:
-        eps_pr, eps_cen, own, own_cen = epsilon_residual(
-            a.multi_ddG_weights, d, b, cb, resolved, a.device, centers)
-        comp_prob, comp_cen = own, own_cen       # deployed: the epsilon head's OWN singles
+        eps_pr, eps_cen = epsilon_residual(
+            a.multi_ddG_weights, d, b, cb, resolved, a.device, comp_cen)
         print(f"[score] epsilon head: {Path(a.multi_ddG_weights).parent.name}"
               f"/{Path(a.multi_ddG_weights).name}")
+        # epsilon is a sum over PAIRS, so a 1-mutation variant has none -- but the head still
+        # emits a residual distribution, zero-mean and non-zero-WIDTH, and convolving it widens
+        # the variant's distribution and inflates its tail mass. Out of the trained domain.
+        if any(len(v) < 2 for v in resolved):
+            print("[score] warning: the epsilon head is trained on |M| >= 2 (it gains at n >= 3). "
+                  "For a 1-mutation variant, drop --multi_ddG_weights and read the "
+                  "per-substitution table instead.")
     else:
-        comp_prob, comp_cen = prob, centers
         print("[score] no --multi_ddG_weights: variants scored as independent mutations "
               "(convolution only, no epistasis term)")
 

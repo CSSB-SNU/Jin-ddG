@@ -1,9 +1,9 @@
-"""Central configuration for the EGNN residue-wise ddG-class model.
+"""Central configuration for the residue-wise ΔΔG model.
 
 Everything the repo itself owns hangs off `HERE`, which is derived from this
 file's location -- never hardcode the checkout path.
 
-The EXTERNAL inputs (the FoldX tree, the prepared cache, SKEMPI) live outside the checkout and are
+The EXTERNAL inputs (the FoldX tree and the prepared cache) live outside the checkout and are
 machine-specific. NONE of them is hardcoded here: _ext() resolves each from $ENV, else
 configs/local.yaml (gitignored), else <repo>/<name>. Running on another machine is a matter of
 writing that file or exporting the variables, never of editing this one.
@@ -17,13 +17,12 @@ from pathlib import Path
 
 # ============================================================================
 # COMMON
-# Repo root, external roots, and the two generation namespaces.
+# Repo root, external roots, and the graph-cache namespace.
 # ============================================================================
 
-# REPOSITORY ROOT, one level above this file: config.py lives in jinddg/ since the 2026-08-31
-# restructure, but HERE anchors runs/, figures/, bench/, cache/ and docs/, none of which moved.
-# `.parent` alone would have pointed every one of them at jinddg/ -- and the failure is a missing
-# file, not a wrong number, only because member_epochs() refuses to guess.
+# REPOSITORY ROOT, one level above this file: config.py lives in jinddg/, but HERE anchors
+# runs/, cache/ and configs/ at the repository root. `.parent` alone would point every one of
+# them at jinddg/.
 HERE = Path(__file__).resolve().parent.parent
 
 CONFIG_DIR = HERE / "configs"        # the YAML config + data tables
@@ -59,43 +58,6 @@ def _ext(env: str, name: str) -> Path:
 # (chain, label_seq) over the full structure, so one copy serves both generations.
 GRAPH_NS = os.environ.get("MLGRAPH_NS", "")
 
-# RESULTS namespace (MLRUN_NS), a SEPARATE axis: ctx6_nogipr READS the unchanged ctx6 graphs
-# while WRITING its own runs/figures/bench tree. Unset leaves every path as it was.
-RUN_NS = os.environ.get("MLRUN_NS", "")
-
-# Suffix for anything that is a MODEL OUTPUT rather than a model input: our predictions depend on
-# both axes, so they must be keyed on both. Graph/feature caches (pred_multi_graphs, ext_graphs,
-# eval_graphs) stay on GRAPH_NS alone -- the nogipr revision reuses the ctx6 graphs unchanged, and
-# re-keying them would mean rebuilding tens of GB for no reason.
-GEN_NS = f"{GRAPH_NS}{RUN_NS}"
-
-# The default generation: ctx6 graphs, nogipr data revision, leak-free retrain with g15 bins.
-# Data rather than prose so a driver can assert it instead of trusting the launcher's environment.
-# The retired ("_ctx6", "_nogipr") weights are still on disk and answer to the same drivers, so
-# this pair is the only thing between a run and last revision's numbers.
-DEFAULT_GENERATION = ("_ctx6", "_nogipr_leakfree")
-
-def assert_default_generation(who: str = "") -> None:
-    """Hard-fail unless this process is in the DEFAULT generation.
-
-    The failure this exists to stop is not a crash, it is a SUCCESS: both retired trees
-    (`runs/ctx6/`, `figures/agseq40_wcontext/`) are still on disk, so a driver launched without
-    MLRUN_NS reads last revision's weights, writes a plausible number, and exits 0. That has
-    happened repeatedly in this repo and is only ever caught by noticing the number much later.
-
-    Call it at the top of anything that produces a manuscript figure or table. Namespace-agnostic
-    tools (cache builders, one-off probes) must NOT call it -- they are legitimately run in both.
-    """
-    got, want = (GRAPH_NS, RUN_NS), DEFAULT_GENERATION
-    if got != want:
-        raise SystemExit(
-            f"[generation] {who or 'this driver'} refuses to run outside the default generation.\n"
-            f"  active : MLGRAPH_NS={GRAPH_NS!r} MLRUN_NS={RUN_NS!r} -> {FIG_DIR}\n"
-            f"  default: MLGRAPH_NS={want[0]!r} MLRUN_NS={want[1]!r}\n"
-            f"  fix    : export MLGRAPH_NS={want[0]} MLRUN_NS={want[1]}")
-
-if RUN_NS and not RUN_NS.startswith("_"):
-    raise ValueError(f"MLRUN_NS must be '' or start with '_', got {RUN_NS!r}")
 if GRAPH_NS not in ("", "_ctx6"):
     raise ValueError(f"MLGRAPH_NS must be '' or '_ctx6', got {GRAPH_NS!r}")
 import math as _math
@@ -203,89 +165,21 @@ GP_GRAPH_CACHE = GENERAL_PROTEIN_DIR / f"graphs{GRAPH_NS}"        # prepared gra
 
 GP_REG_GRAPH_CACHE = GENERAL_PROTEIN_DIR / f"graphs_reg{GRAPH_NS}"  # continuous-ΔΔG graphs (to build)
 
-# SKEMPI v2: graphs per chain-resolved #Pdb complex; the metaval pool is the leak-free subset
-# used as an L2RW reweighting target.
-SKEMPI_CSV = _ext("MLDDG_SKEMPI_CSV", "skempi_v2.csv")          # ';'-delimited
-
-# the overlap-check workspace also holds the cleaned PDBs, so it is defined here rather than in the
-# mmseqs block below -- SKEMPI_PDB_DIR would otherwise forward-reference it
-SKEMPI_OVERLAP_DIR = _ext("MLDDG_SKEMPI_OVERLAP", "skempi_overlap_check")
-
-SKEMPI_PDB_DIR = SKEMPI_OVERLAP_DIR / "PDBs"       # <PDBID>.pdb (cleaned)
-
-SKEMPI_DIR = CACHE_DIR / "skempi"
-
-SKEMPI_GRAPH_CACHE = SKEMPI_DIR / f"graphs{GRAPH_NS}"   # <#Pdb>.pt train graphs (FoldX-graph schema)
-
-SKEMPI_REG_GRAPH_CACHE = SKEMPI_DIR / f"graphs_reg{GRAPH_NS}"  # leak-free SKEMPI graphs, CONTINUOUS y
-
-SKEMPI_EXTRA_DIR = SKEMPI_DIR / "extra"               # <#Pdb>.json residue_map 
-
-SKEMPI_MANIFEST = SKEMPI_DIR / "manifest.txt"         # kept #Pdb cids, one per line
-
-SKEMPI_DMS_EXCLUDE_JSON = SKEMPI_DIR / "dms_exclude.json"  # DMS cids to drop from val (40% leak)
-
-# L2RW meta-val pools (build_skempi_metaval.py): full leak-free pool (all PPI types) and
-# the antibody-antigen subset (Hold_out_type contains 'AB/AG') used by meta_val_source=dms+skempi
-SKEMPI_METAVAL_LABELS = SKEMPI_DIR / "metaval_labels.json"
-
-SKEMPI_METAVAL_MANIFEST = SKEMPI_DIR / "metaval_manifest.txt"
-
-SKEMPI_METAVAL_ABAG_LABELS = SKEMPI_DIR / "metaval_abag_labels.json"
-
-SKEMPI_METAVAL_ABAG_MANIFEST = SKEMPI_DIR / "metaval_abag_manifest.txt"
-
-def skempi_graph_path(cid: str) -> Path:
-    return SKEMPI_GRAPH_CACHE / f"{cid}.pt"
-
-IALIGN_ABAG_DIR = CACHE_DIR / "ialign_abag"                       # analysis/ialign_abag_clusters.py workspace
-
-IALIGN_SCORES_DMS_TSV = IALIGN_ABAG_DIR / "ialign_scores_dms.tsv"  # '<cid1>\t<cid2>\t<IS-score>' append-only;
-
-IS_SCORE_THRESHOLD = 0.3
-
-
 # ============================================================================
 # LABELS
 # The ddG target axis: thresholds, the 20-AA mutation axis, and the bin layouts.
 # ============================================================================
 
-# Label thresholds (ddG in kcal/mol). raw -1/0/+1 -> CE class 0/1/2.
-#   ddG <  DDG_LO            -> stabilizing   (raw -1, class 0)
-#   DDG_LO <= ddG < DDG_HI   -> neutral       (raw  0, class 1)
-#   ddG >= DDG_HI            -> destabilizing (raw +1, class 2)
-DDG_LO = -0.85
-
-DDG_HI = 0.85
-
-# DMS-scale 3-class cutoffs (ord3dms mode): DMS ΔΔG is on a different scale than FoldX, so
-# the DMS labels use these (stab<0, neutral [0,1), destab>=1) while FoldX keeps DDG_LO/HI.
-DDG_LO_DMS = 0.0
-
-DDG_HI_DMS = 1.0
-
-N_CLASSES = 3
-
+# The ddG target is CONTINUOUS: the head predicts a DISTRIBUTION over the bins of the active
+# scheme (the `bins` table in model.yaml), and the loss bins the target on the fly.
 N_TARGETS = 20          # mutation axis = the 20 standard AAs (WT slot masked per residue)
+
+N_BINS = 15             # the shipped head's bin count; model.n_classes must match data.bin_scheme
 
 IGNORE_INDEX = -100
 
 # Experimental ddG from DMS: ddG = -RT * ln(relative_affinity); RT at 298 K.
 RT = 0.593
-
-CLASS_NAMES = ["stabilizing", "neutral", "destabilizing"]
-
-def ddg_to_class(ddg: float, lo: float | None = None, hi: float | None = None) -> int:
-    """ddG (kcal/mol) -> class. Default ordinal 3-band {stab0/neutral1/destab2} at
-    DDG_LO/DDG_HI. lo/hi override the cutoffs (ord3dms mode uses DDG_LO_DMS/DDG_HI_DMS so
-    the DMS labels sit on their own scale while FoldX keeps DDG_LO/DDG_HI)."""
-    lo = DDG_LO if lo is None else lo
-    hi = DDG_HI if hi is None else hi
-    if ddg < lo:
-        return 0
-    if ddg >= hi:
-        return 2
-    return 1
 
 # Amino-acid vocabulary (index for nn.Embedding). 'X'/unknown -> 20.
 AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"
@@ -329,15 +223,15 @@ def _table(section: str) -> dict:
 DIST_BIN_SCHEMES = _table("model")
 
 def dist_bins(scheme: str, lo: float, hi: float, n_classes: int):
-    """Return (edges, centers) for a distogram bin scheme.
-      "uniform": edges = linspace(lo,hi,n_classes+1), centers = bin midpoints  (edges=None sentinel
-                 for the loss so it keeps the fast floor-binning path).
-      "g15"/"nu15": the non-uniform table from model.yaml (edges is a real list -> bucketize path).
-    Returns edges as None for uniform (loss uses lo/hi floor), else a list of len n_classes+1."""
-    if scheme == "uniform":
-        w = (hi - lo) / n_classes
-        centers = [lo + (i + 0.5) * w for i in range(n_classes)]
-        return None, centers
+    """Return (edges, centers) for a distogram bin scheme: the NON-UNIFORM table in model.yaml,
+    one entry per scheme. `lo`/`hi` are accepted (callers pass the configured ΔΔG range) but a
+    named scheme carries its own edges, so they are not read.
+
+    edges is a list of len n_classes+1 -> the loss takes the bucketize path. ΔΔG=0 is a hard edge
+    in every shipped scheme, so no bin straddles it."""
+    if scheme not in DIST_BIN_SCHEMES:
+        raise KeyError(f"unknown bin_scheme {scheme!r}; model.yaml defines "
+                       f"{sorted(DIST_BIN_SCHEMES)}")
     s = DIST_BIN_SCHEMES[scheme]
     assert len(s["edges"]) - 1 == n_classes == len(s["centers"]), \
         f"bin_scheme={scheme} has {len(s['edges'])-1} bins but n_classes={n_classes}"
@@ -431,97 +325,11 @@ def ensure_extra_dirs() -> None:
 
 # ============================================================================
 # OUTPUTS
-# Where results go, and the selected epochs read back out of them.
+# Where training runs write. The figure/benchmark path helpers that used to live here drove the
+# analysis tree, which is not part of this package.
 # ============================================================================
 
 RUNS_DIR = HERE / "runs"
-
-# Checkpoints of the CURRENT generation (both namespaces).
-RUNS_GEN = RUNS_DIR / (("agseq40" if GRAPH_NS == "" else GRAPH_NS.lstrip("_")) + RUN_NS)
-
-# Figures/reports for the CURRENT generation. Keyed on BOTH namespaces, so a driver launched
-# without them reads a directory that is not there rather than last generation numbers.
-FIG_DIR = HERE / "figures" / (("agseq40" if GRAPH_NS == "" else "agseq40_wcontext") + RUN_NS)
-
-# THE benchmark root. Half the tree used to reach it as `HERE / "bench_v2"` -- the repo-root
-# SYMLINK -- which writes wherever the link happens to point no matter what namespace the process
-# is in. Every driver goes through this name now, so the results axis actually holds.
-BENCH_V2 = FIG_DIR / "bench_v2"
-
-# Per-model benchmark prediction CSVs, suffixed by generation for the same reason as FIG_DIR.
-PER_MODEL_DIR = HERE / "bench" / f"per_model{GRAPH_NS}{RUN_NS}"
-
-def pred_dump(name: str) -> Path:
-    """A cached MODEL-PREDICTION dump (not a graph), suffixed by the graph generation.
-
-    These sit directly under CACHE_DIR and were never namespaced, so both generations resolved to
-    the same file: the context-shell figure run silently re-plotted the no-context predictions
-    (perab_scatter_ours.png came out byte-identical). Route every prediction dump through here.
-    """
-    stem, dot, ext = name.rpartition(".")
-    return CACHE_DIR / (f"{stem}{GRAPH_NS}{RUN_NS}{dot}{ext}" if dot else f"{name}{GRAPH_NS}{RUN_NS}")
-
-def gen_dir(base: str = "agseq40") -> str:
-    """Name of the runs/ (and figures/) subdirectory for the ACTIVE generation.
-
-    Follows BOTH namespace axes, like RUNS_GEN: `_ctx6` + `_nogipr_leakfree` ->
-    "ctx6_nogipr_leakfree". Keying off MLGRAPH_NS alone would point every caller's checkpoint glob
-    at the previous data revision's weights, silently.
-    """
-    return (base if GRAPH_NS == "" else GRAPH_NS.lstrip("_")) + RUN_NS
-
-def default_run_prefix() -> str:
-    """Run-name prefix of the DEFAULT single-mut member (it was renamed between generations)."""
-    return "l2rwsr_l3" if GRAPH_NS == "" else "l2rwsr_default_nu15"
-
-def member_epochs(key: str = "e_spearman") -> dict:
-    """{member: selected single-mut OOF epoch} for the ACTIVE generation, read from the OOF
-    reports rather than hardcoded. Raises if a report is missing -- a guess here is worse than a
-    stop, because the wrong epoch silently scores a different model.
-
-    `key` picks WHICH selected epoch: "e_spearman" (bulk, the default) or "e_ef" (stabilizer
-    enrichment). Checkpoints are pruned to exactly the selected epoch, so asking for one that was
-    never selected raises at load time rather than silently scoring a different model. The shipped
-    generation selected only "e_spearman" -- (5, 1, 1, 1) -- so "e_ef" has no answer here."""
-    import json as _json
-    sweep = {"default_nu15": "d128_L4", "d128L12": "d128_L12",
-             "d256L12": "d256_L12", "d384L12": "d384_L12"}
-    legacy = {"default_nu15": FIG_DIR / "l2rwsr_l3_oof" / "oof_report.json"}
-    out = {}
-    for m, sw in sweep.items():
-        p = FIG_DIR / "size_sweep" / sw / "oof_report.json"
-        if not p.exists() and m in legacy and legacy[m].exists():
-            p = legacy[m]
-        if not p.exists():
-            raise FileNotFoundError(
-                f"member_epochs(): {p} missing -- run the OOF sweep for generation "
-                f"{GRAPH_NS or '(base)'} before scoring anything")
-        rep = _json.loads(p.read_text())
-        if key not in rep:
-            raise KeyError(f"member_epochs({key!r}): {p} has no {key!r} (keys: {sorted(rep)[:8]})")
-        out[m] = int(rep[key])
-    return out
-
-def eps_epoch(member: str = "default_nu15", tag: str = "k5") -> int:
-    """The SELECTED epsilon-head epoch of the ACTIVE generation, read from its OOF report.
-
-    Companion to member_epochs() for the multi-mutation head. The epoch is the argmax of avg
-    per-antibody Spearman (double+multi combined) over every trained epoch, computed leak-free by
-    analysis/oof_pairformer_epi.py and written to FIG_DIR/pfepi_oof/oof_{tag}.json.
-
-    It exists because several predictors carried `EPS_EPOCH = 1` as a module constant instead. That
-    happened to agree with the selection in both the ctx6 and the nogipr generation, so nothing ever
-    failed -- but it is a coincidence, and the day a generation selects a different epoch those
-    predictors would score the wrong head and say nothing. Raises rather than guessing.
-    """
-    import json as _json
-    p = FIG_DIR / "pfepi_oof" / (f"oof_{tag}.json" if member == "default_nu15"
-                                 else f"oof_{tag}_{member}.json")
-    if not p.exists():
-        raise FileNotFoundError(
-            f"eps_epoch(): {p} missing -- run the epsilon-head OOF sweep for generation "
-            f"{GRAPH_NS}{RUN_NS} before scoring anything with it")
-    return int(_json.loads(p.read_text())["shared_best"]["e_star"])
 
 def ensure_dirs() -> None:
     for d in (CACHE_DIR, GRAPH_CACHE, RUNS_DIR):
@@ -536,9 +344,6 @@ def ensure_dirs() -> None:
 @dataclass
 class DataCfg:
     if_autobuild: bool
-    mutation_mode: str
-    train_source: str
-    label_mode: str
     dist_lo: float
     dist_hi: float
     bin_scheme: str
@@ -553,8 +358,6 @@ class ModelCfg:
     dropout: float
     n_targets: int
     n_classes: int
-    pool_readout: bool
-    pool_readout_pool: str
     use_if: bool
     if_unbound: bool
 
@@ -564,17 +367,8 @@ class TrainCfg:
     lr: float
     weight_decay: float
     batch_size: int
-    loss: str
-    huber_stab_weight: float
-    huber_stab_thresh: float
-    stab_rank_weight: float
-    stab_rank_s_thr: float
-    stab_rank_exp_thr: float
-    stab_rank_margin: float
-    stab_rank_neg_cap: int
-    gamma: float
-    alpha: bool
-    alpha_power: float
+    stab_weight: float
+    stab_thresh: float
     select_metric: str
     select_on: str
     patience: int
@@ -586,17 +380,9 @@ class TrainCfg:
     use_metalearn: bool
     meta_lr: float
     meta_val_batch: int
-    meta_val_source: str
-    meta_val_cap: int
-    meta_val_balance: bool
-    meta_val_alpha: bool
     meta_weight_unit: str
-    meta_weight_mode: str
-    meta_temp: float
-    meta_method: str
     cv_folds: int
     cv_fold: int
-    dms_keep_clusters: str
     leakfree_foldx: bool
 
 @dataclass
@@ -613,18 +399,10 @@ class Config:
     wandb: WandbCfg = field(default_factory=WandbCfg)
 
 _ENUMS = {
-    "data.mutation_mode": {"ala", "all"},
-    "data.train_source": {"foldx", "skempi", "dms", "dms+skempi"},
-    "data.label_mode": {"distribution"},
-    "data.bin_scheme": {"uniform", "nu15", "g15"},
+    "data.bin_scheme": {"ddg15"},
     "data.label_source": {"foldx", "foldx+gp"},
-    "train.loss": {"distribution_ce", "distribution_emd"},
-    "train.select_metric": {"macro_f1", "acc", "auroc_destab", "auroc_stab", "mean_auroc",
-                            "spearman", "enrich"},
+    "train.select_metric": {"spearman", "enrich"},
     "train.meta_weight_unit": {"complex", "entry"},
-    "train.meta_val_source": {"dms", "skempi", "dms+skempi"},
-    "train.meta_weight_mode": {"l2rw", "softmax"},
-    "train.meta_method": {"l2rw"},
     "train.select_on": {"val", "test"},
     "wandb.mode": {"online", "offline", "disabled"},
 }

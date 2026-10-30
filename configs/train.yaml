@@ -3,6 +3,9 @@
 # Values are the ones the SHIPPED model was trained with (read out of its own
 # config.json), NOT a template. config.py declares the field names and types; this
 # file is the only place their values live. Override per run with --set train.<field>=<value>.
+#
+# The loss is always distribution-CE over data.bin_scheme's bins, and the example reweighter is
+# always L2RW with DMS as the clean meta-validation target. Neither is a knob.
 
 epochs: 30
 
@@ -12,53 +15,21 @@ weight_decay: 0.0001
 
 batch_size: 32
 
-# distogram loss over data.bin_scheme's bins (the only head left).
-# allowed: distribution_ce | distribution_emd
-loss: distribution_ce
-
-# --- STAB-TAIL RANKING aux loss (jinddg.train.losses.masked_stab_rank_loss): per-complex pairwise margin
-# that pushes true strong-stabilizers' tail-mass P[ΔΔG<thresh] above non-stabilizers' -> directly
-# targets EF@top-p% while distribution_ce keeps bulk. distribution mode only; added via aux_loss_fn.
-# Named huber_* for historical reasons, but these are NOT huber-only: the shipped
-# distribution_ce loss reads both (masked_distribution_ce_loss(stab_weight=, stab_thresh=)).
-# Kept when the huber/emd/focal losses were deleted on 2026-08-31.
-# multiply the loss of cells with ΔΔG < huber_stab_thresh
-huber_stab_weight: 1.0
+# --- flat upweight on STABILISING cells in the distribution-CE loss
+# (losses.masked_distribution_ce_loss). 1.0 = off, which is what the shipped model was trained
+# with; the knob stays because it is the one cheap handle on the stabiliser class imbalance.
+# multiply the loss of cells with ΔΔG < stab_thresh
+stab_weight: 1.0
 
 # "stabilizing" cutoff for that upweight
-huber_stab_thresh: -0.85
+stab_thresh: -0.85
 
-# λ on the stab-tail ranking aux term. 0 = OFF, which is what the shipped g15
-# model was trained with: under g15 the old single -0.5 knob selected no bin, so
-# the term contributed exactly 0 in every deployed run. Pinned to 0 so that is
-# stated rather than resting on a bin-edge coincidence.
-stab_rank_weight: 0.0
-
-# Only read when stab_rank_weight > 0.
-# s_thr   prediction side: score = P[ΔΔG < s_thr], over bins whose CENTER < s_thr,
-#         so it moves in whole bins. 0.0 is populated under every scheme.
-# exp_thr label side: positives are y_cont < exp_thr, on the continuous label.
-stab_rank_s_thr: 0.0
-stab_rank_exp_thr: -0.5
-
-# margin in the softplus(margin-(s_pos-s_neg)) pairwise term
-stab_rank_margin: 0.1
-
-# hardest-negatives per complex (highest tail-mass non-stabilizers)
-stab_rank_neg_cap: 20
-
-gamma: 0.0
-
-# inverse-freq class weights
-alpha: false
-
-alpha_power: 0.5
-
-# {macro_f1, acc, auroc_destab, auroc_stab, mean_auroc,
-# spearman, enrich}  (spearman = reg: pooled Spearman(pred,ΔΔG);
-# enrich = dist: per-target MEAN EF@10% for exp ΔΔG<-0.5,
-# ranked by tail-mass P[ΔΔG<-0.5] -- stab-enrichment selection)
-# allowed: acc | auroc_destab | auroc_stab | enrich | macro_f1 | mean_auroc | spearman
+# which metric picks runs/<run>/best.pt, scored on train.select_on.
+#   spearman = pooled Spearman(predicted ΔΔG, measured DMS ΔΔG)
+#   enrich   = per-antibody MEAN EF@10% for measured ΔΔG < -0.5, ranked by tail mass.
+#              NOTE under ddg15 no bin centre lies below -0.5, so this comes back NaN; it is kept
+#              only for a scheme whose stabilising bins resolve that cut.
+# allowed: enrich | spearman
 select_metric: spearman
 
 # checkpoint-selection set: {"val"(meta), "test"(held-out)}
@@ -77,6 +48,7 @@ seed: 0
 
 # Warm-start checkpoint; "" = train from scratch. Left EMPTY on purpose: the path is
 # machine-specific, and every launcher passes it with --set train.init_ckpt=<path>.
+# The shipped recipe warm-starts the fine-tune from the foldx+gp pretrain.
 init_ckpt: ""
 
 # True -> load init_ckpt by NAME (strict=False) and SKIP the
@@ -86,9 +58,9 @@ init_ckpt: ""
 # For adding a feature axis.
 init_ckpt_partial: false
 
-# --- meta-learning example reweighting (Ren et al. 2018) ---
-# DEFAULT = L2RW meta-learning (reweight FoldX train by DMS-val
-# loss).
+# --- meta-learning example reweighting (Ren et al. 2018, L2RW): reweight the FoldX training
+#     cells by their effect on the DMS meta-val loss. The meta-val is always DMS; the held-out
+#     CV fold is excluded from it, so selection and evaluation stay leak-free. ---
 use_metalearn: true
 
 # virtual SGD step size alpha (~ train.lr)
@@ -97,60 +69,18 @@ meta_lr: 0.001
 # 0 = full DMS set every step; >0 = sample K complexes
 meta_val_batch: 0
 
-# {"dms","skempi","dms+skempi"} reweighting target;
-# dms+skempi = DMS meta folds UNION SKEMPI pool (leak-free)
-# allowed: dms | dms+skempi | skempi
-meta_val_source: dms
-
-# (skempi) per-complex per-step round-robin cap K (balanced cells)
-meta_val_cap: 10
-
-# (skempi) class-balance the meta-val via BalancedCellSampler
-# (per-complex rarest-class-first, cap K). False = FULL meta-val
-# mask every step (no class-imbalance handling; destab-heavy).
-meta_val_balance: true
-
-# apply the (FoldX inverse-freq) class alpha to the META-VAL loss
-# too. False -> unweighted meta-val (avoid double stab over-emphasis
-# when the meta-val is already class-balanced, e.g. skempi)
-meta_val_alpha: false
-
-# reweight granularity {"complex","entry"}; every shipped
-# metalearn config overrides this to "entry" (per-mutation:
-# one weight per (residue,target-AA) cell) -- the effective
-# default. "entry" avoids the Ren2018 all-zero collapse that
-# the few-units-per-batch "complex" granularity risks.
+# reweight granularity {"complex","entry"}; the shipped recipe is "entry" (per-mutation: one
+# weight per (residue,target-AA) cell). "entry" avoids the Ren2018 all-zero collapse that the
+# few-units-per-batch "complex" granularity risks.
 # allowed: complex | entry
 meta_weight_unit: entry
 
-# {"l2rw"=clamp(>=0)+L1 (Ren2018), "softmax"=soft, no hard 0s}
-# allowed: l2rw | softmax
-meta_weight_mode: l2rw
-
-# softmax temperature on standardized -grad_eps (higher=softer)
-meta_temp: 1.0
-
-# Ren et al. 2018 learning-to-reweight (the only method left)
-#  "ieg"(Zhang 2020, re-weight + re-label; see below)}
-# allowed: l2rw
-meta_method: l2rw
-
 # --- antigen-cluster grouped K-fold CV (held-out test by antigen 40% seq-id) ---
-# >0: group DMS (ddG) and affinity (dG) eval sets into K antigen-clustered folds (0 = legacy no-holdout / random meta CV)
+# >0: group the DMS eval set into K antigen-clustered folds (0 = no holdout)
 cv_folds: 5
 
 # which fold index is the held-out TEST set (0..cv_folds-1)
 cv_fold: 0
-
-# --- EXPERIMENTAL-DMS data-size ablation (how much real ΔΔG does the recipe need?) ---
-# "" = all. Comma-separated antigen-cluster ids (values of
-# cache/dms_antigen_cluster.json) to KEEP as the experimental
-# DMS set. Applied at BOTH consumption sites so one knob
-# shrinks either recipe identically: the L2RW meta-val probe
-# (meta_cids) and the train_source=dms finetune set
-# (train_cids). Requires cv_folds>0; a held-out cluster in the
-# list, an unknown id, or an empty result raises.
-dms_keep_clusters: ""
 
 
 # --- LEAK-FREE FoldX DISTILLATION SET ----------------------------------------
@@ -164,6 +94,6 @@ dms_keep_clusters: ""
 # SAbDab pool, which contains the held-out antibody's own complex under FoldX
 # pseudo-labels, so cleaning only the pretrain leaves the same hole.
 #
-# Requires cv_folds>0 and data.train_source=foldx. Raises if the exclusion file
-# is missing or was built against a different DMS roster.
+# Requires cv_folds>0. Raises if the exclusion file is missing or was built
+# against a different DMS roster.
 leakfree_foldx: true

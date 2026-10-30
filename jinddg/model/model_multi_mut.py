@@ -1,21 +1,22 @@
-"""Pairformer pairwise-epistasis-residual model on a FROZEN additive EGNN backbone.
+"""Pairformer pairwise-epistasis-residual head on a FROZEN additive EGNN backbone.
 
-    ΔΔG(M) = Σ_i s(i, a_i)  +  Σ_{i<j} g(d_ij) · ε(i, a_i; j, a_j)
+    ΔΔG(M) = Σ_i s(i, a_i)  +  E[r_M]
 
-  * s   = the frozen default EGNN (l2rwsr_l3) single-mut ΔΔG CONDITIONAL MEAN (nu15 distogram
-          decoded to a scalar). Frozen feature extractor + single source; NO single head/loss here.
+  * s    = the frozen single-mutation EGNN's ΔΔG CONDITIONAL MEAN (its distogram decoded to a
+           scalar). Frozen feature extractor and single source; NO single head or single loss here.
   * z_ij = team-gm Pairformer pair representation. single track = [EGNN embedding ⊕ WT one-hot ⊕
            side one-hot]; pair init = relpos ⊕ backbone-atom RBF (build_pair_features); single->pair
-           OuterProduct injected before each block (team-gm block only does pair->single).
-  * ε   = MLP([z_ij, emb(WT_i), emb(a_i), emb(WT_j), emb(a_j)]) -> SCALAR, symmetrised, then
-          multiplied by a learned SOFT distance gate g(d_ij) (Cβ-Cβ distance; strong-decay init).
-          ε is a DIRECT scalar regression output (no distogram/CE -> avoids central-bin collapse).
+           OuterProduct is injected before each block (the team-gm block itself only does
+           pair->single).
+  * r_M  = a RESIDUAL DISTRIBUTION over `res_centers`. Per-pair features φ([z_ij, aa embeds]) are
+           symmetrised, scaled by a learned SOFT Cβ-Cβ distance gate g(d_ij), SUM-pooled over the
+           variant's C(k,2) pairs and read out by `res_head`. CE-trained against the binned residual
+           (exp − Σŝ); decoded to a scalar E[r_M] at composition.
 
-The full [L,L,400] grid is NEVER materialised: ε is evaluated only for the pairs that actually
-appear in a variant (or contacting pairs). Composition sums the frozen single means over a
-variant's residues plus the gated pairwise residuals over its C(k,2) pairs. Per COMPLEX only
-(the Pairformer's [L,L,d_pair] triangle ops are intra-complex); the EGNN + Pairformer forward run
-exactly once per complex and every loss term gathers from the cached (s, z).
+The full [L,L,400] grid is NEVER materialised: the pair track is queried only at the pairs that
+actually appear in a variant. Per COMPLEX only (the Pairformer's [L,L,d_pair] triangle ops are
+intra-complex); the EGNN + Pairformer forward run exactly once per complex and every consumer
+gathers from the cached (s, z).
 """
 from __future__ import annotations
 
@@ -33,9 +34,7 @@ N_AA_IN = 21       # WT one-hot incl. X (=20)
 
 
 # --------------------------------------------------------------------------- #
-# Pair featurisation -- merged in from model/pairformer_epistasis.py (2026-08-31). Only the
-# featuriser survived that module; its full-[L,L,400] PairformerEpistasis model was superseded
-# by the residual PairformerEpi below.
+# Pair featurisation                                                          #
 # --------------------------------------------------------------------------- #
 def _rbf(dist: torch.Tensor, centers: torch.Tensor, width: float) -> torch.Tensor:
     """Gaussian RBF expansion. dist[...] -> [..., K]."""
@@ -58,7 +57,6 @@ def build_pair_features(d: dict, device, relpos_k: int, rbf_k: int,
 
     Uses mpnn_X (N/CA/C/O) gathered to graph-node order via mpnn_node_to_full, and
     mpnn_residue_idx / mpnn_chain_enc for the relative-position encoding."""
-    n = int(d["num_nodes"])
     n2f = d["mpnn_node_to_full"].to(device).long()
     X = d["mpnn_X"].to(device).float()[n2f]                      # [L, 4, 3] per graph node
     resid = d["mpnn_residue_idx"].to(device).long()[n2f]         # [L]
@@ -106,6 +104,12 @@ class SoftGate(nn.Module):
 
 
 class PairformerEpi(nn.Module):
+    """`epi_output`, `moment_head` and `use_pair_rep` are kept as constructor arguments because every
+    shipped checkpoint stores them in `model_kwargs`, but only the deployed setting is accepted: the
+    scalar-ε head, the single-effect moment correction and the no-pair-rep ablation were measured and
+    dropped. A checkpoint asking for one of them is refused rather than silently rebuilt as the
+    default."""
+
     def __init__(self, egnn_kwargs: dict, centers, n_bins: int = 15,
                  d_single: int = 384, d_pair: int = 128, n_block: int = 4,
                  n_head_attention: int = 16, n_head_tri_attention: int = 4, p_drop: float = 0.1,
@@ -114,17 +118,20 @@ class PairformerEpi(nn.Module):
                  use_gate: bool = True, gate_thresh: float = 10.0, gate_scale: float = 1.0,
                  gate_g_min: float = 0.05, eps_init_scale: float = 1.0, use_pair_rep: bool = True,
                  moment_head: bool = False, moment_hidden: int = 32,
-                 epi_output: str = "scalar", res_centers=None, res_edges=None, **legacy):
+                 epi_output: str = "distogram", res_centers=None, res_edges=None):
         super().__init__()
-        # Checkpoints written while a since-removed experimental arm existed carry its kwarg in
-        # model_kwargs. Tolerate such keys ONLY at their no-op value (so the default heads keep
-        # loading); refuse to silently ignore a ckpt that actually asks for the removed behaviour.
-        for _k, _v in legacy.items():
-            if _k == "pair_source" and str(_v) == "dist":      # DCI pair-feature arm (archived 2026-07-26);
-                continue                                      # "dist" == the default distance-map path
-            raise TypeError(f"PairformerEpi: unsupported ckpt kwarg {_k}={_v!r} -- it belongs to an "
-                            f"experimental arm that was removed 2026-07-26 (the DCI pair-feature "
-                            f"family). The checkpoint predates the current head; retrain it.")
+        if str(epi_output) != "distogram":
+            raise ValueError(f"PairformerEpi: epi_output={epi_output!r} -- the scalar-ε head was "
+                             f"superseded by the residual distogram and is no longer implemented.")
+        if moment_head:
+            raise ValueError("PairformerEpi: moment_head=True -- the single-effect moment correction "
+                             "was an ablation arm and is no longer implemented.")
+        if not use_pair_rep:
+            raise ValueError("PairformerEpi: use_pair_rep=False -- the no-Pairformer ablation (ε from "
+                             "AA + distance only) was an arm and is no longer implemented.")
+        if res_centers is None or res_edges is None:
+            raise ValueError("PairformerEpi: res_centers/res_edges are required -- they define the "
+                             "residual bin grid the head is read out on.")
         kw = dict(egnn_kwargs)
         kw["n_classes"] = n_bins                              # single head emits the binned distribution
         self.egnn = build_model(kw)                           # frozen EGNN backbone + single head
@@ -136,24 +143,21 @@ class PairformerEpi(nn.Module):
         self.relpos_k = int(relpos_k); self.rbf_k = int(rbf_k); self.rbf_max = float(rbf_max)
         self.d_single = int(d_single); self.d_pair = int(d_pair); self.n_block = int(n_block)
         self.n_head_attention = int(n_head_attention); self.n_head_tri_attention = int(n_head_tri_attention)
+        self.p_drop = float(p_drop)     # must be stored: kwargs() has to round-trip it
         self.opm_hidden = int(opm_hidden); self.single_to_pair = bool(single_to_pair)
         self.d_head = int(d_head); self.d_aa = int(d_aa); self.use_gate = bool(use_gate)
         self.gate_thresh = float(gate_thresh); self.gate_scale = float(gate_scale)
         self.gate_g_min = float(gate_g_min)
-        self.gate_open = False                                # curriculum: if True, ε uses g=1 (gate off)
         self.eps_init_scale = float(eps_init_scale)
-        self.use_pair_rep = bool(use_pair_rep)                # False -> ε from AA+distance only (no z_ij)
-        self.moment_head = bool(moment_head)                  # per-variant correction on single-effect moments
+        self.use_pair_rep = True
+        self.moment_head = False
         self.moment_hidden = int(moment_hidden)
-        self.centers = [float(x) for x in centers]            # nu15 single-head bin centers
+        self.epi_output = "distogram"
+        self.centers = [float(x) for x in centers]            # backbone single-head bin centers
         self.register_buffer("bin_centers", torch.tensor(self.centers, dtype=torch.float32))
-        # epi head output mode: "scalar" (Huber ε) or "distogram" (residual distribution over rnu15 bins,
-        # decoded to a scalar E[residual] at composition; CE-trained).
-        self.epi_output = str(epi_output)
-        self.res_centers = [float(x) for x in res_centers] if res_centers is not None else None
-        self.res_edges = [float(x) for x in res_edges] if res_edges is not None else None
-        if self.res_centers is not None:
-            self.register_buffer("res_bin_centers", torch.tensor(self.res_centers, dtype=torch.float32))
+        self.res_centers = [float(x) for x in res_centers]    # residual grid (uniform 15 over [-6,6])
+        self.res_edges = [float(x) for x in res_edges]
+        self.register_buffer("res_bin_centers", torch.tensor(self.res_centers, dtype=torch.float32))
 
         # projections
         self.single_in = nn.Linear(dim + N_AA_IN + 2, d_single)
@@ -172,74 +176,44 @@ class PairformerEpi(nn.Module):
             for _ in range(n_block)]) if single_to_pair else None
 
         self.aa_emb = nn.Embedding(C.N_AA, d_aa)              # WT + target AA (X=20 allowed), shared
-        if self.epi_output == "distogram":
-            # per-pair feature φ([z_ij, aa embeds]) -> d_head; SUM-pooled over a variant's gated pairs
-            # (sum, not mean -> pooled magnitude grows with #pairs, needed because the residual scales
-            # with n_mut), then res_head -> n_bins residual-distogram logits (CE on rnu15 residual bins).
-            self.pair_feat = nn.Sequential(
-                nn.LayerNorm(d_pair + 4 * d_aa),
-                nn.Linear(d_pair + 4 * d_aa, d_head), nn.SiLU(), nn.Dropout(p_drop),
-                nn.Linear(d_head, d_head), nn.SiLU())
-            # NO leading LayerNorm: it would normalise away the SUM-pool magnitude (= the k-scaling
-            # info that motivated sum-pool). Operate on the raw pooled sum so #pairs carries through.
-            self.res_head = nn.Sequential(
-                nn.Linear(d_head, d_head), nn.SiLU(),
-                nn.Linear(d_head, self.n_bins))
-            nn.init.zeros_(self.res_head[-1].bias)            # scale DOWN (not zero) the sole path
-            if eps_init_scale != 1.0:
-                self.res_head[-1].weight.data.mul_(eps_init_scale)
-        else:
-            self.eps_head = nn.Sequential(
-                nn.LayerNorm(d_pair + 4 * d_aa),
-                nn.Linear(d_pair + 4 * d_aa, d_head), nn.SiLU(), nn.Dropout(p_drop),
-                nn.Linear(d_head, d_head), nn.SiLU(),
-                nn.Linear(d_head, 1))
-            # Scale DOWN (not zero) the last layer so ε starts small (~additive) while gradient still
-            # flows to the Pairformer/gate/embeddings. EXACT zero would block all upstream gradient
-            # (the last layer is the sole ε path -- no residual carries it), so never zero it.
-            nn.init.zeros_(self.eps_head[-1].bias)
-            if eps_init_scale != 1.0:
-                self.eps_head[-1].weight.data.mul_(eps_init_scale)
+        # per-pair feature φ([z_ij, aa embeds]) -> d_head; SUM-pooled over a variant's gated pairs
+        # (sum, not mean -> pooled magnitude grows with #pairs, needed because the residual scales
+        # with n_mut), then res_head -> n_bins residual-distogram logits.
+        self.pair_feat = nn.Sequential(
+            nn.LayerNorm(d_pair + 4 * d_aa),
+            nn.Linear(d_pair + 4 * d_aa, d_head), nn.SiLU(), nn.Dropout(p_drop),
+            nn.Linear(d_head, d_head), nn.SiLU())
+        # NO leading LayerNorm: it would normalise away the SUM-pool magnitude (= the k-scaling
+        # info that motivated sum-pool). Operate on the raw pooled sum so #pairs carries through.
+        self.res_head = nn.Sequential(
+            nn.Linear(d_head, d_head), nn.SiLU(),
+            nn.Linear(d_head, self.n_bins))
+        # Scale DOWN (not zero) the last layer so the residual starts small (~additive) while gradient
+        # still flows to the Pairformer/gate/embeddings. EXACT zero would block all upstream gradient
+        # (this layer is the sole residual path -- no skip carries it), so never zero the weight.
+        nn.init.zeros_(self.res_head[-1].bias)
+        if eps_init_scale != 1.0:
+            self.res_head[-1].weight.data.mul_(eps_init_scale)
         self.gate = (SoftGate(thresh0=gate_thresh, scale0=gate_scale, g_min=gate_g_min)
                      if use_gate else None)
-        # per-variant correction on the single-effect MULTISET moments [Σs, mean, std, max, min, n_mut]:
-        # a UNIVERSAL (structure-free) non-monotone reorder term (variants with equal Σs but different
-        # single-effect distribution shape get different corrections). Last layer scaled down -> starts ~0.
-        if self.moment_head:
-            self.moment_mlp = nn.Sequential(
-                nn.LayerNorm(6), nn.Linear(6, moment_hidden), nn.SiLU(),
-                nn.Linear(moment_hidden, 1))
-            nn.init.zeros_(self.moment_mlp[-1].bias)
-            self.moment_mlp[-1].weight.data.mul_(0.1)
 
-    # ---- additive backbone (feature extractor + single ΔΔG source) ----
-    def encode_single(self, b: dict, grad: bool = False, return_logits: bool = False):
+    # ---- additive backbone (feature extractor + single ΔΔG source), always FROZEN ----
+    def encode_single(self, b: dict, return_logits: bool = False):
         """b = collated single-graph batch (on device). -> (h [L,dim], s [L,20]) or, with
-        return_logits, (h, s, lg [L,20,n_bins]) where lg are the RAW nu15 distogram logits (the single
-        loss takes distribution-CE on these, so the single head keeps predicting the full ΔΔG
-        distribution rather than only the decoded mean).
-        grad=False (default): FROZEN path, detached -- no autograd through the EGNN (the standard
-          residual-head regime; also what forward()/the L2RW meta step use).
-        grad=True: keep autograd so BOTH the single loss AND the pairwise/composed loss can update
-          the EGNN backbone -- the double-track gradient reaches the single track via h (into
-          pair_reps) and via s (into the composition). torch.enable_grad() overrides an enclosing
-          no_grad, so callers must pass grad=True only inside a training step."""
-        with (torch.enable_grad() if grad else torch.no_grad()):
+        return_logits, (h, s, lg [L,20,n_bins]) where lg are the RAW single-head distogram logits.
+        Detached: no autograd reaches the EGNN, which is the residual-head regime the deployed
+        checkpoints were trained in."""
+        with torch.no_grad():
             h = self.egnn.encode(b)                                          # [L,dim]
             lg = self.egnn.head(h).view(-1, self.n_targets, self.n_bins)     # [L,20,n_bins]
-            if getattr(self.egnn, "lws", False):
-                lg = lg * self.egnn.lws_scale
             s = expected_ddg_from_logits(lg, centers=self.centers)           # [L,20] conditional mean
-        if not grad:
-            h, s, lg = h.detach(), s.detach(), lg.detach()
+        h, s, lg = h.detach(), s.detach(), lg.detach()
         return (h, s, lg) if return_logits else (h, s)
 
     # ---- Pairformer pair representation (trainable), 1 forward per complex ----
     def pair_reps(self, h: torch.Tensor, d: dict, aa_idx: torch.Tensor, side: torch.Tensor,
                   device) -> torch.Tensor:
         L = h.shape[0]
-        if not self.use_pair_rep:                            # ablation: ε = g(d)·MLP(aa embeds), no z_ij
-            return h.new_zeros(L, L, self.d_pair)            # (skips the whole Pairformer forward)
         onehot_aa = F.one_hot(aa_idx.clamp(0, N_AA_IN - 1), N_AA_IN).float()
         onehot_side = F.one_hot(side.clamp(0, 1), 2).float()
         s_feat = torch.cat([h, onehot_aa, onehot_side], dim=-1)          # [L, dim+23]
@@ -253,29 +227,7 @@ class PairformerEpi(nn.Module):
             pair, single = blk(pair, single, mask)                       # block: pair -> single
         return pair.squeeze(0)                                           # [L,L,dp]
 
-    # ---- pairwise epistasis residual ε (scalar), gated ----
-    def eps_for_pairs(self, z: torch.Tensor, wt: torch.Tensor, cb_pos: torch.Tensor,
-                      pi, pj, pai, paj) -> torch.Tensor:
-        if pi.numel() == 0:
-            return z.new_zeros(0)
-
-        def head(zc, wi, ai, wj, aj):
-            feat = torch.cat([zc, self.aa_emb(wi), self.aa_emb(ai),
-                              self.aa_emb(wj), self.aa_emb(aj)], dim=-1)
-            return self.eps_head(feat).squeeze(-1)                       # [P]
-
-        wt_i = wt[pi].clamp(0, C.N_AA - 1)
-        wt_j = wt[pj].clamp(0, C.N_AA - 1)
-        pai = pai.clamp(0, C.N_AA - 1)
-        paj = paj.clamp(0, C.N_AA - 1)
-        eps = 0.5 * (head(z[pi, pj], wt_i, pai, wt_j, paj)               # symmetrise (i,j)<->(j,i)
-                     + head(z[pj, pi], wt_j, paj, wt_i, pai))
-        if self.gate is not None and not self.gate_open:                # gate_open (curriculum) -> g=1
-            dca = (cb_pos[pi] - cb_pos[pj]).norm(dim=-1)                 # Cβ-Cβ distance
-            eps = self.gate(dca) * eps
-        return eps                                                       # [P]
-
-    # ---- pairwise FEATURE (distogram mode), symmetrised + gated -> [P, d_head] ----
+    # ---- pairwise FEATURE, symmetrised + distance-gated -> [P, d_head] ----
     def pair_feats(self, z: torch.Tensor, wt: torch.Tensor, cb_pos: torch.Tensor,
                    pi, pj, pai, paj) -> torch.Tensor:
         if pi.numel() == 0:
@@ -292,12 +244,12 @@ class PairformerEpi(nn.Module):
         paj = paj.clamp(0, C.N_AA - 1)
         f = 0.5 * (feat(z[pi, pj], wt_i, pai, wt_j, paj)                 # symmetrise (i,j)<->(j,i)
                    + feat(z[pj, pi], wt_j, paj, wt_i, pai))              # [P, d_head]
-        if self.gate is not None and not self.gate_open:
+        if self.gate is not None:
             dca = (cb_pos[pi] - cb_pos[pj]).norm(dim=-1)
             f = self.gate(dca).unsqueeze(-1) * f                         # gate scalar per pair × feature
         return f                                                        # [P, d_head]
 
-    # ---- residual DISTOGRAM logits per variant (distogram mode): SUM-pool gated pair feats -> res_head ----
+    # ---- residual DISTOGRAM logits per variant: SUM-pool gated pair feats -> res_head ----
     def residual_logits(self, s: torch.Tensor, z: torch.Tensor, wt: torch.Tensor,
                         cb_pos: torch.Tensor, combo: dict):
         """-> (res_logits [Q, n_bins], sum_s [Q]).  res_logits = res_head( Σ_pairs g(d)·φ(z_ij,aa) )
@@ -317,59 +269,21 @@ class PairformerEpi(nn.Module):
         res_logits = self.res_head(pooled)                                          # [Q, n_bins]
         return res_logits, sum_s
 
-    # ---- composed variant ΔΔG = Σ s + Σ gated ε (memory-safe: only queried pairs) ----
+    # ---- composed variant ΔΔG = Σ s + E[residual] (memory-safe: only queried pairs) ----
     def composed_ddg(self, s: torch.Tensor, z: torch.Tensor, wt: torch.Tensor,
-                     cb_pos: torch.Tensor, combo: dict, return_eps: bool = False):
-        """combo = build_combo_arrays output (offset 0, per-complex). -> [Q] variant ΔΔG.
-        return_eps=True also returns the raw per-pair gated ε [P] (for an ε-magnitude shrinkage penalty).
-        Default False keeps every existing caller (eval/OOF/forward) unchanged."""
-        if self.epi_output == "distogram":                                           # residual distogram
-            res_logits, sum_s = self.residual_logits(s, z, wt, cb_pos, combo)
-            e_res = (expected_ddg_from_logits(res_logits, centers=self.res_centers)
-                     if res_logits.numel() else sum_s.new_zeros(sum_s.shape[0]))
-            out = sum_s + e_res                                                       # [Q] scalar ΔΔG
-            return (out, res_logits) if return_eps else out
-        Q = int(combo["n_combo"])
-        if Q == 0:
-            return (s.new_zeros(0), s.new_zeros(0)) if return_eps else s.new_zeros(0)
-        s_val = s[combo["combo_single_node"], combo["combo_single_aa"]]              # [S]
-        sum_s = s.new_zeros(Q).index_add(0, combo["combo_single_gid"], s_val)        # [Q]
-        eps = self.eps_for_pairs(z, wt, cb_pos, combo["combo_pair_i"], combo["combo_pair_j"],
-                                 combo["combo_pair_ai"], combo["combo_pair_aj"])     # [P]
-        if eps.numel():
-            sum_eps = s.new_zeros(Q).index_add(0, combo["combo_pair_gid"], eps)      # [Q]
-        else:
-            sum_eps = s.new_zeros(Q)
-        out = sum_s + sum_eps                                                        # [Q]
-        if self.moment_head:                                                         # universal moment reorder
-            gid = combo["combo_single_gid"]
-            cnt = s.new_zeros(Q).index_add(0, gid, torch.ones_like(s_val))
-            cc = cnt.clamp_min(1.0)
-            mean = sum_s / cc
-            ss2 = s.new_zeros(Q).index_add(0, gid, s_val * s_val)
-            std = (ss2 / cc - mean * mean).clamp_min(0).sqrt()
-            mx = s.new_full((Q,), -1e4).scatter_reduce(0, gid, s_val, reduce="amax", include_self=True)
-            mn = s.new_full((Q,), 1e4).scatter_reduce(0, gid, s_val, reduce="amin", include_self=True)
-            feats = torch.stack([sum_s, mean, std, mx, mn, cnt], dim=-1)             # [Q,6]
-            out = out + self.moment_mlp(feats).squeeze(-1)
-        return (out, eps) if return_eps else out
-
-    def forward(self, bundle):
-        """For torch.func.functional_call in the L2RW meta step. bundle = (b, d, cb, combo, device);
-        returns composed variant ΔΔG [Q]. s/h come from the frozen EGNN (no grad); the Pairformer ε
-        path carries gradient w.r.t. the (virtually-updated) trainable params."""
-        b, d, cb, combo, device = bundle
-        h, s = self.encode_single(b)
-        z = self.pair_reps(h, d, b["aa_idx"], b["side"], device)
-        if self.epi_output == "distogram":                        # (res_logits [Q,n_bins], sum_s [Q])
-            return self.residual_logits(s, z, b["aa_idx"], cb, combo)
-        return self.composed_ddg(s, z, b["aa_idx"], cb, combo)    # [Q] scalar
+                     cb_pos: torch.Tensor, combo: dict) -> torch.Tensor:
+        """combo = build_combo_arrays output (offset 0, per-complex). -> [Q] variant ΔΔG."""
+        res_logits, sum_s = self.residual_logits(s, z, wt, cb_pos, combo)
+        e_res = (expected_ddg_from_logits(res_logits, centers=self.res_centers)
+                 if res_logits.numel() else sum_s.new_zeros(sum_s.shape[0]))
+        return sum_s + e_res                                                         # [Q] scalar ΔΔG
 
     def kwargs(self) -> dict:
         return {"egnn_kwargs": dict(self.egnn_kwargs), "centers": list(self.centers),
                 "n_bins": self.n_bins, "d_single": self.d_single, "d_pair": self.d_pair,
                 "n_block": self.n_block, "n_head_attention": self.n_head_attention,
-                "n_head_tri_attention": self.n_head_tri_attention, "relpos_k": self.relpos_k,
+                "n_head_tri_attention": self.n_head_tri_attention, "p_drop": self.p_drop,
+                "relpos_k": self.relpos_k,
                 "rbf_k": self.rbf_k, "rbf_max": self.rbf_max, "opm_hidden": self.opm_hidden,
                 "single_to_pair": self.single_to_pair, "d_head": self.d_head, "d_aa": self.d_aa,
                 "use_gate": self.use_gate, "gate_thresh": self.gate_thresh,

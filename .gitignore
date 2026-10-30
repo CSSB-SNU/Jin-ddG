@@ -1,16 +1,13 @@
 # ---------------------------------------------------------------------------
-# What this repo tracks: the SHIPPED PACKAGE and nothing else -- jinddg/ (config, dataset, the
-# two models, the two trainers, the evaluators, the team-gm submodule), configs/*.yaml, pixi.toml
-# + pixi.lock, run.slurm, ckpt/MANIFEST.json and README.md. Everything else in this working
-# tree is a generated artifact, a machine-local cache, a benchmark driver or one-off scratch, and
-# each exclusion below says why.
+# What this repo tracks: the shipped package and nothing else -- jinddg/ (config, dataset, the
+# two models, the two trainers, the evaluators, the team-gm submodule), configs/*.yaml,
+# pixi.toml + pixi.lock, run.slurm, score.py, ckpt/MANIFEST.json and README.md.
 #
-# Rule of thumb: if a training run or a cache builder can rebuild it, it is not tracked. Weights
-# and figures are NOT recoverable from this repo: every pre-ctx6 generation was deleted outright
-# on 2026-08-28, with no tarball and no fallback.
+# Rule of thumb: if a training run, a cache builder or a download can rebuild it, it is not
+# tracked.
 # ---------------------------------------------------------------------------
 
-# pixi environment (9.9G, reproducible from pixi.toml + pixi.lock)
+# pixi environment (reproducible from pixi.toml + pixi.lock)
 .pixi/
 
 # Python caches
@@ -20,22 +17,21 @@ __pycache__/
 .ipynb_checkpoints/
 
 # Generated trees.
-#   cache/   = graphs, dms_labels, splits, if_logits, prediction dumps
-#   /cache   = the machine-specific symlink to the real cache dir on /public_data02
-#              (the `cache/` pattern alone does not match the symlink itself)
+#   cache/   = graphs, DMS labels, splits, IF logits, prediction dumps
+#   /cache   = the machine-specific symlink to the real cache dir (the `cache/` pattern alone
+#              does not match the symlink itself)
 #   runs/    = training run dirs (checkpoints, train.log, config.json, history.json)
-#   figures/ = every rendered result; the live generation is figures/agseq40_wcontext
+#   figures/ = rendered results
 cache/
 /cache
 runs/
-# ckpt/ = a COPY of the default model (analysis/export_default_ckpts.py), 623 MB. It IS meant to
-# be published; HOW is undecided (release asset / LFS / direct commit), so the weights stay out of
-# the index for now -- one accidental `git add -A` would put them in history for good. The manifest
-# is 3 KB of provenance and is tracked. Note `ckpt/*`, not `ckpt/`: git cannot re-include a file
-# whose parent DIRECTORY is excluded.
+figures/
+
+# ckpt/ = the released weights (~600 MB), published as a release asset rather than committed.
+# The manifest is 8 KB of provenance and IS tracked. Note `ckpt/*`, not `ckpt/`: git cannot
+# re-include a file whose parent DIRECTORY is excluded.
 ckpt/*
 !ckpt/MANIFEST.json
-figures/
 
 # Large binaries and per-run artifacts, wherever they appear.
 *.pt
@@ -48,82 +44,41 @@ figures/
 *.csv
 *.pdb
 *.png
+*.xlsx
 /*.pdf
 
 # editor / OS
 .vscode/
 .idea/
 .DS_Store
+.claude/
 
-# Proteinbase dataset dump (regenerable; large CSV + extracted tables)
-data_proteinbase/
-
-# work/ = every non-source working tree, consolidated 2026-08-28 out of the
-# root (.tmp_pdf/.tmp_fig/.tmp_scratch/scratch_pres/tmp). NOT disposable:
-#   manuscript/  = paper drafts (Discussion_KO_*.md, Introduction_EN_*.md)
-#   backups/     = CLAUDE.md / Methods / Results snapshots
-#   scratch/     = one-off .py, several of which still produce figures
-#   tmp/         = working dirs read back by analysis/plot_generation_violin.py
-#                  and the pdl1 dockq/tmscore scripts
-work/
-
-# One-off analysis code and launchers. These directories hold hundreds of
-# scratch_*.py / plot_*.py / sbatch_*.sh files with no stable interface; a
-# handful were tracked before this rule existed and stay tracked (git ignores
-# nothing that is already in the index), which is why `git status` still reports
-# changes under them. Do not add new ones without a reason.
+# Working trees that are not part of the package: one-off analysis code, launchers, manuscript
+# drafts, benchmark drivers and their heavy data, vendored figure fonts, and deliverables handed
+# to collaborators.
 analysis/
 docs/
 scripts/
-
-# NOTE (user 2026-08-28): docs/results/figs/_mk_*.py -- the manuscript figure
-# builders -- stay UNTRACKED on purpose, but they must survive any disk cleanup:
-# the multi-mutation head can be re-predicted and its panels rebuilt only from
-# those scripts. Same for the multi-mut analysis they call
-# (analysis/multi_epi_ens_ef.py, analysis/dockq_vs_ddg_accuracy.py).
-
-# bench/ -- track the drivers (*.py, README) only; ignore the heavy trees.
-#   repos/    = external model clones (CATH-ddG, USP-ddG, RDE-PPI, ...), 145G
-#   pred/     = FoldX computation caches, 27G
-#   per_model/, per_model_ctx6/ = per-arm prediction CSVs (per_model_ctx6 is 174
-#               symlinks INTO per_model -- neither may be deleted independently)
-#   weights/, skempi/, inputs/, leakage/, summary/, predictions.csv = regenerable
+work/
 /bench/
-# bench_v2 is a SYMLINK to figures/agseq40_wcontext/bench_v2, so it needs a
-# pattern without a trailing slash -- `/bench_v2/` does not match a symlink.
 /bench_v2
-
-# assets/ = vendored figure fonts (Arial/Arimo) used by bench/figstyle.py.
-# Figure-side, not model code -- kept on disk, out of the commit (user 2026-08-28).
 assets/
-
-# Claude Code project settings (tooling config, not model code)
-.claude/
-
-# iu/ = ESMFold2 antibody export tarballs copied from cssb-master3 (13G)
+data_proteinbase/
 /iu/
-
-# team-ab/ = PD-L1 de-novo design deliverables handed to the wet-lab team
-# (per-design outputs, figures and pymol sessions; no source).
 /team-ab/
-# team-gm/ is a tracked SUBMODULE, not ignorable: jinddg/model/_teamgm_import.py loads the
-# Pairformer blocks the multi-mutation head is built from. See .gitmodules.
 .scratch/
 .quarantine/
 
-# jinddg/data/ -- the cache BUILDERS (FoldX/DMS/SKEMPI -> graphs, labels, IF logits, CV splits).
-# Excluded from the shipped package on 2026-08-31: jinddg/dataset.py now trains and infers on its
-# own (it inlines the FoldX ΔΔG reader and runs ProteinMPNN itself when data.if_autobuild is on),
-# so nothing in the package imports this directory -- verified by running training and inference
-# with it moved off disk. It stays here for reproducing the paper's caches from raw input.
+# jinddg/data/ = the cache builders (FoldX/DMS -> graphs, labels, IF logits, CV splits). Not part
+# of this release; see the Training section of README.md. Nothing in the shipped package imports
+# it, and score.py featurises a PDB file on its own.
 jinddg/data/
 
-# configs/local.yaml = THIS machine's data roots (FoldX tree, cache dir, SKEMPI csv). Gitignored
-# because the shipped package must carry no absolute path: a recipient's roots are not ours, and a
-# baked-in default fails as a missing file mid-run instead of at import.
+# configs/local.yaml = this machine's data roots. Gitignored because the shipped package must
+# carry no absolute path: a recipient's roots are not ours, and a baked-in default fails as a
+# missing file mid-run instead of at import.
 configs/local.yaml
 
-# CLAUDE.md = the working notebook for this machine's agent sessions (standing decisions, retired
-# generations, cluster topology, absolute paths). Untracked on 2026-09-03: it is operator state,
-# not part of the shipped package, and it churns on every session. README.md is the shipped doc.
+# CLAUDE.md = the working notebook for this checkout's agent sessions. Operator state, not part
+# of the shipped package; README.md is the shipped doc.
 CLAUDE.md

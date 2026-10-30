@@ -235,66 +235,24 @@ def attach_if(d: dict, cid: str, dms: bool, required: bool = False,
     return d
 
 
-_SAT_REG: dict | None = None            # lazily-loaded FoldX saturation ΔΔG map (reg targets)
-
-
-def _load_foldx_ddg() -> dict:
-    """{cid: {(chain,label_seq): {aa_idx: ddG}}} read straight from the FoldX saturation TSV.
-
-    Non-standard target residues (X) are skipped -- they have no column on the 20-wide mutation
-    axis. The alanine-only table it used to fall back to is gone: it was a strict subset of the
-    saturation scan, and nothing has trained on alanine-only since the mutation axis went to 20.
-
-    Inlined from jinddg/data/prepare_graphs.py on 2026-08-31 -- 25 lines of TSV parsing that were
-    dataset.py's last dependency on the cache builders, which the deployed package excludes."""
-    import pandas as pd
-    df = pd.read_csv(C.DDG_SAT_TSV, sep="\t",
-                     usecols=["complex_id", "chain", "label_seq", "mut_aa", "ddG"])
-    df["ddG"] = pd.to_numeric(df["ddG"], errors="coerce")
-    df = df.dropna(subset=["ddG"])
-    out: dict = {}
-    for cid, chain, ls, mt, ddg in zip(df["complex_id"], df["chain"], df["label_seq"],
-                                       df["mut_aa"], df["ddG"]):
-        aa_i = C.aa_to_idx(str(mt))
-        if aa_i >= C.N_TARGETS:                  # X / non-standard target -> no column for it
-            continue
-        out.setdefault(str(cid), {}).setdefault((str(chain), int(ls)), {})[aa_i] = float(ddg)
-    return out
-
-
-def _sat_reg_map() -> dict:
-    """The FoldX ΔΔG map, loaded once. Continuous regression targets aligned to GRAPH_CACHE nodes."""
-    global _SAT_REG
-    if _SAT_REG is None:
-        _SAT_REG = _load_foldx_ddg()
-    return _SAT_REG
-
-
 class GraphDataset(Dataset):
     def __init__(self, cids: list[str], cache_dir: Path = C.GRAPH_CACHE,
-                 source_map: "dict | None" = None,
-                 source: str = "foldx",
-                 reg_target: bool = False, with_mpnn: bool = False,
+                 with_mpnn: bool = False,
                  with_if: bool = False, if_unbound: bool = False,
                  cache_map: "dict | None" = None):
         # cache_map (cid -> graph dir) overrides the single cache_dir, so a UNION of graph
-        # sources (e.g. SAbDab graphs_reg + general_protein graphs_reg) can be loaded; cids are
-        # disjoint. source_map (cid -> "foldx"/"gp"/"dms"/"skempi") routes the PER-CID cache for
-        # the union, and the IF-logit path reads it to decide whether a cid's logits come from
-        # the DMS cache.
+        # sources (SAbDab graphs_reg + general_protein graphs_reg, i.e. label_source=foldx+gp)
+        # can be loaded; cids are disjoint. Every cid here is a TRAIN graph, so its IF logits
+        # always come from the non-DMS cache.
         if cache_map is not None:
             self.paths = [cache_map[c] / f"{c}.pt" for c in cids
                           if (cache_map[c] / f"{c}.pt").exists()]
         else:
             self.paths = [cache_dir / f"{c}.pt" for c in cids]
             self.paths = [p for p in self.paths if p.exists()]
-        self._mixing = False              # retained: callers still set it; no alt label cache exists
-        self.source_map = source_map
-        self.with_mpnn = with_mpnn      # ProteinMPNN-encoder backbone: attach full-complex struct
+        self.with_mpnn = with_mpnn      # full-complex struct (the epsilon head asks for it)
         self.with_if = with_if          # ProteinMPNN inverse-folding log-prob node feature
         self.if_unbound = if_unbound    # also attach chain-alone (unbound) log-probs
-        self.source = source            # "foldx" | "skempi" -> which ESM node cache
-        self.reg_target = reg_target    # regression: replace class y with continuous ΔΔG
 
     def __len__(self) -> int:
         return len(self.paths)
@@ -302,31 +260,12 @@ class GraphDataset(Dataset):
     def set_epoch(self, e: int) -> None:
         self.epoch = int(e)
 
-
     def __getitem__(self, i: int) -> dict:
-        path = self.paths[i]
-        d = torch.load(path, map_location="cpu", weights_only=False)
-        if self.reg_target:             # swap class y -> continuous FoldX ΔΔG (same mask/nodes)
-            n, T = int(d["num_nodes"]), C.N_TARGETS
-            yc = torch.zeros((n, T), dtype=torch.float32)
-            m = d["mask"].clone().float()
-            sc = _sat_reg_map().get(d["cid"], {})
-            for r in range(n):
-                per = sc.get((d["node_chain"][r], int(d["node_label_seq"][r])), {})
-                for aa in range(T):
-                    if d["mask"][r, aa] > 0:
-                        if aa in per:
-                            yc[r, aa] = per[aa]
-                        else:
-                            m[r, aa] = 0.0        # measured class entry but no raw ddG -> mask
-            d = dict(d); d["y"] = yc; d["mask"] = m
+        d = torch.load(self.paths[i], map_location="cpu", weights_only=False)
         if self.with_mpnn:
             attach_mpnn(d, d["cid"], dms=False, required=True)
         if self.with_if:
-            src = (self.source_map.get(d["cid"], self.source)
-                   if self.source_map else self.source)
-            attach_if(d, d["cid"], dms=(src == "dms"), required=True,
-                      want_unbound=self.if_unbound)
+            attach_if(d, d["cid"], dms=False, required=True, want_unbound=self.if_unbound)
         return d
 
 
@@ -424,61 +363,40 @@ def to_device(batch: dict, device) -> dict:
     return out
 
 
-def mode_mask(mask: torch.Tensor, mode: str = "all") -> torch.Tensor:
-    """Restrict the per-(residue, target-AA) mask [.,20] to the active mutation mode.
-    'ala' keeps only the alanine column (AA_TO_IDX['A']==0); 'all' keeps everything.
-    A 1-D mask (legacy [N]) is returned unchanged."""
-    if mode == "ala" and mask.dim() == 2:
-        out = torch.zeros_like(mask)
-        a = C.AA_TO_IDX["A"]
-        out[:, a] = mask[:, a]
-        return out
-    return mask
-
-
 def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
-                        mode: str = "all", n_targets: int = C.N_TARGETS,
-                        verbose: bool = True,
-                        with_mpnn: bool = False, with_if: bool = False, if_unbound: bool = False,
-                        source: str = "dms", reg: bool = False) -> list[dict]:
+                        n_targets: int = C.N_TARGETS, verbose: bool = True,
+                        with_if: bool = False, if_unbound: bool = False) -> list[dict]:
     """Build DMS-validation graph items whose y/mask carry the DMS-derived labels (so the
-    meta-learner can compute a DMS *loss*, not just metrics). reg=True writes y = continuous
-    ΔΔG (float) from each label's 'ddg' field (labels without 'ddg' are skipped); otherwise
-    y = the integer dms_class.
+    L2RW meta-learner can compute a DMS *loss*, not just metrics). y is the CONTINUOUS
+    measured ΔΔG; labels without a 'ddg' field are skipped.
 
-    DMS labels live in `dms_labels.json` (load_dms_labels -> by_cid), NOT in the
+    DMS labels live in `dms_labels_reg.json` (load_dms_labels -> by_cid), NOT in the
     graph tensors. For each complex we load the same graph eval_dms uses
-    (`C.dms_graph_path`), zero out y/mask, then scatter dms_class at (node_idx, aa_idx)
-    for every label. mode='ala' keeps only alanine (mt_aa=='A') labels, matching
-    eval_dms. Labels whose node_idx/aa_idx fall outside the loaded graph are skipped
-    and counted -- a non-zero out-of-range count signals a graph<->label mismatch
-    (e.g. `cache/dms_graphs/` missing so dms_graph_path fell back to the interface
-    graph)."""
+    (`C.dms_graph_path`), zero out y/mask, then scatter the measured ΔΔG at
+    (node_idx, aa_idx) for every label. Labels whose node_idx/aa_idx fall outside the
+    loaded graph are skipped and counted -- a non-zero out-of-range count signals a
+    graph<->label mismatch (e.g. `cache/dms_graphs/` missing so dms_graph_path fell back
+    to the interface graph)."""
     items: list[dict] = []
     n_used_labels = n_oob = n_complex = 0
-    skempi = (source == "skempi")
     for cid in val_cids:
         labs = by_cid.get(cid)
         if not labs:
             continue
-        gp = C.skempi_graph_path(cid) if skempi else C.dms_graph_path(cid)
-        d = torch.load(gp, map_location="cpu", weights_only=False)
+        d = torch.load(C.dms_graph_path(cid), map_location="cpu", weights_only=False)
         n = int(d["num_nodes"])
-        y_dms = torch.zeros((n, n_targets), dtype=torch.float32 if reg else torch.long)
+        y_dms = torch.zeros((n, n_targets), dtype=torch.float32)
         mask_dms = torch.zeros((n, n_targets), dtype=torch.float32)
         used = 0
         for e in labs:
-            mt = e.get("mt_aa", "A")
-            if mode == "ala" and mt != "A":
-                continue
-            if reg and e.get("ddg") is None:     # regression needs a continuous target
+            if e.get("ddg") is None:             # the continuous target is the supervision
                 continue
             node = int(e["node_idx"])
-            aa = int(e.get("aa_idx", C.AA_TO_IDX.get(mt, 0)))
+            aa = int(e.get("aa_idx", C.AA_TO_IDX.get(e.get("mt_aa", "A"), 0)))
             if not (0 <= node < n and 0 <= aa < n_targets):
                 n_oob += 1
                 continue
-            y_dms[node, aa] = float(e["ddg"]) if reg else int(e["dms_class"])
+            y_dms[node, aa] = float(e["ddg"])
             mask_dms[node, aa] = 1.0
             used += 1
         if used == 0:
@@ -486,37 +404,16 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
         item = dict(d)                 # shallow copy; replace supervision only
         item["y"] = y_dms
         item["mask"] = mask_dms
-        if with_mpnn:                  # full-complex struct (the eps head still asks for it)
-            attach_mpnn(item, cid, dms=not skempi, required=True)
         if with_if:                    # IF log-probs needed by EGNN(use_if)
-            attach_if(item, cid, dms=not skempi, required=True, want_unbound=if_unbound)
+            attach_if(item, cid, dms=True, required=True, want_unbound=if_unbound)
         items.append(item)
         n_used_labels += used
         n_complex += 1
     if verbose:
-        print(f"[metalearn] DMS val: {n_complex} complexes, {n_used_labels} labels"
-              f" (mode={mode}); out-of-range labels skipped: {n_oob}", flush=True)
+        print(f"[metalearn] DMS val: {n_complex} complexes, {n_used_labels} labels; "
+              f"out-of-range labels skipped: {n_oob}", flush=True)
         if n_oob:
             print("[metalearn] WARNING: out-of-range DMS labels -> likely a "
                   "graph<->label mismatch (cache/dms_graphs/ missing?). Verify "
                   "before trusting DMS-val.", flush=True)
     return items
-
-
-def class_counts(cids: list[str], n_classes: int = C.N_CLASSES,
-                 cache_dir: Path = C.GRAPH_CACHE, mode: str = "all",
-                 cache_map: "dict | None" = None) -> list[int]:
-    """Count labels per class over the active-mode masked grid (for focal-loss alpha).
-    cache_map (cid -> graph dir) routes per-cid for a UNION train set (label_source=foldx+gp);
-    None -> every cid loads from the single cache_dir."""
-    counts = [0] * n_classes
-    for c in cids:
-        p = (cache_map.get(c, cache_dir) if cache_map else cache_dir) / f"{c}.pt"
-        if not p.exists():
-            continue
-        d = torch.load(p, map_location="cpu", weights_only=False)
-        m = mode_mask(d["mask"], mode).bool()
-        for cls in d["y"][m].tolist():
-            if 0 <= cls < n_classes:
-                counts[cls] += 1
-    return counts

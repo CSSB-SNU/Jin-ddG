@@ -3,50 +3,33 @@
 # Values are the ones the SHIPPED model was trained with (read out of its own
 # config.json), NOT a template. config.py declares the field names and types; this
 # file is the only place their values live. Override per run with --set data.<field>=<value>.
+#
+# TRAIN graphs are always the SAbDab FoldX saturation set, val/eval is always DMS, the mutation
+# axis is always all 20 amino acids, and the head always predicts a ΔΔG DISTRIBUTION over
+# data.bin_scheme's bins. None of those four is a knob.
 
 # When a complex has no cached ProteinMPNN IF logits, run ProteinMPNN at load time and write
-# the cache (dataset.compute_if_logits), instead of failing. OFF here because on this machine a
-# missing cache means something is wrong and should be loud; a deployed user who has structures
-# but no precomputed features turns it on. Needs a ProteinMPNN clone -- see config.MPNN_REPO.
+# the cache (dataset.compute_if_logits), instead of failing. OFF here because on the machine the
+# model was trained on a missing cache means something is wrong and should be loud; a deployed
+# user who has structures but no precomputed features turns it on. Needs a ProteinMPNN clone --
+# see config.MPNN_REPO.
 if_autobuild: false
 
-# {"ala","all"} -- which AA columns to use
-# allowed: ala | all
-mutation_mode: all
-
-# which graphs/labels to TRAIN on; val/eval is always DMS.
-# "foldx" = the SAbDab FoldX pseudo-label set (the shipped
-# recipe). "dms" / "dms+skempi" = fine-tune on real ΔΔG
-# inside a CV fold (the ablation arms). "skempi" = SKEMPI v2.
-# allowed: dms | dms+skempi | foldx | skempi
-train_source: foldx
-
-# target encoding. Only the distogram head remains: predict a
-# ΔΔG DISTRIBUTION over n_classes bins on [dist_lo, dist_hi]
-# (needs train.loss=distribution_ce). The ord3 3-class and
-# reg Huber lineages were removed 2026-08-31.
-# allowed: distribution
-label_mode: distribution
-
-# distribution mode: lower edge of the ΔΔG bin range (kcal/mol)
+# lower edge of the ΔΔG range the head covers (kcal/mol). A named bin_scheme carries its own
+# edges, so this bounds the range those edges were designed for rather than cutting the data.
 dist_lo: -4.0
 
-# distribution mode: upper edge of the ΔΔG bin range (kcal/mol)
+# upper edge of that range
 dist_hi: 8.0
 
-# bin layout: "uniform" (n_classes equal bins on [dist_lo,
-# dist_hi]) or an equal-FREQUENCY scheme (DIST_BIN_SCHEMES;
-# 0 is a hard edge and the stabilising bins are wide, for
-# class balance). n_classes must match the scheme's bin
-# count: g15 and nu15 -> 15.
-# allowed: g15 | nu15 | uniform
-bin_scheme: g15
+# bin layout for the distogram head (the `bins` table in model.yaml). model.n_classes must match
+# the scheme's bin count: ddg15 -> 15.
+# allowed: ddg15
+bin_scheme: ddg15
 
 # which continuous-ΔΔG cache supplies the TRAIN labels.
-# "foldx" = cache/graphs_reg (SAbDab FoldX saturation, the
-# shipped recipe). "foldx+gp" = that UNION general_protein,
-# used only for the warm-start pretrain. The multi-teacher
-# label mixes were removed 2026-08-31.
+# "foldx" = cache/graphs_reg (SAbDab FoldX saturation, the fine-tune stage and the shipped
+# recipe). "foldx+gp" = that UNION general_protein, used only for the warm-start pretrain.
 # allowed: foldx | foldx+gp
 label_source: foldx
 
@@ -72,4 +55,3 @@ dms:
   epistasis_ab_order: [ABC110_Avelumab, ABC102_Pertuzumab, ABC111_Ipilimumab, ABC101_Trastuzumab, ABC117_Pembrolizumab,
     ABC149_anti-HIV-gp41, ABC108_Adalimumab, ABC130_Bamlanivimab]
   exclude_cids: [3h3b_dD_B, 4f9l_dD_A, 4yjz_lL_E, 9mgb_Ee_O]
-

@@ -1,174 +1,150 @@
 {
-  "generation": "runs/ctx6_nogipr_leakfree",
+  "description": "Jin-ddG released weights. Verify a download with sha256sum against the entries below.",
+  "bin_scheme": "ddg15",
   "single_mut": {
-    "read_out": "mean over the 4 members, one fixed epoch each",
+    "read_out": "mean of the predicted distributions over all 4 members x 5 folds, one fixed epoch per member",
     "epochs": {
-      "default_nu15": 5,
+      "d128L4": 5,
       "d128L12": 1,
       "d256L12": 1,
       "d384L12": 1
     },
     "members": {
-      "default_nu15": {
+      "d128L4": {
         "fold0": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_default_nu15_cv_f0_20260904_161714/ep5.pt",
-          "sha256": "16e2c90579e01b075e8990b78490bf835a6b51b469a2682ff1bf96f8a0f55c14",
-          "bytes": 1858135,
+          "sha256": "bbed66c4baf96dcbc6d8d299e757685014e384cc4c3e66f8155d8c9c92275b8e",
+          "bytes": 1857019,
           "epoch": 5
         },
         "fold1": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_default_nu15_cv_f1_20260904_161714/ep5.pt",
-          "sha256": "bf7b701f73c3f603899a3e9550a4eb96f6b46c83e62584b73206aed7b7e75b47",
-          "bytes": 1858135,
+          "sha256": "5e8136a26b4fa74a839471dcb0ffb948dc829c119809b3997b6e8b9b96d98afd",
+          "bytes": 1857019,
           "epoch": 5
         },
         "fold2": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_default_nu15_cv_f2_20260904_161714/ep5.pt",
-          "sha256": "faf87fae8e11f458a79f2d1346aec215fb05df05512e30f9c77e709f39df614b",
-          "bytes": 1858135,
+          "sha256": "6561550d0851f802981c1923fcff43ab6e6415fa0af359dc89303fe6f5477995",
+          "bytes": 1857019,
           "epoch": 5
         },
         "fold3": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_default_nu15_cv_f3_20260904_161714/ep5.pt",
-          "sha256": "04a05b255cfaa43c7ef5956845c68b9a28572e80b6536b294acd59694e0363d9",
-          "bytes": 1858135,
+          "sha256": "c94ccc251cbf4593d2cb730081c74f41b91553fe9ebebc00eca4d959a2d89ced",
+          "bytes": 1857019,
           "epoch": 5
         },
         "fold4": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_default_nu15_cv_f4_20260904_161714/ep5.pt",
-          "sha256": "631f26749f3158f954688268a77f2f741de6c8b63441b8e56b5c1a94283b58f4",
-          "bytes": 1858135,
+          "sha256": "16598c75164c33dfe422e9560b902d6e98998093f186166dbe33c2b8dfafc1d8",
+          "bytes": 1857019,
           "epoch": 5
         }
       },
       "d128L12": {
         "fold0": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d128L12_cv_f0_20260905_111333/ep1.pt",
-          "sha256": "64e4c891976ee21463d3e76c21e6b2c2cc4389bf78765e5484748306a18ec1df",
-          "bytes": 5051487,
+          "sha256": "b857c5bb3f10ad0c2627b8ebb9ead072844f6984a815100d22fe40bb45d2f7e0",
+          "bytes": 5049667,
           "epoch": 1
         },
         "fold1": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d128L12_cv_f1_20260905_111333/ep1.pt",
-          "sha256": "3b4ec3b2f62ae21262231c316901b2d707484bfb3ee700b31f32ab4c426689eb",
-          "bytes": 5051487,
+          "sha256": "919cc7df8bd5b5e6b10b97c4404aa6d22f00041d2cf083e59652ff8a1734cb84",
+          "bytes": 5049667,
           "epoch": 1
         },
         "fold2": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d128L12_cv_f2_20260905_111333/ep1.pt",
-          "sha256": "b26069519083868b7ae2e766802e6a568db10f2c9e88f44352a6b045aec3bab1",
-          "bytes": 5051487,
+          "sha256": "5c62a00d6baf8c5787547c7acb6a0b491e4d40ed494fa6ae61ea53b641f8d3b1",
+          "bytes": 5049667,
           "epoch": 1
         },
         "fold3": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d128L12_cv_f3_20260905_111333/ep1.pt",
-          "sha256": "ec4a63ee8f7591d1a45a01f4a27ea53cfdffe97c7249a94fe935e05101ceb4f6",
-          "bytes": 5051487,
+          "sha256": "9ebc5bcdc44060d72c9825511931479185244f532c8b89b6302785660fa928a3",
+          "bytes": 5049667,
           "epoch": 1
         },
         "fold4": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d128L12_cv_f4_20260905_111333/ep1.pt",
-          "sha256": "1f1d38fce9e62b4a5b0450dd276c1453f7927d8d9d1280b17f0951a2435e9bb7",
-          "bytes": 5051487,
+          "sha256": "32ebd4e60aa95c2050551aea7b1a16985bb3af956c1f94a41c20346f4731469c",
+          "bytes": 5049667,
           "epoch": 1
         }
       },
       "d256L12": {
         "fold0": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d256L12_cv_f0_20260905_111334/ep1.pt",
-          "sha256": "0ffb121425fb827ea0efeff1fde1370dc8e9c1f574eb90bb9d049c786a72f792",
-          "bytes": 19636127,
+          "sha256": "f310070562f739971cf162200fcafbc32b0828d5f3c6e780776f26cd50baa800",
+          "bytes": 19634307,
           "epoch": 1
         },
         "fold1": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d256L12_cv_f1_20260905_111333/ep1.pt",
-          "sha256": "998c9cdb1bf1fdf9822f16fe9e53fa7d857564244d963273d36d8d7e1c2f81c3",
-          "bytes": 19636127,
+          "sha256": "6361e346e15dd7adfd508d8a96583c9cf52dbe5a942a04330276a184afe4d508",
+          "bytes": 19634307,
           "epoch": 1
         },
         "fold2": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d256L12_cv_f2_20260905_111333/ep1.pt",
-          "sha256": "08af17fbfbc4e6352d73d989ca023e1df0043507e6812f3be5d08bbc39d6e1e5",
-          "bytes": 19636127,
+          "sha256": "e6cd0fc38d1d1d1b2c7583a4cd898f6821e5c79d739d3f6ee3eaacc288b90d07",
+          "bytes": 19634307,
           "epoch": 1
         },
         "fold3": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d256L12_cv_f3_20260905_111334/ep1.pt",
-          "sha256": "94af2849005161a02e9e5be92bf605eac620174f086d065081a41989f75464b7",
-          "bytes": 19636127,
+          "sha256": "547dec869d94b268139eea6650a1cce26ed8b9d11f612a1bee1e5bb18428618a",
+          "bytes": 19634307,
           "epoch": 1
         },
         "fold4": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d256L12_cv_f4_20260905_111333/ep1.pt",
-          "sha256": "508abc185a7b54a0ecacf2e515d802f4f98ae24aa675f55c8b9ed97e21da0919",
-          "bytes": 19636127,
+          "sha256": "da6ee6766239e52a6c297f6771801f0a6d573512083c1d0a15e57b85a9f4bcdf",
+          "bytes": 19634307,
           "epoch": 1
         }
       },
       "d384L12": {
         "fold0": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d384L12_cv_f0_20260905_111334/ep1.pt",
-          "sha256": "ab06f562a3eda905205bcaaccd7fb812da504656147bc6de9939d6bb387e8dbc",
-          "bytes": 43788703,
+          "sha256": "d84176cbe5afc19f949d76cc9233944f576a6e0a8bbfcd325640218056c7785f",
+          "bytes": 43786883,
           "epoch": 1
         },
         "fold1": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d384L12_cv_f1_20260905_111333/ep1.pt",
-          "sha256": "ddbc33405071ad539ee78cd55adfeae81cc6efeb6c3d8aaa53dcb2810396a3f0",
-          "bytes": 43788703,
+          "sha256": "618ec3bc002885aaebdd96fd17b212fdbe5fc872aec8bda85bfb1b88e5853857",
+          "bytes": 43786883,
           "epoch": 1
         },
         "fold2": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d384L12_cv_f2_20260905_111333/ep1.pt",
-          "sha256": "6f278918cc5a7b7a3f8b8025e0183f6ce7a816863000c0780d747842452bf792",
-          "bytes": 43788703,
+          "sha256": "073e848039323910a906ada043131569ee2269e606961baedc2e98c654fcdedb",
+          "bytes": 43786883,
           "epoch": 1
         },
         "fold3": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d384L12_cv_f3_20260905_111333/ep1.pt",
-          "sha256": "bcf03c12b18f3d863cc7cb66b4fcf747bb63058d49209386b8cb487c7f2b66d6",
-          "bytes": 43788703,
+          "sha256": "606baebfb365d07e4613d93d7b0b9e5a453ead275ba9f9806635aff847a40eac",
+          "bytes": 43786883,
           "epoch": 1
         },
         "fold4": {
-          "src": "runs/ctx6_nogipr_leakfree/l2rwsr_d384L12_cv_f4_20260905_111333/ep1.pt",
-          "sha256": "c572134735741939c32c090d8021bf45a73f8944b62ee738ca41d23785040d08",
-          "bytes": 43788703,
+          "sha256": "f5e1aacc4888dc8942951efff5cb887e39bf2309fc78643c469f97461b0a657b",
+          "bytes": 43786883,
           "epoch": 1
         }
       }
     }
   },
   "multi_mut": {
-    "read_out": "epsilon head on the default member ONLY; composed with that member's singles, not with the ensemble",
+    "read_out": "epsilon (epistasis) head. A variant is composed from the d128L4 member's singles and this residual -- one member end to end, not the ensemble.",
     "epoch": 1,
     "folds": {
       "fold0": {
-        "src": "runs/ctx6_nogipr_leakfree/pfepiDIST_default_nu15_f0_20260907_143447/ep1.pt",
         "sha256": "8e98def52536c645502163867ca8b7ad6febef7248d79853bdc6f6192109a366",
         "bytes": 54203437,
         "epoch": 1
       },
       "fold1": {
-        "src": "runs/ctx6_nogipr_leakfree/pfepiDIST_default_nu15_f1_20260907_143448/ep1.pt",
         "sha256": "828c96cb2206cc9fe4aa9d86bf406f8e0470a3691e8a2d58c5322aac2f8abd7a",
         "bytes": 54203437,
         "epoch": 1
       },
       "fold2": {
-        "src": "runs/ctx6_nogipr_leakfree/pfepiDIST_default_nu15_f2_20260907_143448/ep1.pt",
         "sha256": "03754f7184e744734973647b7d5f7a4e865a5acf4c81edd792f8f44fd86b8928",
         "bytes": 54203437,
         "epoch": 1
       },
       "fold3": {
-        "src": "runs/ctx6_nogipr_leakfree/pfepiDIST_default_nu15_f3_20260907_143448/ep1.pt",
         "sha256": "8888bb3fca410c07eaa01bc4a540251c5c2b2ca3db3cbb3c92e4aa038ee54481",
         "bytes": 54203437,
         "epoch": 1
       },
       "fold4": {
-        "src": "runs/ctx6_nogipr_leakfree/pfepiDIST_default_nu15_f4_20260907_143447/ep1.pt",
         "sha256": "0690267af5bd1bd5e8d8519305ee44e93dbf951bb9b978fd3dcc829aa209c2aa",
         "bytes": 54203437,
         "epoch": 1
