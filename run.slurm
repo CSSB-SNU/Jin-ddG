@@ -5,7 +5,7 @@
 #   bash run.slurm score --pdbfile c.pdb --ab_chains H,L --ag_chains A   # the usual target
 #   bash run.slurm smoke          # 1-epoch sanity run (does the data path still work?)
 #   bash run.slurm train v1       # full single-mutation training run named "v1"
-#   bash run.slurm eval  v1 test  # evaluate runs/v1/best.pt on the test split
+#   bash run.slurm eval  v1 ep5 test   # evaluate runs/v1/ep5.pt on the test split
 #
 # `score` takes score.py's flags verbatim and is the only target that works from a plain release
 # checkout: it featurises the PDB itself and needs no prepared cache. train/eval/smoke DO need the
@@ -39,7 +39,8 @@ case "$cmd" in
              --set wandb.enabled=false ;;
   train)   srun $Q --gres=gpu:1 -c 8 --mem=32G pixi run python -u -m jinddg.train.train_model_single_mut \
              --run-name "${1:-v1}" "${@:2}" ;;
+  # There is no best.pt: training keeps one checkpoint per epoch, so name the epoch.
   eval)    srun $Q --gres=gpu:1 -c 4 --mem=16G pixi run python -u -m jinddg.evaluation.eval_dms \
-             --ckpt "runs/${1:-v1}/best.pt" --split "${2:-both}" ;;
+             --ckpt "runs/${1:-v1}/${2:-ep0}.pt" --split "${3:-both}" ;;
   *) echo "usage: bash run.slurm {score|smoke|train|eval} ..."; exit 1 ;;
 esac

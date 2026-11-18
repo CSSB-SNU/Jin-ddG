@@ -1,4 +1,4 @@
-# train.yaml -- Optimisation, the L2RW meta-reweighter, checkpoint selection and CV.
+# train.yaml -- Optimisation, the L2RW meta-reweighter and CV.
 #
 # Values are the ones the SHIPPED model was trained with (read out of its own
 # config.json), NOT a template. config.py declares the field names and types; this
@@ -24,22 +24,13 @@ stab_weight: 1.0
 # "stabilizing" cutoff for that upweight
 stab_thresh: -0.85
 
-# which metric picks runs/<run>/best.pt, scored on train.select_on.
-#   spearman = pooled Spearman(predicted ΔΔG, measured DMS ΔΔG)
-#   enrich   = per-antibody MEAN EF@10% for measured ΔΔG < -0.5, ranked by tail mass.
-#              NOTE under ddg15 no bin centre lies below -0.5, so this comes back NaN; it is kept
-#              only for a scheme whose stabilising bins resolve that cut.
-# allowed: enrich | spearman
-select_metric: spearman
+# Training runs for exactly `epochs` epochs. There is no in-run checkpoint selection and no early
+# stopping: the deployed epoch is chosen afterwards, per member, from the leak-free OOF curves,
+# and that choice is not something the trainer can see. Every epoch is therefore written out and
+# the metrics below are a record, not a criterion.
 
-# checkpoint-selection set: {"val"(meta), "test"(held-out)}
-# allowed: test | val
-select_on: test
-
-patience: 1000
-
-# if true, also write run_dir/ep{e}.pt EVERY epoch (for
-# fixed-epoch per-epoch OOF analysis; large -- clean up after)
+# write run_dir/ep{e}.pt every epoch, which is what the fixed-epoch selection reads. false keeps
+# only the last epoch (large runs; nothing else is recoverable afterwards).
 save_epoch_ckpts: true
 
 num_workers: 4

@@ -11,10 +11,6 @@ dist_lo: -4.0
 # upper edge of that range
 dist_hi: 8.0
 
-# bin layout for the DMS head (the `bins` table in model.yaml). model.n_classes must match
-# allowed: ddg15
-bin_scheme: ddg15
-
 # which continuous-ΔΔG cache supplies the TRAIN labels.
 # "foldx" = SAbDab FoldX saturation
 # "foldx+gp" = that UNION general_protein

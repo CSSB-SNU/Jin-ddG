@@ -51,7 +51,7 @@ GRAPH_NS = os.environ.get("MLGRAPH_NS", "")
 if GRAPH_NS not in ("", "_ctx6"):
     raise ValueError(f"MLGRAPH_NS must be '' or '_ctx6', got {GRAPH_NS!r}")
 import math as _math
-from dataclasses import asdict, dataclass, field, fields, is_dataclass  # noqa: E402
+from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass  # noqa: E402
 
 
 # ============================================================================
@@ -164,7 +164,7 @@ GP_REG_GRAPH_CACHE = GENERAL_PROTEIN_DIR / f"graphs_reg{GRAPH_NS}"  # continuous
 # scheme (the `bins` table in model.yaml), and the loss bins the target on the fly.
 N_TARGETS = 20          # mutation axis = the 20 standard AAs (WT slot masked per residue)
 
-N_BINS = 15             # the shipped head's bin count; model.n_classes must match data.bin_scheme
+N_BINS = 15             # the shipped head's bin count; model.n_classes must match the ddg15 scheme
 
 IGNORE_INDEX = -100
 
@@ -336,8 +336,10 @@ class DataCfg:
     if_autobuild: bool
     dist_lo: float
     dist_hi: float
-    bin_scheme: str
     label_source: str
+    # Not a knob -- one scheme exists, so it is not in data.yaml. It stays a field because every
+    # checkpoint records it and score.py refuses a checkpoint whose scheme it cannot resolve.
+    bin_scheme: str = "ddg15"
 
 @dataclass
 class ModelCfg:
@@ -359,9 +361,6 @@ class TrainCfg:
     batch_size: int
     stab_weight: float
     stab_thresh: float
-    select_metric: str
-    select_on: str
-    patience: int
     save_epoch_ckpts: bool
     num_workers: int
     seed: int
@@ -388,12 +387,11 @@ class Config:
     train: TrainCfg = field(default_factory=TrainCfg)
     wandb: WandbCfg = field(default_factory=WandbCfg)
 
+# Only fields with a real choice. data.bin_scheme is not here: one scheme exists, and dist_bins
+# already raises on a name model.yaml does not define.
 _ENUMS = {
-    "data.bin_scheme": {"ddg15"},
     "data.label_source": {"foldx", "foldx+gp"},
-    "train.select_metric": {"spearman", "enrich"},
     "train.meta_weight_unit": {"complex", "entry"},
-    "train.select_on": {"val", "test"},
     "wandb.mode": {"online", "offline", "disabled"},
 }
 
@@ -401,19 +399,23 @@ _SECTIONS = {"data": "DataCfg", "model": "ModelCfg", "train": "TrainCfg",
              "wandb": "WandbCfg"}
 
 def _build_section(cls, d: dict, where: str):
-    """Construct one config section, requiring the YAML to supply EVERY field.
+    """Construct one config section, requiring the YAML to supply every field that has no default.
 
-    The dataclasses carry no defaults: configs/<section>.yaml is the single place a value lives, so
-    a missing key is a real gap rather than something silently filled in from Python. An unknown key
-    is equally an error -- that is what catches a setting left behind by a deleted arm."""
+    configs/<section>.yaml is the single place a tunable value lives, so a missing key is a real
+    gap rather than something silently filled in from Python. The exception is a field with a
+    dataclass default, which is one the YAML deliberately does not expose because there is nothing
+    to choose -- data.bin_scheme is the only one. An unknown key is an error either way; that is
+    what catches a setting left behind by a deleted arm."""
     valid = {f.name for f in fields(cls)}
     bad = sorted(set(d) - valid)
     if bad:
         raise ValueError(f"{where}: unknown {cls.__name__} keys {bad}")
-    missing = sorted(valid - set(d))
+    required = {f.name for f in fields(cls)
+                if f.default is MISSING and f.default_factory is MISSING}
+    missing = sorted(required - set(d))
     if missing:
-        raise ValueError(f"{where}: missing {cls.__name__} keys {missing} -- every field must be "
-                         f"set there (the dataclasses hold no defaults)")
+        raise ValueError(f"{where}: missing {cls.__name__} keys {missing} -- every field without "
+                         f"a default must be set there")
     return cls(**{k: d[k] for k in d})
 
 def load_config(path=None) -> "Config":

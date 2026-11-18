@@ -8,7 +8,7 @@ exactly once per complex and every variant gathers from the cached (s, z).
 
     srun -p gpu --gres=gpu:A6000:1 -c 4 --mem=24G -t 60 \
       pixi run --manifest-path pixi.toml \
-      python -u -m jinddg.evaluation.eval_pairformer_epi --ckpt runs/<name>/best.pt
+      python -u -m jinddg.evaluation.eval_pairformer_epi --ckpt runs/<name>/ep1.pt
 """
 from __future__ import annotations
 

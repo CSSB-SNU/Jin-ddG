@@ -69,16 +69,6 @@ def main() -> None:
     ap.add_argument("--folds", default=str(FOLDS_JSON))
     ap.add_argument("--max-nmut", type=int, default=C.MULTI_MAX_NMUT,
                     help="0 = off; else keep only variants with n_mut <= this in BOTH train and eval.")
-    ap.add_argument("--select-metric", default="mean_double_multi",
-                    choices=["mean_double_multi", "all_avg"],
-                    help="best.pt criterion. mean_double_multi (legacy default) = mean of the "
-                         "double-only and multi-only per-antibody averages, which weights n=2 and "
-                         "n>=3 equally regardless of how many variants each holds. all_avg = "
-                         "per-antibody Spearman over that antibody's double+multi COMBINED, then "
-                         "averaged over antibodies -- the metric jinddg.evaluation.eval_pairformer_epi "
-                         "documents as standing (user 2026-07-16). NOTE the DEPLOYED epoch is not "
-                         "best.pt: one epoch is picked across folds from "
-                         "the per-epoch checkpoints (--save-epoch-ckpts).")
     ap.add_argument("--init-ckpt", required=True,
                     help="FOLD-MATCHED single-mutation ckpt (glob ok); frozen EGNN backbone + single head")
     ap.add_argument("--run-name", default=None)
@@ -130,10 +120,9 @@ def main() -> None:
                          "Never give this a hardcoded default.")
     ap.add_argument("--n-bins", type=int, default=15)
     ap.add_argument("--val-every", type=int, default=1)
-    ap.add_argument("--patience", type=int, default=0,
-                    help="early-stop after this many consecutive EVALS with no improvement in the best "
-                         "score (0 = off, run all epochs). Best ckpt is still the best-scoring epoch.")
-    ap.add_argument("--save-epoch-ckpts", action="store_true")
+    ap.add_argument("--save-epoch-ckpts", action="store_true",
+                    help="write ep{e}.pt every epoch, which is what the fixed-epoch selection "
+                         "reads. Without it only the last epoch is kept.")
     ap.add_argument("--seed", type=int, default=2022)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -229,7 +218,7 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config.json").write_text(json.dumps(
         {**vars(a), "init_ckpt_resolved": ck_path, "graph_ns": C.GRAPH_NS}, indent=1))
-    history = []; best = -1e9; best_ep = -1; bad = 0
+    history = []
 
     def step_loss(cid):
         d, b, cb, variants = cache[cid]
@@ -275,35 +264,18 @@ def main() -> None:
         if ep % a.val_every == 0 or ep == a.epochs - 1:
             res = evaluate(model, dev, only_cids=test_cids, verbose=False, multi=True)
             rec.update(res)
-            if a.select_metric == "all_avg":
-                # per-antibody ρ over that antibody's double+multi COMBINED, averaged over
-                # antibodies -- what eval_pairformer_epi documents as the standing selection metric
-                score = res.get("all_avg", float("nan"))
-                score = float(score) if score == score else float("-inf")
-            else:
-                scores = [res[k] for k in ("double_avg", "multi_avg") if res.get(k) == res.get(k)]
-                score = float(np.mean(scores)) if scores else float("-inf")
-            rec["score"] = score
             line += (f" | held-out double ρ {res['double_avg']:.4f} (add {res['double_add_avg']:.4f}) "
-                     f"multi ρ {res['multi_avg']:.4f} (add {res['multi_add_avg']:.4f}) score {score:.4f}")
-            if score > best:
-                best = score; best_ep = ep; bad = 0
-                torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
-                            "fold": a.fold, "epoch": ep, "eval": res}, run_dir / "best.pt")
-                line += "  *BEST*"
-            else:
-                bad += 1
-        if a.save_epoch_ckpts:
+                     f"multi ρ {res['multi_avg']:.4f} (add {res['multi_add_avg']:.4f})")
+        # Every epoch is a candidate; the deployed one is picked across folds afterwards. The last
+        # epoch is always written so a run without --save-epoch-ckpts still leaves something.
+        if a.save_epoch_ckpts or ep == a.epochs - 1:
             torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
                         "fold": a.fold, "epoch": ep}, run_dir / f"ep{ep}.pt")
         print(line, flush=True)
         history.append(rec); (run_dir / "history.json").write_text(json.dumps(history, indent=1))
-        if a.patience > 0 and bad >= a.patience:
-            print(f"[pfepi] early-stop at ep{ep}: no score improvement for {bad} evals "
-                  f"(best {best:.4f} @ ep{best_ep})", flush=True)
-            break
 
-    print(f"[pfepi] done. best score {best:.4f} @ ep{best_ep} -> {run_dir/'best.pt'}", flush=True)
+    print(f"[pfepi] done: {a.epochs} epochs -> {run_dir}/ep*.pt. Per-epoch metrics are in "
+          f"history.json; no epoch was selected here.", flush=True)
 
 
 if __name__ == "__main__":

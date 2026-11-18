@@ -4,13 +4,14 @@
 The head predicts a ΔΔG DISTRIBUTION, so every cell is reduced two ways and both are reported:
   * E[ΔΔG] = softmax . bin_centers -> Spearman / Pearson / MAE against the measured DMS ΔΔG,
     pooled and as the AVERAGE over per-antibody Spearmans (the headline bulk metric);
-  * the tail mass P[ΔΔG < T] -> per-antibody stabilizer enrichment EF@ratio%.
+  * the stabilizing partial expectation E[ΔΔG < T] -> per-antibody enrichment EF@ratio%.
 
 Used standalone and inside `-m jinddg.train.train_model_single_mut`, which calls evaluate() every
-epoch for checkpoint selection and for the per-epoch history.
+epoch for the per-epoch history. Nothing here selects a checkpoint: the trainer runs a fixed
+schedule and the deployed epoch is chosen afterwards from the OOF curves.
 
   srun -p gpu --gres=gpu:1 -c 4 --mem=16G \
-    pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/<run>/best.pt --split test
+    pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/<run>/ep5.pt --split test
 """
 from __future__ import annotations
 

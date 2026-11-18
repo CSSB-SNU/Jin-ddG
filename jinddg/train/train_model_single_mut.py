@@ -5,6 +5,10 @@ Targets are the continuous FoldX saturation ΔΔG, binned by the distogram head 
 distribution-CE. Training examples are reweighted online by L2RW (Ren et al. 2018) against a
 clean SPID DMS meta-validation set.
 
+The schedule is FIXED: training runs for train.epochs and selects nothing. Every epoch is written
+to runs/<run>/ep{e}.pt and the per-epoch metrics to history.json; which epoch is deployed is
+decided afterwards, per member, from the leak-free OOF curves. There is no best.pt.
+
 Two stages make the shipped model, both run by this script:
   1. pretrain  --set data.label_source=foldx+gp   (SAbDab + general-protein FoldX dimers)
   2. fine-tune --set data.label_source=foldx --set train.init_ckpt=<stage-1 ckpt>
@@ -130,7 +134,7 @@ def main() -> int:
     set_seed(cfg.train.seed)
 
     # Unique run directory: runs/<run_name>_<timestamp>/ -- every artifact (config,
-    # train.log, best.pt, history.json) is saved here so runs never overwrite.
+    # train.log, ep{e}.pt, history.json) is saved here so runs never overwrite.
     run_id = (f"{a.run_name}_{time.strftime('%Y%m%d_%H%M%S')}" if a.run_name
               else time.strftime("run_%Y%m%d_%H%M%S"))
     run_dir = C.RUNS_DIR / run_id
@@ -254,8 +258,8 @@ def main() -> int:
     eval_loader = DataLoader(ds, batch_size=cfg.train.batch_size, shuffle=False,
                              collate_fn=collate, num_workers=cfg.train.num_workers)
 
-    _seldesc = ("held-out-test" if cfg.train.select_on == "test" else "DMS-val")
-    print(f"[train] best checkpoint (top1) selected by: {_seldesc} {cfg.train.select_metric}")
+    print(f"[train] fixed schedule: {cfg.train.epochs} epochs, no checkpoint selection "
+          f"(the deployed epoch is chosen afterwards from the OOF curves)")
 
     model_kwargs = dict(dim=cfg.model.dim, n_layers=cfg.model.layers,
                         edge_dim=cfg.model.edge_dim,
@@ -387,10 +391,6 @@ def main() -> int:
             wb = None
 
     history = []
-    best_score, best_epoch, since = -1e9, -1, 0
-    # ALWAYS-ON champion: the epoch that peaks AVG per-antibody Spearman -> best_avg_spearman.pt,
-    # tracked on the SAME source as selection (held-out test if select_on=test, else meta-val).
-    best_avgsp_score, best_avgsp_epoch = -1e9, -1
     gstep = 0
 
     for epoch in range(cfg.train.epochs):
@@ -468,16 +468,6 @@ def main() -> int:
                            test_ef_per_cid_10=hm.get("enrich_per_cid_10"))
         history.append(rec)
 
-        # checkpoint-selection score (also drives early stop)
-        src = hm if (cfg.train.select_on == "test" and hm is not None) else vm
-        if src is not None:
-            _sp, _en = src.get("spearman"), src.get("enrich_ef10")
-            sel = {"spearman": _sp if (_sp is not None and _sp == _sp) else -1.0,
-                   "enrich": _en if (_en is not None and _en == _en) else -1.0}   # NaN-safe
-            score = sel[cfg.train.select_metric]
-        else:
-            score = tr["spearman"]
-
         def _f(x):
             return "n/a" if x is None or x != x else f"{x:.3f}"
         msg = (f"[train] ep {epoch:3d} loss {rec['loss']:.4f} "
@@ -512,55 +502,34 @@ def main() -> int:
                         wlog[f"{pre}/{kk}"] = v
             wb.log(wlog)
 
-        if cfg.train.save_epoch_ckpts:                # per-epoch snapshot for fixed-epoch OOF
+        # Every epoch is a candidate -- the deployed one is picked afterwards, per member, from
+        # the leak-free OOF curves. The last epoch is always written so a run with
+        # save_epoch_ckpts off still leaves something to score.
+        if cfg.train.save_epoch_ckpts or epoch == cfg.train.epochs - 1:
             torch.save({"model_state": model.state_dict(), "model_kwargs": model_kwargs,
                         "epoch": epoch, "config": cfg_dict}, run_dir / f"ep{epoch}.pt")
-        if src is not None:
-            _avgsp = src.get("avg_spearman")
-            if _avgsp is not None and _avgsp == _avgsp and _avgsp > best_avgsp_score:
-                best_avgsp_score, best_avgsp_epoch = float(_avgsp), epoch
-                torch.save({"model_state": model.state_dict(), "model_kwargs": model_kwargs,
-                            "epoch": epoch, "score": float(_avgsp),
-                            "select_metric": "avg_spearman",
-                            "config": cfg_dict}, run_dir / "best_avg_spearman.pt")
-        if score > best_score:
-            best_score, best_epoch, since = score, epoch, 0
-            torch.save({"model_state": model.state_dict(),
-                        "model_kwargs": model_kwargs, "epoch": epoch,
-                        "score": score, "config": cfg_dict}, run_dir / "best.pt")
-        else:
-            since += 1
-            if since >= cfg.train.patience:
-                print(f"[train] early stop at epoch {epoch} "
-                      f"(best {best_score:.3f} @ {best_epoch})")
-                break
 
     (run_dir / "history.json").write_text(json.dumps(history, indent=2))
-    sel_name = (f"{'held-out-test' if cfg.train.select_on == 'test' else 'DMS-val'} "
-                f"{cfg.train.select_metric}") if use_dms_val else "train Spearman"
-    print(f"[train] best {sel_name} {best_score:.3f} @ epoch {best_epoch} "
-          f"-> {run_dir/'best.pt'}  | best avg per-ab Spearman {best_avgsp_score:.3f} "
-          f"@ epoch {best_avgsp_epoch}")
+    print(f"[train] done: {cfg.train.epochs} epochs -> {run_dir}/ep*.pt. "
+          f"Per-epoch metrics are in history.json; no epoch was selected here.")
 
-    vbest = None
+    vlast = None
     if use_dms_val:
-        ckpt = torch.load(run_dir / "best.pt", map_location=device, weights_only=False)
-        model.load_state_dict(ckpt["model_state"])
-        print("\n=== best model on DMS (ddG) ===")
-        vbest = evaluate(model, meta_cids, by_cid, device, dist_lh)
-        print_metrics("val(meta)" if test_cids else "val", vbest)
+        print("\n=== last epoch on DMS (ddG) ===")
+        vlast = evaluate(model, meta_cids, by_cid, device, dist_lh)
+        print_metrics("val(meta)" if test_cids else "val", vlast)
         if test_cids:
-            hbest = evaluate(model, test_cids, by_cid, device, dist_lh)
+            hlast = evaluate(model, test_cids, by_cid, device, dist_lh)
             print(f"[HELDOUT-test] complexes: {test_cids}")
-            print_metrics("HELDOUT-test", hbest)
+            print_metrics("HELDOUT-test", hlast)
 
     if wb is not None:
-        summ = {"best/epoch": best_epoch, "best/score": best_score}
-        if vbest is not None:
+        summ = {"last/epoch": cfg.train.epochs - 1}
+        if vlast is not None:
             for k in ("spearman", "avg_spearman", "mae"):
-                v = vbest.get(k)
+                v = vlast.get(k)
                 if v is not None and v == v:
-                    summ[f"best/val_{k}"] = v
+                    summ[f"last/val_{k}"] = v
         wb.summary.update(summ)
     return 0
 

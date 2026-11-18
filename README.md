@@ -414,8 +414,15 @@ pixi run python -m jinddg.train.train_model_multi_mut --fold 0 \
     --epi-output distogram --epi-reweight 3 --save-epoch-ckpts --max-l 900
 ```
 
-Evaluate a checkpoint against the DMS measurements with
-`pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/<run>/best.pt`.
+**Both trainers run a fixed schedule and select nothing.** They train for exactly `train.epochs`
+(`--epochs` for the epsilon head), write `ep{e}.pt` every epoch and the per-epoch metrics to
+`history.json`, and stop. There is no `best.pt` and no early stopping, because the deployed epoch
+is not a quantity the trainer can see: it is chosen afterwards, one epoch per member, from the
+leak-free out-of-fold curves. The metrics printed each epoch — including the held-out fold — are a
+record of the run, not a criterion applied to it.
+
+Evaluate a given epoch against the DMS measurements with
+`pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/<run>/ep5.pt`.
 
 > **Training needs prepared caches that are not in this repository yet.** Both trainers read
 > finished caches (`cache/graphs_reg`, `cache/dms_graphs`, `cache/dms_labels_reg.json`,
