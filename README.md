@@ -18,7 +18,6 @@ Both are kcal/mol and more negative is more stabilizing.
 
 ## Install
 
-Five steps. Everything after step 1 is done once per machine.
 
 ### 1. Clone
 
