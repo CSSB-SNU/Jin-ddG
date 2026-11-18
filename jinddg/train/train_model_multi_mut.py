@@ -6,14 +6,8 @@ SUPERVISED directly on experimental DMS multiple mutations.
                                           residual distribution over `res_centers`)
 
 Loss = magnitude-reweighted cross-entropy on the BINNED RESIDUAL (exp − Σŝ) over ALL |M|>=2
-(double n=2 AND n>=3). NO single loss -- the single ΔΔG is the frozen EGNN's job. Per-complex: the
-EGNN + Pairformer forward run exactly once per complex per step and every variant's loss gathers
-from the cached (s, z).
+(double n=2 AND n>=3). 
 
-Leak-free protocol (epistasis_cv_bb_folds.json, k=5 backbone-aligned folds): the held-out fold's
-DMS antibodies are the eval probe and training uses the rest, with the frozen backbone the
-fold-matched single-mutation checkpoint (--init-ckpt), whose training and meta-val never saw the
-held-out antigens. Set MLGRAPH_NS for the cache generation; see the README for an invocation.
 """
 from __future__ import annotations
 
@@ -41,9 +35,6 @@ FOLDS_JSON = C.CACHE_DIR / "epistasis_cv_bb_folds.json"
 
 
 def gather_variants(cid: str, L: int, max_nmut: int = 0):
-    """All experimental variants of a cid as (nodes[list], aas[list], ddg), doubles + n>=3,
-    validity-checked against the graph node count L. Uses multi_mut_data's DMS loaders.
-    max_nmut>0 drops variants above that mutation count."""
     out = []
     for r in load_dms_double().get(cid, []):
         _ab, i, j, ai, aj, ddg = r
@@ -59,10 +50,6 @@ def gather_variants(cid: str, L: int, max_nmut: int = 0):
 
 
 def _stratify_by_n(variants, cap, rng):
-    """Sample `cap` variants spread as evenly as possible across the distinct n_mut orders present
-    (remainder to LOWER orders first), then uniformly within each order. Prevents a complex dominated
-    by one order (e.g. adali_landscape ~ all n=5-6) from swamping its own low-order (n=2,3) signal in
-    a single step. Returns <= cap variants."""
     by_n = defaultdict(list)
     for v in variants:
         by_n[len(v[0])].append(v)
@@ -166,7 +153,7 @@ def main() -> None:
     print(f"[pfepi] fold {a.fold}/{folds['k']}  held-out antigens={fold.get('test_antigens')}  "
           f"test_cids={sorted(test_cids)}  train complexes={len(train_cids)}", flush=True)
 
-    # ---- warm-start ckpt FIRST, because the single bin scheme belongs to IT, not to this head ----
+    # ---- warm-start ckpt FIRST ----
     ck_path = sorted(glob.glob(a.init_ckpt))[-1] if "*" in a.init_ckpt else a.init_ckpt
     ck = torch.load(ck_path, map_location="cpu", weights_only=False)
     _bb = (ck.get("config") or {}).get("data", {})
@@ -213,12 +200,12 @@ def main() -> None:
     print(f"[pfepi] warm-start egnn from {ck_path} (missing={len(missing)} unexpected={len(unexpected)}); "
           f"params={n_par/1e6:.2f}M trainable={n_tr/1e6:.2f}M", flush=True)
 
-    # ---- preload multi (double + n>=3) training complexes + their variants once ----
+    # ---- preload multi training complexes + their variants once ----
     cache = {}
     for cid in train_cids:
         try:
             got = load_complex(cid, dev)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             print(f"[skip-load] {cid}: {e}", flush=True); got = None
         if got is None:
             continue
@@ -240,8 +227,6 @@ def main() -> None:
     ts = time.strftime("%Y%m%d_%H%M%S")
     run_dir = RUNS / f"{run_name}_{ts}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    # record the GRAPH GENERATION (env MLGRAPH_NS): a checkpoint is only meaningful on the
-    # generation it saw, and without this the run cannot be audited after the fact.
     (run_dir / "config.json").write_text(json.dumps(
         {**vars(a), "init_ckpt_resolved": ck_path, "graph_ns": C.GRAPH_NS}, indent=1))
     history = []; best = -1e9; best_ep = -1; bad = 0
