@@ -15,30 +15,39 @@ cuda = "12.0"
 python = "3.11.*"
 pytorch-gpu = "*"        # conda-forge metapackage -> cuda-enabled pytorch
 numpy = "*"
-scipy = "*"
-pandas = "*"
-gemmi = "*"              # read complex PDBs (CA coords) -- same as FoldX pipeline
-biopython = "*"          # Bio.Align.PairwiseAligner for DMS seq -> structure mapping
-scikit-learn = "*"       # f1 / confusion matrix / roc_auc metrics
+scipy = "*"              # ndimage/fft for the distogram composition, stats for the metrics
 pyyaml = "*"             # YAML run configs
-matplotlib-base = "*"    # correlation / result plots. -base, NOT matplotlib: the full package pulls
-                         # pyside6 -> qt6-main, which is 11,044 files (19% of every file this
-                         # environment installs) for 313 MB of Qt we never load -- every figure
-                         # here is Agg. Install cost is metadata-bound, so that is the single
-                         # biggest lever on `pixi install` wall time.
-# team-gm Pairformer import-time deps (pure-python). Heavy/fragile ones
-# (lightning, cuequivariance_torch) are NOT installed -- only imported at module
-# top-level and never called under implementation=PYTORCH, so
-# jinddg/model/_teamgm_import.py injects lightweight sys.modules stubs instead.
+# team-gm Pairformer import-time deps (pure-python). Heavy/fragile ones (lightning,
+# cuequivariance_torch) are NOT installed -- imported at module top level and never called under
+# implementation=PYTORCH, so jinddg/model/_teamgm_import.py stubs them. triton is NOT stubbed:
+# team_gm.modules.kernels imports it for real, and it ships with the CUDA pytorch build anyway.
 einops = "*"             # team-gm layers (rearrange)
 pydantic = "*"           # Pairformer.Config BaseModel
 jaxtyping = "*"          # team_gm.typecheck shape annotations
 beartype = "*"           # team_gm.typecheck runtime checker
 
-# NOT dependencies, on purpose. `wandb.enabled` still exists as a knob, but the import is lazy
-# and wrapped (a missing wandb prints "continuing without"), so tracking is opt-in: `pixi add
-# wandb`. tqdm and easydict had zero importers in this package; python-pptx is used only by two
-# deck-building scripts under analysis/, which is not shipped.
+# NOT in the default environment, on purpose -- verified to have zero importers across the 29
+# shipped files. Install cost here is metadata-bound, so file count is the lever, not megabytes.
+#   wandb: the import is lazy and wrapped (a missing wandb prints "continuing without"), so
+#     tracking is opt-in -- `pixi add wandb`.
+#   tqdm, easydict, python-pptx: zero importers.
+# pandas / scikit-learn / matplotlib-base / gemmi / biopython moved to the `dev` feature below.
+
+# The analysis and cache-building trees are NOT part of the shipped package, but they live in the
+# development checkout and they do need these. Keeping them out of the default environment is what
+# makes a release install small; `pixi install -e dev` puts them back.
+#   pixi run -e dev python analysis/<script>.py
+[feature.dev.dependencies]
+pandas = "*"
+scikit-learn = "*"       # metrics in the older evaluation scripts
+matplotlib-base = "*"    # -base, NOT matplotlib: the full package pulls pyside6 -> qt6-main,
+                         # 11,044 files of Qt for figures that are all Agg anyway
+gemmi = "*"              # read complex PDBs (CA coords) -- same as the FoldX pipeline
+biopython = "*"          # Bio.Align.PairwiseAligner for DMS seq -> structure mapping
+
+[environments]
+# default = [dependencies] only: what a release checkout installs.
+dev = ["dev"]
 
 [tasks]
 # All of these must be launched THROUGH SLURM, e.g.:
