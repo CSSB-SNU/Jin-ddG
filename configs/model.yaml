@@ -18,7 +18,7 @@ dropout: 0.1
 # 20-AA mutation axis
 n_targets: 20
 
-# bin count of the DMS head; must equal the bin count of data.bin_scheme
+# bin count of the DMS head; must equal the bin count of the ddg15 scheme below
 n_classes: 15
 
 # --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),

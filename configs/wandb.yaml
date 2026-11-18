@@ -4,7 +4,6 @@ enabled: false
 
 project: egnn-ddg-dms
 
-# {online, offline, disabled}
 # allowed: disabled | offline | online
 mode: online
 

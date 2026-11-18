@@ -4,8 +4,8 @@
 # config.json), NOT a template. config.py declares the field names and types; this
 # file is the only place their values live. Override per run with --set train.<field>=<value>.
 #
-# The loss is always distribution-CE over data.bin_scheme's bins, and the example reweighter is
-# always L2RW with DMS as the clean meta-validation target. Neither is a knob.
+# The loss is always distribution-CE over the ddg15 bins in model.yaml, and the example
+# reweighter is always L2RW with DMS as the clean meta-validation target. Neither is a knob.
 
 epochs: 30
 
