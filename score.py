@@ -7,10 +7,10 @@ inverse-folding node feature, and the distogram head is decoded into a table of 
 
     python score.py --pdbfile complex.pdb --ab_chains H,L --ag_chains A --out ddg.csv
 
-The weights default to the shipped model in ckpt/ (the mean of 4 members x 5 folds), so a bare
-run scores the default. With --multi_mut the same run also scores whole variants: a variant's ΔΔG
-is the CONVOLUTION of its per-mutation distributions, not a sum of point estimates, so the
-reported quantity is a distribution -- its mean, and the tail mass below each --tail threshold.
+The weights default to the shipped model in ckpt/ (the mean of 4 members x 5 folds). With
+--multi_mut the same run also scores whole variants: a variant's ΔΔG is the CONVOLUTION of its
+per-mutation distributions, not a sum of point estimates. Each row reports both read-outs of that
+distribution -- E[ΔΔG], and the stabilizing partial expectation E[ΔΔG < T].
 The variant table is a DIFFERENT model from the per-substitution table: the multi read-out is the
 default member alone, end to end. See --multi_single_weights.
 
@@ -56,6 +56,7 @@ MULTI_CKPT_GLOB = str(CKPT_DIR / "multi_mut" / "fold*.pt")
 BB = ("N", "CA", "C", "O")
 DX = 0.05                         # composition grid (A of ddG); fine enough that the composed mean
                                   # equals the sum of component means to float precision
+DEFAULT_STAB_THRESH = -0.1        # T in the stabilizer read-out E[ddG < T]
 
 
 # --------------------------------------------------------------------------- #
@@ -243,7 +244,7 @@ def featurise(pdb: Path, ab: list, ag: list, keep_sites: set, dev: str, quiet: b
 
 
 # --------------------------------------------------------------------------- #
-# distogram composition:  P[ddG(variant)] = conv of the per-mutation distributions
+# distogram composition: a variant's ddG distribution = conv of the per-mutation distributions
 # --------------------------------------------------------------------------- #
 
 def to_grid(prob, centers, lo: float, n: int, dx: float = DX) -> np.ndarray:
@@ -286,11 +287,11 @@ def mean_of(grid, pmf) -> float:
     return float((grid * pmf).sum())
 
 
-def tail_at(grid, pmf, T: float) -> float:
-    """Interpolated CDF at T, so the answer does not depend on where the grid origin happens to
-    fall (which differs between variants of different length)."""
-    cdf = np.cumsum(pmf)
-    return float(np.interp(T, grid, cdf, left=0.0, right=1.0))
+def pexp_below(grid, pmf, T: float) -> float:
+    """E[ddG < T] = sum of c*p over the bins whose representative c is below T. kcal/mol, negative,
+    more negative = more stabilizing. This is the stabilizer read-out; it is NOT a probability."""
+    m = np.asarray(grid) < T
+    return float((np.asarray(grid)[m] * np.asarray(pmf)[m]).sum())
 
 
 # --------------------------------------------------------------------------- #
@@ -403,7 +404,7 @@ def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str, 
     trained conditioned on it, so `residual_logits` must see it -- but it is NOT what the variant
     is composed from: epistasis training moved that track, and composing it would be a different
     decomposition from the one the paper reports. The composed singles are the pristine backbone's
-    (--multi_single_weights), which is what `analysis/multi_epi_ens_ef.py` deploys."""
+    (--multi_single_weights)."""
     from jinddg.model.model_multi_mut import PairformerEpi
     ck = torch.load(ckpt, map_location=dev, weights_only=False)
     mm = PairformerEpi(**ck["model_kwargs"]).to(dev)
@@ -448,10 +449,10 @@ def main() -> int:
     ap.add_argument("--out", default="ddg.csv", help="per-substitution table")
     ap.add_argument("--multi_out", default=None,
                     help="per-variant table (default: <out stem>_multi.csv)")
-    ap.add_argument("--tail", type=float, nargs="+", default=None, metavar="T",
-                    help="report P[ddG < T] at these thresholds. Default: the two lowest interior "
-                         "bin edges of the checkpoint's own scheme, which are the smallest "
-                         "thresholds a single substitution can express (-0.26 and -0.10 under the shipped scheme).")
+    ap.add_argument("--stab_thresh", type=float, nargs="+", default=None, metavar="T",
+                    help=f"report the stabilizer score E[ddG < T] at these thresholds "
+                         f"(default: {DEFAULT_STAB_THRESH}, the selection score the model was "
+                         f"evaluated with).")
     ap.add_argument("--antibody_only", action="store_true",
                     help="score only antibody-side residues (default: both sides)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -475,14 +476,12 @@ def main() -> int:
     ev = expected_ddg_from_logits(torch.from_numpy(np.log(np.clip(prob, 1e-12, None))),
                                  centers=centers).numpy()          # [L,20] E[ddG]
 
-    # A single substitution's distribution lives on [min(centers), max(centers)], so a threshold
-    # below the lowest CENTRE has no mass to the left of it and P[ddG < T] is 0 for every cell --
-    # silently. A fixed -0.5 / -1.0 default did exactly that under the shipped scheme. Default to
-    # thresholds the scheme can express, and say so when the caller asks for one it cannot.
-    if a.tail is None:
-        a.tail = [float(edges[1]), float(edges[2])] if edges is not None else [-0.5, -1.0]
+    # E[ddG < T] sums over bins whose CENTRE is below T, so a threshold at or below the lowest
+    # centre selects nothing and the score is 0 for every cell -- silently.
+    if a.stab_thresh is None:
+        a.stab_thresh = [DEFAULT_STAB_THRESH]
     floor = float(np.min(centers))
-    dead = [T for T in a.tail if T <= floor]
+    dead = [T for T in a.stab_thresh if T <= floor]
     if dead:
         print(f"[score] warning: {dead} lie at or below the lowest bin centre ({floor:g}); their "
               f"single-substitution columns are 0 for every cell by construction")
@@ -496,22 +495,22 @@ def main() -> int:
         for j, mt in enumerate(C.AA_ORDER):
             if mt == wt:                       # the WT self-column is masked everywhere
                 continue
-            g = np.array([float(ev[i, j])])
-            tails = [tail_at(*compose([(prob[i, j], centers)]), T) for T in a.tail]
+            # straight off the bins, which is the definition; no composition grid involved
+            pex = [pexp_below(centers, prob[i, j], T) for T in a.stab_thresh]
             rows.append([d["node_chain"][i], d["node_label_seq"][i], wt, mt,
                          round(float(ev[i, j]), 4), d["node_side"][i]]
-                        + [round(t, 4) for t in tails])
+                        + [round(t, 4) for t in pex])
     hdr = ["chain", "position", "wt_aa", "mt_aa", "pred_ddg", "side"] + \
-          [f"p_ddg_lt_{T:g}" for T in a.tail]
+          [f"e_ddg_lt_{T:g}" for T in a.stab_thresh]
     with open(a.out, "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(hdr); w.writerows(rows)
     print(f"[score] wrote {a.out}  ({len(rows)} substitutions over {d['n_core']} residues)")
-    # The lowest bin is open below the lowest interior edge, so for one substitution every
-    # threshold under it reports that same bin's mass and the columns coincide.
-    lo_edge = float(edges[1]) if edges is not None else None
-    if lo_edge is not None and len([T for T in a.tail if floor < T <= lo_edge]) > 1:
-        print(f"[score] note: the lowest bin is open below {lo_edge:g}, so single-substitution "
-              f"tail columns at or below it are identical (they differ for variants)")
+    # The sum steps at the bin CENTRES, so two thresholds that select the same bins give the same
+    # single-substitution column. They still differ for variants, where convolution fills the grid.
+    sel = {tuple(np.flatnonzero(np.asarray(centers) < T)) for T in a.stab_thresh}
+    if len(sel) < len(a.stab_thresh):
+        print("[score] note: some thresholds select the same bins, so their single-substitution "
+              "columns are identical (they differ for variants)")
 
     if not variants_spec:
         return 0
@@ -542,9 +541,8 @@ def main() -> int:
             a.multi_ddG_weights, d, b, cb, resolved, a.device, comp_cen)
         print(f"[score] epsilon head: {Path(a.multi_ddG_weights).parent.name}"
               f"/{Path(a.multi_ddG_weights).name}")
-        # epsilon is a sum over PAIRS, so a 1-mutation variant has none -- but the head still
-        # emits a residual distribution, zero-mean and non-zero-WIDTH, and convolving it widens
-        # the variant's distribution and inflates its tail mass. Out of the trained domain.
+        # epsilon is a sum over PAIRS, so a 1-mutation variant has none -- but the head still emits
+        # a zero-mean, non-zero-WIDTH residual that widens the variant. Out of the trained domain.
         if any(len(v) < 2 for v in resolved):
             print("[score] warning: the epsilon head is trained on |M| >= 2 (it gains at n >= 3). "
                   "For a 1-mutation variant, drop --multi_ddG_weights and read the "
@@ -563,9 +561,9 @@ def main() -> int:
             dists = dists + [(eps_pr[q], eps_cen)]
         grid, pmf = compose(dists)
         mrows.append([spec, len(v), round(add, 4), round(mean_of(grid, pmf), 4)]
-                     + [round(tail_at(grid, pmf, T), 4) for T in a.tail])
+                     + [round(pexp_below(grid, pmf, T), 4) for T in a.stab_thresh])
     mhdr = ["variant", "n_mut", "additive_ddg", "pred_ddg"] + \
-           [f"p_ddg_lt_{T:g}" for T in a.tail]
+           [f"e_ddg_lt_{T:g}" for T in a.stab_thresh]
     mout = a.multi_out or str(Path(a.out).with_name(Path(a.out).stem + "_multi.csv"))
     with open(mout, "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(mhdr); w.writerows(mrows)

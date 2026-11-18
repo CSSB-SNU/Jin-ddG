@@ -7,7 +7,8 @@ the antibody. From one complex structure it scores every substitution at every i
 in a single forward pass — a full saturation scan — and it scores whole multi-mutation variants.
 
 Every prediction is a **distribution** over ΔΔG rather than a point estimate, which gives two
-read-outs: `E[ΔΔG]` for ranking substitutions, and `P[ΔΔG < T]` for picking stabilizers. A
+read-outs: `E[ΔΔG]` for ranking substitutions, and the stabilizing partial expectation
+`E[ΔΔG < T]` for picking stabilizers. A
 variant's per-mutation distributions are convolved with a learned epistasis term, so its
 prediction is the distribution of the sum, not a sum of point estimates.
 
@@ -79,6 +80,8 @@ python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C --out ddg.csv
 ```
 [if] ProteinMPNN v_48_020 loaded on cuda (k=48, augment_eps=0)
 [score] 1A2Y: 57 interface targets (+84 context), 591 edges, 57 residues at the interface
+[score] single member: d128L12/fold0.pt
+...                                      (one line per checkpoint, 20 in all)
 [score] 20 checkpoints averaged; bin scheme ddg15 (15 bins)
 [score] wrote ddg.csv  (1083 substitutions over 57 residues)
 ```
@@ -95,31 +98,32 @@ Arguments:
 - `--multi_mut` — a variant to score, repeatable.
 - `--out` — per-substitution table (default `ddg.csv`).
 - `--multi_out` — per-variant table (default `<out>_multi.csv`).
-- `--tail` — thresholds for the reported `P[ΔΔG < T]`. Defaults to the two lowest interior bin
-  edges of the checkpoint's own scheme, which are the smallest thresholds a single substitution
-  can express: `-0.26` and `-0.1` for the shipped scheme.
+- `--stab_thresh` — stabilizer thresholds `T` for the reported `E[ΔΔG < T]`. Default `-0.1`, the
+  threshold the model's stabilizer selection was evaluated at.
 - `--antibody_only` — score antibody-side residues only.
 - `--device` — defaults to `cuda` when available.
 
 Output, one row per (residue, target amino acid):
 
 ```
-chain,position,wt_aa,mt_aa,pred_ddg,side,p_ddg_lt_-0.26,p_ddg_lt_-0.1
-A,30,H,A,0.7174,ab,0.0656,0.1235
-A,30,H,C,0.6457,ab,0.0656,0.1329
-A,30,H,D,0.8710,ab,0.0613,0.1144
+chain,position,wt_aa,mt_aa,pred_ddg,side,e_ddg_lt_-0.1
+A,30,H,A,0.7174,ab,-0.0338
+A,30,H,C,0.6457,ab,-0.0358
+A,30,H,D,0.8710,ab,-0.0323
 ```
 
-`pred_ddg` is `E[ΔΔG]` in kcal/mol — negative is stabilizing. The `p_ddg_lt_*` columns are the
-mass of the predicted distribution below that threshold.
+Both columns are kcal/mol, and more negative is more stabilizing. `pred_ddg` is `E[ΔΔG]`, the
+mean of the whole predicted distribution. `e_ddg_lt_*` is the **partial** expectation
+`E[ΔΔG < T] = Σ_{c < T} p·c` over the bins below `T` — the stabilizer score. It is **not** a
+probability: it falls as either more mass moves below `T` or that mass sits further below it.
 
-### A note on the tail thresholds
+### A note on the stabilizer thresholds
 
-The lowest bin is open below the scheme's lowest interior edge (−0.26 here), so for a
-**single** substitution every threshold at or under −0.26 reports that same one bin's mass, and
-any threshold at or below the lowest bin *centre* (−0.39) reports 0 for every cell. `score.py`
-prints a warning when the thresholds you pass fall that way. The columns separate only for a
-variant, where the convolution spreads mass across the grid.
+The sum runs over bins whose *centre* is below `T`, so it steps at the centres rather than
+varying continuously: under the shipped scheme (centres −0.39, −0.18, −0.05 on the stabilizing
+side) any `T` in `(−0.39, −0.18]` selects one bin, and any `T` at or below −0.39 selects none and
+reports 0 for every cell. `score.py` warns in both cases. Thresholds separate more finely for a
+variant, where the convolution spreads mass across a fine grid.
 
 ### Multiple mutations
 
@@ -135,8 +139,8 @@ python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C \
 `additive_ddg` is reported beside `pred_ddg`, so the size of the epistasis term is visible:
 
 ```
-variant,n_mut,additive_ddg,pred_ddg,p_ddg_lt_-0.26,p_ddg_lt_-0.1
-A:H30A_A:Y32A_A:Y50A,3,3.2357,2.8535,0.2507,0.2647
+variant,n_mut,additive_ddg,pred_ddg,e_ddg_lt_-0.1
+A:H30A_A:Y32A_A:Y50A,3,3.2357,2.8535,-0.5071
 ```
 
 Three things about this table are easy to misread:
@@ -150,9 +154,10 @@ Three things about this table are easy to misread:
 - **The epsilon head is for |M| ≥ 2**, and it only improves on the additive baseline at n ≥ 3; at
   n = 2 it ties. For a single substitution, drop `--multi_ddG_weights` and read the
   per-substitution table instead — `score.py` warns if you do not.
-- **The tail columns are wider than a single substitution's.** The epsilon residual is a
-  distribution on a coarse uniform grid over [−6, 6], so convolving it broadens the variant's
-  distribution. The mean is barely moved; the tail mass is.
+- **`e_ddg_lt_*` is much larger here than for a single substitution.** The epsilon residual lives
+  on a coarse uniform grid over [−6, 6], so convolving it broadens the variant's distribution.
+  The mean is barely moved; the stabilizing partial expectation is. Compare the two tables only
+  within a table.
 
 The wild-type letter in each token is checked against the structure, so a mis-numbered spec fails
 instead of scoring the wrong residue:
