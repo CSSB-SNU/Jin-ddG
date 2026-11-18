@@ -2,15 +2,17 @@
 # Convenience launchers for Jin-ddG (always go through SLURM).
 # Env is managed by pixi; `pixi run` activates .pixi/envs/default.
 #
+#   bash run.slurm score --pdbfile c.pdb --ab_chains H,L --ag_chains A   # the usual target
 #   bash run.slurm smoke          # 1-epoch sanity run (does the data path still work?)
 #   bash run.slurm train v1       # full single-mutation training run named "v1"
 #   bash run.slurm eval  v1 test  # evaluate runs/v1/best.pt on the test split
 #
+# `score` takes score.py's flags verbatim and is the only target that works from a plain release
+# checkout: it featurises the PDB itself and needs no prepared cache. train/eval/smoke DO need the
+# caches, which are not part of this package yet (see the Training section of README.md).
+#
 # Extra --set overrides are passed through, e.g.
 #   bash run.slurm train pretrain_f0 --set data.label_source=foldx+gp --set train.cv_fold=0
-#
-# There are no prepare/splits/dmsmap targets: the cache builders are not part of this package
-# yet (see the Training section of README.md).
 set -euo pipefail
 # pixi is expected on PATH (or set PIXI_HOME); hardcoding an install prefix breaks on any other
 # machine, which is the same reason the package carries no absolute paths.
@@ -29,6 +31,8 @@ fi
 Q="${JINDDG_SLURM_Q:-$Q}"
 cmd="${1:-}"; shift || true
 case "$cmd" in
+  # Inference. Flags go straight to score.py; one GPU and 16G is enough for any interface.
+  score)   srun $Q --gres=gpu:1 -c 4 --mem=16G pixi run python -u score.py "$@" ;;
   # Every knob goes through --set (the trainer takes only --config/--set/--run-name/--device).
   smoke)   srun $Q --gres=gpu:1 -c 4 --mem=16G pixi run python -u -m jinddg.train.train_model_single_mut \
              --run-name smoke --set train.epochs=1 --set train.save_epoch_ckpts=false \
@@ -37,5 +41,5 @@ case "$cmd" in
              --run-name "${1:-v1}" "${@:2}" ;;
   eval)    srun $Q --gres=gpu:1 -c 4 --mem=16G pixi run python -u -m jinddg.evaluation.eval_dms \
              --ckpt "runs/${1:-v1}/best.pt" --split "${2:-both}" ;;
-  *) echo "usage: bash run.slurm {smoke|train|eval} ..."; exit 1 ;;
+  *) echo "usage: bash run.slurm {score|smoke|train|eval} ..."; exit 1 ;;
 esac

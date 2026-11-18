@@ -1,80 +1,139 @@
 # Jin-ddG
 
-## Introduction
+## What it predicts
 
 Jin-ddG predicts the change in antibody–antigen binding free energy (**ΔΔG**) caused by mutating
 the antibody. From one complex structure it scores every substitution at every interface residue
 in a single forward pass — a full saturation scan — and it scores whole multi-mutation variants.
 
 Every prediction is a **distribution** over ΔΔG rather than a point estimate, which gives two
-read-outs: `E[ΔΔG]` for ranking substitutions, and the stabilizing partial expectation
-`E[ΔΔG < T]` for picking stabilizers. A
-variant's per-mutation distributions are convolved with a learned epistasis term, so its
-prediction is the distribution of the sum, not a sum of point estimates.
+read-outs:
 
-## Getting started
+| read-out | column | what it is for |
+|---|---|---|
+| `E[ΔΔG]` | `pred_ddg` | ranking by expected effect; the model's correlation read-out |
+| `E[ΔΔG < T]` | `e_ddg_lt_-0.1` | **picking stabilizers**; the model's selection read-out |
 
-1. Clone this repo. The Pairformer blocks are a submodule, so clone recursively:
+Both are kcal/mol and more negative is more stabilizing. A variant's per-mutation distributions
+are convolved with a learned epistasis term, so its prediction is the distribution of the sum, not
+a sum of point estimates.
+
+## Install
+
+Five steps. Everything after step 1 is done once per machine.
+
+### 1. Clone
+
+The Pairformer blocks are a submodule, so clone recursively:
 
 ```bash
 git clone --recurse-submodules git@github.com:CSSB-SNU/Jin-ddG.git
 cd Jin-ddG
 ```
 
-2. Install dependencies with [pixi](https://pixi.sh):
+### 2. Install the environment with [pixi](https://pixi.sh)
 
 ```bash
 export PATH="$HOME/.pixi/bin:$PATH"
 CONDA_OVERRIDE_CUDA=12.0 pixi install   # CUDA build even on a GPU-less login node
 ```
 
-Install onto local disk if you can. `pixi install` is bound by per-file metadata operations, so a
-cold install is ~3 min on local disk and ~5 min on an NFS home; if the checkout itself must live
-on NFS, point `PIXI_CACHE_DIR` at a local path.
+This unpacks ~11 GB into `.pixi/` and takes several minutes; it is bound by per-file metadata
+operations, so it is faster on local disk than on an NFS home. If the checkout must live on NFS,
+point `PIXI_CACHE_DIR` at a local path.
 
-3. Get the ProteinMPNN weights, which supply the inverse-folding node feature. They are not
-   redistributed here:
+**Every command below runs inside that environment.** Either prefix with `pixi run`:
+
+```bash
+pixi run --manifest-path /path/to/Jin-ddG/pixi.toml python score.py ...
+```
+
+or enter it once with `pixi shell`. A bare `python score.py` uses whatever Python is on `PATH` and
+will fail on imports.
+
+### 3. Get the ProteinMPNN weights
+
+They supply the inverse-folding node feature and are **read at inference time, on every run** —
+this is not a one-off setup step. They are not redistributed here:
 
 ```bash
 git clone https://github.com/dauparas/ProteinMPNN
 export JINDDG_MPNN_REPO=$PWD/ProteinMPNN
 ```
 
-4. Download the model weights. They are ~600 MB, so they are a release asset rather than part of
-   the repository. The repository is private, so this needs the GitHub CLI signed in
-   (`gh auth login`) with CSSB-SNU access:
+`JINDDG_MPNN_REPO` must be exported in **every shell and every batch job** that scores. Without
+it the package looks for `./ProteinMPNN` next to the repository and otherwise fails with a message
+naming the file it wanted. The file actually loaded is
+`soluble_model_weights/v_48_020.pt`, which the run echoes as
+`[if] ProteinMPNN v_48_020 loaded on cuda (k=48, augment_eps=0)`.
+
+### 4. Get the model weights
+
+The weights are **not in this repository** — they are ~600 MB and are published separately on
+Zenodo.
+
+<!-- Zenodo DOI and download URL: fill in at release. -->
+
+Unpack them so they land in `ckpt/` **next to `score.py`**:
 
 ```bash
-gh release download -R CSSB-SNU/Jin-ddG --pattern jinddg-weights.tar.gz
+cd /path/to/Jin-ddG
 tar xzf jinddg-weights.tar.gz        # unpacks into ckpt/
 ```
 
-That gives you:
+That is the directory the defaults are anchored to, and it must end up holding exactly:
 
-- `ckpt/single_mut/<member>/fold{0..4}.pt` — the single-mutation ensemble: 4 members × 5 folds,
-  one fixed epoch each. Scoring averages all 20 of their predicted distributions. The members are
-  named after their architecture — `d128L4` (the smallest, and the one the multi-mutation path
-  uses on its own), `d128L12`, `d256L12`, `d384L12`.
-- `ckpt/multi_mut/fold{0..4}.pt` — the epsilon (epistasis) head, used only with `--multi_mut`.
-- `ckpt/MANIFEST.json` — the epoch, byte size and sha256 of every file. It is tracked in git, so
-  you can verify the download against it with `sha256sum`.
+```
+ckpt/single_mut/d128L4/fold{0..4}.pt     the single-mutation ensemble: 4 members x 5 folds,
+ckpt/single_mut/d128L12/fold{0..4}.pt    one fixed epoch each. Scoring averages all 20 of
+ckpt/single_mut/d256L12/fold{0..4}.pt    their predicted distributions -- that mean IS the
+ckpt/single_mut/d384L12/fold{0..4}.pt    single-mutation read-out.
+ckpt/multi_mut/fold{0..4}.pt             the epsilon (epistasis) head, used only with --multi_mut
+ckpt/MANIFEST.json                       epoch, byte size and sha256 of all 25 files (tracked in git)
+```
+
+**To keep 600 MB off an NFS home, or to share one copy across checkouts and pipeline jobs, set
+`JINDDG_CKPT_DIR`** to the directory holding `single_mut/`, `multi_mut/` and `MANIFEST.json`:
+
+```bash
+export JINDDG_CKPT_DIR=/scratch/$USER/jinddg_ckpt
+```
+
+It overrides the default for all three weight flags at once.
+
+### 5. Verify the download
+
+A partial unpack is the one failure that does **not** announce itself: scoring averages however
+many checkpoints it finds, so 12 of 20 produces a plausible, wrong number. Check before you trust
+anything:
+
+```bash
+pixi run python score.py --verify_weights
+```
+
+```
+[verify] 25/25 checkpoints match /path/to/Jin-ddG/ckpt/MANIFEST.json
+```
+
+Anything other than `25/25` means a broken download — the command names every missing or corrupt
+file and exits non-zero. Checkpoints are unpickled on load, so this also matters for provenance:
+run it before the first scoring run, and only on an archive from the Zenodo record.
+
+Scoring itself refuses an obviously partial set (it compares the number of checkpoints found
+against the manifest) and loads each one strictly, so a file that is not the model it claims to be
+fails instead of scoring with randomly initialised weights. Neither check replaces `--verify_weights`,
+which is the only one that reads the actual bytes.
 
 ## Scoring
 
-```bash
-python score.py --pdbfile <path_to_complex_pdb> --ab_chains <chain_ids> --ag_chains <chain_ids>
-```
+### Quick start — and the install acceptance test
 
-One command goes from a PDB file to a ΔΔG table: it builds the interface residue graph, runs
-ProteinMPNN for the node features, and decodes the head. A full scan takes a few seconds on an
-A6000.
-
-A worked example you can run as-is — PDB 1A2Y is the HyHEL-10 Fv bound to lysozyme, with chains
-A and B the antibody and chain C the antigen:
+PDB 1A2Y is the D1.3 Fv bound to hen egg-white lysozyme (D18A mutant): chain A is the light chain,
+B the heavy chain, C the antigen.
 
 ```bash
 curl -O https://files.rcsb.org/download/1A2Y.pdb
-python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C --out ddg.csv
+pixi run python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C --out ddg.csv
 ```
 
 ```
@@ -86,24 +145,9 @@ python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C --out ddg.csv
 [score] wrote ddg.csv  (1083 substitutions over 57 residues)
 ```
 
-Arguments:
-
-- `--pdbfile` — the antibody–antigen complex.
-- `--ab_chains` / `--ag_chains` — chain ids on each side, e.g. `H,L` and `A`.
-- `--single_ddG_weights` — checkpoints; globs accepted. Defaults to every shipped member, which is
-  the read-out: the mean of their predicted distributions.
-- `--multi_ddG_weights` — the epistasis-head checkpoint, used only with `--multi_mut`.
-- `--multi_single_weights` — the single-mutation checkpoints a *variant* is composed from.
-  Defaults to the `d128L4` member's five folds; see **Multiple mutations**.
-- `--multi_mut` — a variant to score, repeatable.
-- `--out` — per-substitution table (default `ddg.csv`).
-- `--multi_out` — per-variant table (default `<out>_multi.csv`).
-- `--stab_thresh` — stabilizer thresholds `T` for the reported `E[ΔΔG < T]`. Default `-0.1`, the
-  threshold the model's stabilizer selection was evaluated at.
-- `--antibody_only` — score antibody-side residues only.
-- `--device` — defaults to `cuda` when available.
-
-Output, one row per (residue, target amino acid):
+**Treat this as the acceptance test.** A correct install reproduces every number in that log —
+`57 interface targets`, `591 edges`, `20 checkpoints averaged`, `1083 substitutions` — and these
+first rows:
 
 ```
 chain,position,wt_aa,mt_aa,pred_ddg,side,e_ddg_lt_-0.1
@@ -112,18 +156,114 @@ A,30,H,C,0.6457,ab,-0.0358
 A,30,H,D,0.8710,ab,-0.0323
 ```
 
-Both columns are kcal/mol, and more negative is more stabilizing. `pred_ddg` is `E[ΔΔG]`, the
-mean of the whole predicted distribution. `e_ddg_lt_*` is the **partial** expectation
-`E[ΔΔG < T] = Σ_{c < T} p·c` over the bins below `T` — the stabilizer score. It is **not** a
-probability: it falls as either more mass moves below `T` or that mass sits further below it.
+Expect agreement to **3 decimal places, not 4**: CUDA's `index_add_` is non-deterministic, so one
+or two of the 1083 rows drift in the last digit between runs and between CPU and GPU. A different
+checkpoint count means a broken download (step 5); a different residue or edge count means the
+chain ids are wrong.
+
+A full scan takes **~4 s on an A6000**, almost all of it loading 20 checkpoints and ProteinMPNN.
+
+### Choosing the chains
+
+The chain ids are the one input you have to get right, and a wrong-but-valid choice produces
+numbers rather than an error. Any chain you do **not** name is excluded from the interface graph
+*and* from the ProteinMPNN input, so the choice changes the predictions.
+
+```bash
+grep ^COMPND 1A2Y.pdb                            # what each chain is
+awk '/^ATOM/ && substr($0,13,4)==" CA " {print substr($0,22,1)}' 1A2Y.pdb | uniq -c
+```
+
+The first prints the molecule names per chain; the second gives residue counts, where an Fv shows
+as two chains of ~110–120 residues. Name the antibody chains (usually VH and VL) in `--ab_chains`
+and the antigen in `--ag_chains`. If the file holds two copies of the complex, name **one** copy.
+
+### Input requirements
+
+- **PDB format only** — mmCIF is not read. Convert first.
+- **Single-character chain ids.**
+- **No insertion codes.** Residues are keyed by (chain, residue number), so `H100` and `H100A`
+  would merge. Kabat and Chothia numbering put insertion codes in CDR-H3, so `score.py` refuses
+  such a file rather than scoring a residue that does not exist. Renumber sequentially first
+  (e.g. `pdb_reres` from pdb-tools) and map the output positions back yourself.
+- **`ATOM` records of the 20 standard residues only.** `HETATM` is skipped, so selenomethionine
+  (MSE) and other modified residues vanish from both the graph and the ProteinMPNN sequence —
+  convert MSE to MET first. Hydrogens are dropped; the first altloc of each atom is kept.
+- `chain` and `position` in the output are the **input file's own** chain id and residue number.
+
+### Which residues get scored
+
+Not every CDR residue. Targets are the residues passing the interface rule the model was trained
+on — a heavy atom within 6 Å across the interface, or Cα within 10 Å. The `(+84 context)` in the
+log is a 6 Å shell that informs the prediction but is never scored, and a CDR residue that does
+not contact the antigen is simply absent from the table.
+
+To force a specific residue in, name it chain-qualified in `--multi_mut` (see below); it is added
+to the target set with all 19 of its substitutions. Doing so adds graph edges, so the other rows
+shift slightly — a table from a plain run is not byte-identical to one from a `--multi_mut` run.
+
+### Arguments
+
+| flag | default | meaning |
+|---|---|---|
+| `--pdbfile` | required | the antibody–antigen complex |
+| `--ab_chains` / `--ag_chains` | required | chain ids per side, e.g. `H,L` and `A` |
+| `--out` | `ddg.csv` | per-substitution table, relative to the working directory |
+| `--antibody_only` | off | keep antibody-side rows only |
+| `--stab_thresh` | `-0.1` | thresholds `T` for `E[ΔΔG < T]`; one column per value |
+| `--device` | `cuda` if available | `cuda`, `cuda:N` or `cpu` |
+| `--verify_weights` | off | sha256 the checkpoints against `MANIFEST.json` and exit |
+| `--single_ddG_weights` | all 20 members | checkpoints to average; globs accepted |
+| `--multi_mut` | — | a variant to score, repeatable |
+| `--multi_ddG_weights` | — | the epistasis head; enables the epistasis term |
+| `--multi_single_weights` | `d128L4` × 5 folds | the singles a *variant* is composed from |
+| `--multi_out` | `<out stem>_multi.csv` | per-variant table |
+
+On a multi-GPU node the default is device 0; pin with `CUDA_VISIBLE_DEVICES` or `--device cuda:N`.
+`--device cpu` is supported and costs little here (~6.8 s vs ~4.1 s for 1A2Y), agreeing with the
+GPU to the last printed decimal.
+
+### Output
+
+One row per (residue, target amino acid). The wild-type self-substitution is never emitted.
+
+```
+chain,position,wt_aa,mt_aa,pred_ddg,side,e_ddg_lt_-0.1
+A,30,H,A,0.7174,ab,-0.0338
+```
+
+- `pred_ddg` — `E[ΔΔG]`, the mean of the whole predicted distribution, kcal/mol.
+- `e_ddg_lt_-0.1` — the **partial** expectation `E[ΔΔG < T] = Σ_{c < T} p·c` over the bins below
+  `T`. Also kcal/mol, **not** a probability. It is bounded above by 0, and exactly `0.0` means no
+  predicted mass below `T` at all. It falls as either more mass moves below `T` or that mass sits
+  further below it.
+- `side` — `ab` or `ag`. **The default table contains both sides.** The model was validated on
+  antibody mutations, so treat antigen-side rows as exploratory; pass `--antibody_only` or filter
+  `side == "ab"` for design.
+
+The column name follows the threshold: `--stab_thresh -0.1 -0.5` gives `e_ddg_lt_-0.1` and
+`e_ddg_lt_-0.5`.
+
+### Ranking candidates
+
+Sort **ascending on the stabilizer column** — most negative first:
+
+```bash
+(head -1 ddg.csv; tail -n +2 ddg.csv | sort -t, -k7,7g) | head -20
+```
+
+That column is the score the model's own stabilizer-enrichment and top-k evaluation uses;
+`pred_ddg` is the bulk read-out judged by per-antibody Spearman. **The two orderings disagree** —
+pick one deliberately rather than sorting by whichever is handy.
 
 ### A note on the stabilizer thresholds
 
-The sum runs over bins whose *centre* is below `T`, so it steps at the centres rather than
-varying continuously: under the shipped scheme (centres −0.39, −0.18, −0.05 on the stabilizing
-side) any `T` in `(−0.39, −0.18]` selects one bin, and any `T` at or below −0.39 selects none and
-reports 0 for every cell. `score.py` warns in both cases. Thresholds separate more finely for a
-variant, where the convolution spreads mass across a fine grid.
+The sum runs over bins whose *centre* is below `T`, so it steps at the centres rather than varying
+continuously. The stabilizing centres are **−0.39, −0.18, −0.05**, so the default `T = −0.1`
+selects two bins, any `T` in `(−0.18, −0.05]` gives a byte-identical single-substitution column,
+and any `T` at or below −0.39 selects none and reports 0 everywhere. `score.py` warns in the last
+case. Thresholds separate more finely for a variant, where the convolution spreads mass across a
+fine grid.
 
 ### Multiple mutations
 
@@ -131,19 +271,18 @@ Give a variant as `<WT><position><MT>` tokens joined by `_`, chain-qualified whe
 ambiguous. Without `--multi_ddG_weights` the variant is scored as independent mutations.
 
 ```bash
-python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C \
+pixi run python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C \
     --multi_ddG_weights ckpt/multi_mut/fold0.pt \
     --multi_mut A:H30A_A:Y32A_A:Y50A
 ```
-
-`additive_ddg` is reported beside `pred_ddg`, so the size of the epistasis term is visible:
 
 ```
 variant,n_mut,additive_ddg,pred_ddg,e_ddg_lt_-0.1
 A:H30A_A:Y32A_A:Y50A,3,3.2357,2.8535,-0.5071
 ```
 
-Three things about this table are easy to misread:
+`additive_ddg` is reported beside `pred_ddg` so the size of the epistasis term is visible. Three
+things about this table are easy to misread:
 
 - **It is a different model from the table above.** The multi-mutation read-out is the `d128L4`
   member alone, end to end: the singles a variant is composed from and the epsilon that composes
@@ -153,22 +292,93 @@ Three things about this table are easy to misread:
   reported multi-mutation numbers were measured with. `--multi_single_weights` overrides it.
 - **The epsilon head is for |M| ≥ 2**, and it only improves on the additive baseline at n ≥ 3; at
   n = 2 it ties. For a single substitution, drop `--multi_ddG_weights` and read the
-  per-substitution table instead — `score.py` warns if you do not.
+  per-substitution table instead — `score.py` warns if you do not. Variants are bounded at
+  |M| ≤ 9, the range the head was trained and evaluated on.
 - **`e_ddg_lt_*` is much larger here than for a single substitution.** The epsilon residual lives
-  on a coarse uniform grid over [−6, 6], so convolving it broadens the variant's distribution.
-  The mean is barely moved; the stabilizing partial expectation is. Compare the two tables only
-  within a table.
+  on a coarse uniform grid over [−6, 6], so convolving it broadens the variant's distribution. The
+  mean is barely moved; the stabilizing partial expectation is. Compare values only within a table.
 
 The wild-type letter in each token is checked against the structure, so a mis-numbered spec fails
-instead of scoring the wrong residue:
+instead of scoring the wrong residue — the cheap way to confirm your numbering before a batch:
 
 ```
 B:30 is T in the structure, not H -- check the numbering of your mutation spec.
 ```
 
-A chain-qualified site is also forced into the scored target set even if it sits just outside the
-interface, so naming one can add a residue (and its 19 substitutions) to the per-substitution
-table.
+### Running it on a Slurm cluster
+
+`run.slurm` wraps the scheduler call and the environment:
+
+```bash
+bash run.slurm score --pdbfile complex.pdb --ab_chains H,L --ag_chains A --out ddg.csv
+```
+
+It passes every flag through to `score.py`. For a batch job, note that the job shell inherits
+neither your `cd` nor your exports, so use absolute paths and set both variables:
+
+```bash
+#!/bin/bash
+#SBATCH -p gpu --gres=gpu:1 -c 4 --mem=16G -t 00:30:00
+export PATH="$HOME/.pixi/bin:$PATH"
+export JINDDG_MPNN_REPO=/path/to/ProteinMPNN
+export JINDDG_CKPT_DIR=/scratch/$USER/jinddg_ckpt     # optional
+pixi run --manifest-path /path/to/Jin-ddG/pixi.toml \
+  python /path/to/Jin-ddG/score.py \
+    --pdbfile /abs/path/complex.pdb --ab_chains H,L --ag_chains A \
+    --out /abs/path/out/complex.csv
+```
+
+One GPU and 16 GB is enough for any interface.
+
+### Scoring many structures
+
+**There is no batch mode.** One process scores one `--pdbfile`; the model is loaded inside the
+scoring call, so every structure pays for 20 checkpoint loads plus a ProteinMPNN load. For 1A2Y
+that fixed cost dominates the ~4 s run. There is no `--pdblist` and no supported importable entry
+point for reusing a loaded model across structures.
+
+So a pipeline runs one job per structure, which parallelises cleanly as a job array:
+
+```bash
+#SBATCH --array=1-100%8
+pdb=$(sed -n "${SLURM_ARRAY_TASK_ID}p" pdblist.txt)
+pixi run --manifest-path /path/to/Jin-ddG/pixi.toml python /path/to/Jin-ddG/score.py \
+  --pdbfile "$pdb" --ab_chains H,L --ag_chains A \
+  --out "/abs/path/out/$(basename "$pdb" .pdb).csv"
+```
+
+Give each structure its own `--out`; the default `ddg.csv` is relative to the working directory, so
+concurrent jobs in one directory overwrite each other. Keep the concurrency limit (`%8` above)
+within your share of the queue.
+
+### Not supported
+
+- **Insertions and deletions** — substitutions only.
+- **Non-antibody protein–protein complexes** — the code will run and produce numbers, but they are
+  outside the domain the model was trained and validated on.
+- **Per-prediction uncertainty** — the distribution's spread is not calibrated as a confidence.
+- **In-process batch scoring** — see above.
+- **mmCIF input**, insertion codes, and multi-character chain ids.
+
+### When it fails
+
+Every failure is a message on stderr and a non-zero exit, so `set -e` is enough for a wrapper to
+branch on.
+
+| message | cause | fix |
+|---|---|---|
+| `nothing matches '.../ckpt/single_mut/*/fold*.pt'` | weights not unpacked | install step 4, or set `JINDDG_CKPT_DIR` |
+| `found N single-mutation checkpoints ... MANIFEST.json lists 20` | partial unpack | re-extract, then `--verify_weights` |
+| `Error(s) in loading state_dict` | a checkpoint is corrupt or not this model | re-download, then `--verify_weights` |
+| `members disagree on bin_scheme` | checkpoints from different generations mixed | unpack one archive, not two |
+| `no MANIFEST.json under ...` | `--verify_weights` pointed at the wrong directory | check `JINDDG_CKPT_DIR` |
+| `ProteinMPNN weights not found at ...` | `JINDDG_MPNN_REPO` unset in this shell or job | install step 3 |
+| `no such file` | wrong `--pdbfile` path | — |
+| `no standard-residue ATOM records read` | mmCIF, or an all-`HETATM` file | convert to PDB |
+| `carries an insertion code` | Kabat/Chothia numbering | renumber sequentially |
+| `--ab_chains and --ag_chains overlap` | a chain named on both sides | — |
+| `B:30 is T in the structure, not H` | `--multi_mut` numbering does not match the file | check the spec against the structure |
+| `[score] warning: ... at or below the lowest bin centre` | `--stab_thresh` below −0.39 | the column is 0 everywhere; raise `T` |
 
 ## Training
 
@@ -181,31 +391,32 @@ given by `train.cv_fold`:
 
 ```bash
 # 1. pretrain on SAbDab + general-protein FoldX saturation
-python -m jinddg.train.train_model_single_mut --run-name pretrain_f0 \
+pixi run python -m jinddg.train.train_model_single_mut --run-name pretrain_f0 \
     --set data.label_source=foldx+gp --set train.cv_fold=0
 
 # 2. fine-tune on SAbDab alone, L2RW-reweighted against DMS
-python -m jinddg.train.train_model_single_mut --run-name single_f0 \
+pixi run python -m jinddg.train.train_model_single_mut --run-name single_f0 \
     --set train.cv_fold=0 --set train.init_ckpt=runs/pretrain_f0_<ts>/ep1.pt
 ```
 
 The multi-mutation epsilon head trains on a **frozen** single-mutation backbone:
 
 ```bash
-python -m jinddg.train.train_model_multi_mut --fold 0 \
+pixi run python -m jinddg.train.train_model_multi_mut --fold 0 \
     --init-ckpt runs/single_f0_<ts>/ep5.pt --run-name epsilon_f0 \
     --epi-output distogram --epi-reweight 3 --save-epoch-ckpts --max-l 900
 ```
 
 Evaluate a checkpoint against the DMS measurements with
-`python -m jinddg.evaluation.eval_dms --ckpt runs/<run>/best.pt`.
+`pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/<run>/best.pt`.
 
 > **Training needs prepared caches that are not in this repository yet.** Both trainers read
 > finished caches (`cache/graphs_reg`, `cache/dms_graphs`, `cache/dms_labels_reg.json`,
 > `cache/split.json`, `cache/if_logits`, `cache/dms_antigen_cluster.json`,
 > `cache/leakfree_pretrain/fold*.json`). The code that builds them from raw FoldX/DMS input, and
-> the caches themselves, will be released after publication. Inference with `score.py` needs none
-> of it — it featurises a PDB file on its own.
+> the caches themselves, will be released after publication. **Scoring needs none of it** —
+> `score.py` featurises a PDB file on its own, which is why it is the only part of this package
+> that works from a plain release checkout.
 
 Point the package at your data roots with environment variables or a gitignored
 `configs/local.yaml`; the package itself carries no absolute paths. The relevant ones are
@@ -218,6 +429,7 @@ and the shipped model was trained on that generation.
 
 ```
 score.py                            PDB -> ΔΔG table, self-contained inference
+run.slurm                           scheduler wrapper: score | smoke | train | eval
 configs/                            the shipped recipe, one file per domain
 jinddg/config.py                    paths, namespaces, the YAML loader and its schema
 jinddg/dataset.py                   graph loading, collation, ProteinMPNN features
@@ -238,8 +450,9 @@ ckpt/MANIFEST.json                  epoch, size and sha256 of the released weigh
 | training signal | FoldX saturation ΔΔG, L2RW-reweighted against DMS | DMS variants with \|M\| ≥ 2 |
 | read-out | mean of 4 members × 5 folds | the `d128L4` member alone, end to end |
 
-Bins are `ddg15`: 15 rule-based widths growing geometrically outward from a hard ΔΔG = 0 edge, so
-nothing in the output discretisation is fitted to the data the model is scored on.
+Bins are `ddg15`: widths grow geometrically outward from a hard ΔΔG = 0 edge, by a factor of 1.6
+over three stabilizing bins and 1.2 over twelve destabilizing ones, starting from 0.10 kcal/mol on
+each side. Nothing in the output discretisation is fitted to the data the model is scored on.
 
 ## Citation
 

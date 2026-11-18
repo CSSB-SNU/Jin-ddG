@@ -43,8 +43,14 @@ if_unbound: true
 # only set those centers.
 #
 # COST: 3 stabilising bins means everything below -0.26 is one bin, so neither enrichment
-# operating point (-0.50, -1.00) is an exact edge, and a single substitution cannot express a
-# tail mass below -0.26. Lower r_stab if that resolution is needed.
+# operating point (-0.50, -1.00) is an exact edge, and the stabilizer score E[ddG < T] of a single
+# substitution steps only at the three stabilising centres. Lower r_stab if that resolution is
+# needed.
+#
+# FROZEN alongside the released weights. A checkpoint records only the scheme NAME; the edges and
+# centres below are what every prediction is decoded against. Editing them while keeping the name
+# rescales every published ddG with no error anywhere. A new discretisation needs a new name AND
+# retrained weights.
 bins:
   ddg15:
     centers: [-0.39, -0.18, -0.05, 0.05, 0.16, 0.29, 0.45, 0.64, 0.865, 1.14, 1.47, 1.865,
