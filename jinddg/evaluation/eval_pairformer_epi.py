@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
 """Evaluate PairformerEpi on DMS ground truth + shared per-complex loader.
 
-Prediction for a variant M:  ΔΔG(M) = Σ_i s(i,a_i) + E[r_M]   (r_M = the gated pairwise residual)
-  * double (n=2)  -> DMS double ΔΔG (epistasis_labels, src design/multi/adali, binders)
-  * multi  (n>=3) -> DMS multi  ΔΔG (same src, binders)
-
 Reports per-antibody + pooled Spearman for the MODEL vs the ADDITIVE baseline (Σ s only, r_M=0),
 so the epistasis head's contribution is isolated. Reuses multi_mut_data's DMS label loaders and
 build_combo_arrays. Per-complex (Pairformer is intra-complex); the EGNN + Pairformer forward run
