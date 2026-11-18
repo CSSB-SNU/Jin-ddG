@@ -196,21 +196,48 @@ THREE_TO_ONE = {
 # Data tables live INSIDE the config file of the domain they belong to -- the bin layouts in
 # model.yaml, the DMS roster in data.yaml -- so there is one file per domain and no extra ones.
 # load_config() pops these keys before validating, since they are tables rather than fields.
-TABLE_KEYS = {"model": "bins", "data": "dms"}
+TABLE_KEYS = {"model": ("bins", "members"), "data": ("dms",), "train": ("member_epochs",)}
 
 
-def _table(section: str) -> dict:
+def _table(section: str, key: str) -> dict:
     import yaml
     p = CONFIG_DIR / f"{section}.yaml"
     if not p.exists():
         raise FileNotFoundError(f"{p} missing")
-    key = TABLE_KEYS[section]
+    if key not in TABLE_KEYS.get(section, ()):
+        raise KeyError(f"{key!r} is not a table of {section}.yaml")
     raw = yaml.safe_load(p.read_text()) or {}
     if key not in raw:
-        raise KeyError(f"{p} has no {key!r} block (it holds the {key} tables)")
+        raise KeyError(f"{p} has no {key!r} block (it holds the {key} table)")
     return raw[key]
 
-DIST_BIN_SCHEMES = _table("model")
+DIST_BIN_SCHEMES = _table("model", "bins")
+
+# The released ensemble, split across the two files by domain: the encoders in model.yaml, the
+# epochs they are taken at in train.yaml. Training selects nothing, so an epoch is a property of
+# the release rather than of a run -- see the member_epochs block.
+MEMBER_ARCH: dict = _table("model", "members")                 # member -> {dim, layers}
+_EPOCHS = _table("train", "member_epochs")
+MEMBER_EPOCHS: dict = _EPOCHS["single_mut"]                    # member -> {pretrain, finetune}
+MULTI_MUT_EPOCH: int = int(_EPOCHS["multi_mut"]["finetune"])
+DEFAULT_MEMBER = "d128L4"       # the one the multi-mutation path uses end to end
+
+if set(MEMBER_ARCH) != set(MEMBER_EPOCHS):                     # one roster, two files
+    raise ValueError(f"members disagree: model.yaml has {sorted(MEMBER_ARCH)}, "
+                     f"train.yaml has {sorted(MEMBER_EPOCHS)}")
+
+
+def member_epoch(member: str, stage: str = "finetune") -> int:
+    """The epoch `member` is taken at, for "finetune" (the deployed checkpoint) or "pretrain" (the
+    warm-start point stage 2 began from). Raises rather than guessing: an unrecorded epoch is one
+    nobody selected, and the wrong epoch on the right weights is silent."""
+    if member not in MEMBER_EPOCHS:
+        raise KeyError(f"unknown member {member!r}; train.yaml defines {sorted(MEMBER_EPOCHS)}")
+    rec = MEMBER_EPOCHS[member]
+    if stage not in rec:
+        raise KeyError(f"{member} has no {stage!r} epoch; recorded: {sorted(rec)}")
+    return int(rec[stage])
+
 
 def dist_bins(scheme: str, lo: float, hi: float, n_classes: int):
     """Return (edges, centers) for a distogram bin scheme: the NON-UNIFORM table in model.yaml,
@@ -238,7 +265,7 @@ MULTI_MAX_NMUT = 9
 # Which antibodies exist, what they bind, which are excluded (`dms` block of configs/data.yaml).
 # ============================================================================
 
-_DMS = _table("data")
+_DMS = _table("data", "dms")
 
 DMS_PDB: dict = _DMS["pdb"]                   # antibody dir -> PDB id (None = no structure)
 
@@ -359,8 +386,6 @@ class TrainCfg:
     lr: float
     weight_decay: float
     batch_size: int
-    stab_weight: float
-    stab_thresh: float
     save_epoch_ckpts: bool
     num_workers: int
     seed: int
@@ -438,7 +463,8 @@ def load_config(path=None) -> "Config":
                 f"{f} missing. The config lives in configs/{{data,model,train,wandb}}.yaml; "
                 f"all four are required.")
         raw[sec] = _read(f)
-        raw[sec].pop(TABLE_KEYS.get(sec, ""), None)   # tables, not fields -- see TABLE_KEYS
+        for _k in TABLE_KEYS.get(sec, ()):            # tables, not fields -- see TABLE_KEYS
+            raw[sec].pop(_k, None)
     src = {sec: str(CONFIG_DIR / f"{sec}.yaml") for sec in _SECTIONS}
     if path:                                     # experiment overlay: any subset of sections/keys
         p = Path(path)

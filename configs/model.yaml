@@ -38,3 +38,14 @@ bins:
       2.34, 2.91, 3.59]
     edges: [-0.52, -0.26, -0.1, 0.0, 0.1, 0.22, 0.36, 0.54, 0.74, 0.99, 1.29, 1.65, 2.08, 2.6,
       3.22, 3.96]
+
+# --- Encoders of the RELEASED ensemble --------------------------------------------------------
+# Four sizes. The fields at the top of this file are d128L4's -- the default member, what a plain
+# training run builds, and the one the multi-mutation path uses end to end. The single-mutation
+# read-out is the mean over all four x five CV folds (20 checkpoints).
+# The epoch each member is DEPLOYED at is not here: see `member_epochs` in train.yaml.
+members:
+  d128L4:  {dim: 128, layers: 4}
+  d128L12: {dim: 128, layers: 12}
+  d256L12: {dim: 256, layers: 12}
+  d384L12: {dim: 384, layers: 12}

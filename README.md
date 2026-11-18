@@ -414,6 +414,25 @@ pixi run python -m jinddg.train.train_model_multi_mut --fold 0 \
     --epi-output distogram --epi-reweight 3 --save-epoch-ckpts --max-l 900
 ```
 
+The released ensemble is four encoder sizes, and **each uses different epochs in both stages** —
+the encoders are the `members` block of `configs/model.yaml`, the epochs the `member_epochs` block
+of `configs/train.yaml`:
+
+| member | dim | layers | pretrain (warm-start from) | fine-tune (deployed) |
+|---|---|---|---|---|
+| `d128L4` (the default member) | 128 | 4 | ep1 | **ep5** |
+| `d128L12` | 128 | 12 | ep0 | ep1 |
+| `d256L12` | 256 | 12 | ep0 | ep1 |
+| `d384L12` | 384 | 12 | ep0 | ep1 |
+| epsilon head (on the frozen `d128L4`) | — | — | — | ep1 |
+
+Both stages run the same fixed `epochs: 30` schedule; the numbers above are the epochs the
+release takes out of it. They are not interchangeable — the small default member warm-starts one
+epoch later and peaks four epochs later than the three deeper ones, which are deployed straight
+out of their first fine-tune epoch. `ckpt/MANIFEST.json` records the fine-tune epoch per file and
+`score.py --verify_weights` checks that the two still agree, so a retrained member with a stale
+epoch is caught rather than scored.
+
 **Both trainers run a fixed schedule and select nothing.** They train for exactly `train.epochs`
 (`--epochs` for the epsilon head), write `ep{e}.pt` every epoch and the per-epoch metrics to
 `history.json`, and stop. There is no `best.pt` and no early stopping, because the deployed epoch

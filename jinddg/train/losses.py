@@ -21,7 +21,6 @@ def _bin_index(yv: torch.Tensor, d: int, edges) -> torch.Tensor:
 
 def masked_distribution_ce_loss(logits: torch.Tensor, y_cont: torch.Tensor,
                                 mask: torch.Tensor, edges,
-                                stab_weight: float = 1.0, stab_thresh: float = -0.85,
                                 reduction: str = "mean") -> torch.Tensor:
     """The masked distribution-CE loss for the ΔΔG distogram head.
     The head predicts a DISTRIBUTION over ΔΔG bins per (residue, target-AA) cell, not a class and
@@ -41,6 +40,4 @@ def masked_distribution_ce_loss(logits: torch.Tensor, y_cont: torch.Tensor,
     logp = F.log_softmax(lv, dim=-1)                            # [M,d]
     logpt = logp.gather(1, idx.unsqueeze(1)).squeeze(1)         # [M]
     loss = -logpt
-    if stab_weight != 1.0:                       # flat upweight: cells with ΔΔG < stab_thresh
-        loss = loss * torch.where(yv < stab_thresh, yv.new_tensor(stab_weight), yv.new_tensor(1.0))
     return loss if reduction == "none" else loss.mean()

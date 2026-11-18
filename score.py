@@ -56,7 +56,7 @@ CONTEXT_RADIUS = 6.0              # the _ctx6 generation appends a 6 A shell aro
 CKPT_DIR = Path(os.environ.get("JINDDG_CKPT_DIR") or Path(__file__).resolve().parent / "ckpt")
 SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "*" / "fold*.pt")
 # The MULTI read-out is the default member alone, end to end -- see --multi_single_weights.
-MULTI_SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "d128L4" / "fold*.pt")
+MULTI_SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / C.DEFAULT_MEMBER / "fold*.pt")
 MULTI_CKPT_GLOB = str(CKPT_DIR / "multi_mut" / "fold*.pt")
 BB = ("N", "CA", "C", "O")
 DX = 0.05                         # composition grid (A of ddG); fine enough that the composed mean
@@ -393,7 +393,25 @@ def verify_weights() -> int:
     for p in sorted(corrupt):
         print(f"CORRUPT  {p}")
     print(f"[verify] {len(want) - len(missing) - len(corrupt)}/{len(want)} checkpoints match {man}")
-    return 1 if (missing or corrupt) else 0
+
+    # The deployed epoch is recorded twice -- per file in MANIFEST.json, per member in
+    # model.yaml -- and they are read by different code paths, so check they still agree.
+    drift = [f"{mem}: train.yaml {C.member_epoch(mem)} vs MANIFEST {ep}"
+             for mem, ep in m["single_mut"]["epochs"].items()
+             if mem in C.MEMBER_EPOCHS and int(ep) != C.member_epoch(mem)]
+    if int(m["multi_mut"]["epoch"]) != C.MULTI_MUT_EPOCH:
+        drift.append(f"multi_mut: train.yaml {C.MULTI_MUT_EPOCH} vs "
+                     f"MANIFEST {m['multi_mut']['epoch']}")
+    unknown = sorted(set(m["single_mut"]["epochs"]) - set(C.MEMBER_EPOCHS))
+    for d in drift:
+        print(f"EPOCH    {d}")
+    if unknown:
+        print(f"EPOCH    members in MANIFEST but not in train.yaml: {unknown}")
+    if not drift and not unknown:
+        depl = {k: C.member_epoch(k) for k in sorted(C.MEMBER_EPOCHS)}
+        print(f"[verify] deployed epochs agree with train.yaml: {depl}, "
+              f"multi_mut {C.MULTI_MUT_EPOCH}")
+    return 1 if (missing or corrupt or drift or unknown) else 0
 
 
 def expand_weights(patterns, flag: str = "--single_ddG_weights") -> list:

@@ -15,15 +15,6 @@ weight_decay: 0.0001
 
 batch_size: 32
 
-# --- flat upweight on STABILISING cells in the distribution-CE loss
-# (losses.masked_distribution_ce_loss). 1.0 = off, which is what the shipped model was trained
-# with; the knob stays because it is the one cheap handle on the stabiliser class imbalance.
-# multiply the loss of cells with ΔΔG < stab_thresh
-stab_weight: 1.0
-
-# "stabilizing" cutoff for that upweight
-stab_thresh: -0.85
-
 # Training runs for exactly `epochs` epochs. There is no in-run checkpoint selection and no early
 # stopping: the deployed epoch is chosen afterwards, per member, from the leak-free OOF curves,
 # and that choice is not something the trainer can see. Every epoch is therefore written out and
@@ -32,6 +23,29 @@ stab_thresh: -0.85
 # write run_dir/ep{e}.pt every epoch, which is what the fixed-epoch selection reads. false keeps
 # only the last epoch (large runs; nothing else is recoverable afterwards).
 save_epoch_ckpts: true
+
+# --- Which epoch each RELEASED checkpoint is taken at ------------------------------------------
+# Both stages run the fixed `epochs` schedule above; these are the epochs the release actually
+# uses out of it, chosen per member from the leak-free OOF curves after training.
+#
+#   pretrain -- the epoch of the stage-1 (foldx+gp) run that stage 2 warm-starts from, i.e. what
+#               train.init_ckpt pointed at. NOT a number the pretrain stopped at.
+#   finetune -- the epoch of the stage-2 run that is deployed. THIS IS THE SHIPPED CHECKPOINT.
+#
+# BOTH DIFFER BY MODEL SIZE and are not interchangeable: the small default member warm-starts one
+# epoch later and peaks four epochs later than the three deeper ones, which are deployed straight
+# out of their first fine-tune epoch. Retraining a member means re-deriving its epochs.
+# ckpt/MANIFEST.json records the finetune epoch per file; `score.py --verify_weights` checks that
+# the two still agree.
+member_epochs:
+  single_mut:
+    d128L4:  {pretrain: 1, finetune: 5}
+    d128L12: {pretrain: 0, finetune: 1}
+    d256L12: {pretrain: 0, finetune: 1}
+    d384L12: {pretrain: 0, finetune: 1}
+  # epsilon (epistasis) head, trained on the frozen d128L4 backbone rather than warm-started
+  multi_mut:
+    finetune: 1
 
 num_workers: 4
 

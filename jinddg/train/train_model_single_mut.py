@@ -305,13 +305,9 @@ def main() -> int:
     print(f"[train] EGNN params: {n_params:,}  head: ({cfg.model.n_targets},{cfg.model.n_classes})",
           flush=True)
 
-    loss_fn = functools.partial(masked_distribution_ce_loss, edges=dist_edges,
-                                stab_weight=cfg.train.stab_weight,
-                                stab_thresh=cfg.train.stab_thresh)
-    _sw = (f"  STAB-UPWEIGHT (x{cfg.train.stab_weight} for ΔΔG<{cfg.train.stab_thresh})"
-           if cfg.train.stab_weight != 1.0 else "")
+    loss_fn = functools.partial(masked_distribution_ce_loss, edges=dist_edges)
     print(f"[train] loss: distribution_ce ({cfg.model.n_classes} bins, "
-          f"scheme={cfg.data.bin_scheme}) -- distogram-style ΔΔG CE{_sw}")
+          f"scheme={cfg.data.bin_scheme}) -- distogram-style ΔΔG CE")
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.train.lr,
                             weight_decay=cfg.train.weight_decay)
