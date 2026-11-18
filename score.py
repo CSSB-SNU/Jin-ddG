@@ -23,6 +23,9 @@ from __future__ import annotations
 import argparse
 import csv
 import glob
+import hashlib
+import json
+import os
 import re
 import sys
 import tempfile
@@ -47,8 +50,10 @@ NODE_HEAVY, NODE_CA = 6.0, 10.0
 EDGE_CUTOFF = 4.5                 # edge rule
 CONTEXT_RADIUS = 6.0              # the _ctx6 generation appends a 6 A shell around the targets
 
-# The shipped weights, relative to this file, so a bare run scores the default model.
-CKPT_DIR = Path(__file__).resolve().parent / "ckpt"
+# The released weights. Default <repo>/ckpt, so a bare run in a checkout that has them scores the
+# default model; JINDDG_CKPT_DIR moves it, so one unpacked copy on shared storage serves every
+# checkout and every pipeline job.
+CKPT_DIR = Path(os.environ.get("JINDDG_CKPT_DIR") or Path(__file__).resolve().parent / "ckpt")
 SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "*" / "fold*.pt")
 # The MULTI read-out is the default member alone, end to end -- see --multi_single_weights.
 MULTI_SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "d128L4" / "fold*.pt")
@@ -77,10 +82,26 @@ def read_pdb(pdb: Path) -> "OrderedDict":
             continue
         if ln[16] not in (" ", "A"):
             continue
+        # Residues are keyed by (chain, resSeq) with no insertion code, so H100 and H100A would
+        # merge into one node carrying the first residue's identity and both their atoms. Kabat and
+        # Chothia numbering put insertion codes in exactly the loop we care about most, CDR-H3, so
+        # refuse the file rather than score a residue that does not exist.
+        if ln[26] != " ":
+            site = f"{ln[21]}{ln[22:26].strip()}"
+            raise SystemExit(
+                f"{pdb}: residue {site}{ln[26]} carries an insertion code. Residues are keyed by "
+                f"(chain, residue number), so {site}{ln[26]} would silently merge with {site}. "
+                f"Renumber the structure sequentially before scoring (e.g. `pdb_reres` from "
+                f"pdb-tools) and map the output positions back yourself.")
         key = (ln[21], int(ln[22:26]))
         e = res.setdefault(key, {"aa": aa, "atoms": OrderedDict()})
         name = ln[12:16].strip()
-        if ln[76:78].strip() == "H" or name.startswith("H"):
+        # Drop hydrogens -- the training interface rule is heavy-atom. The element column decides
+        # when it is filled; when it is blank (older and MD-derived files) fall back to the name,
+        # where PDB v2 puts the H in second place: "1HB", "2HG1". Missing that pattern would let
+        # hydrogens into the 6 A contact test and the 4.5 A edge distances, moving every number.
+        if (ln[76:78].strip() == "H" or name[:1] == "H"
+                or (name[:1].isdigit() and name[1:2] == "H")):
             continue
         e["atoms"].setdefault(name, (float(ln[30:38]), float(ln[38:46]), float(ln[46:54])))
     if not res:
@@ -343,12 +364,51 @@ def resolve_site(d: dict, chain, pos: int, wt: str) -> int:
 # scoring
 # --------------------------------------------------------------------------- #
 
-def expand_weights(patterns) -> list:
+def manifest_single_count():
+    """How many single-mutation checkpoints the release has, or None if there is no manifest."""
+    try:
+        m = json.loads((CKPT_DIR / "MANIFEST.json").read_text())
+        return sum(len(folds) for folds in m["single_mut"]["members"].values())
+    except Exception:
+        return None
+
+
+def verify_weights() -> int:
+    """sha256 every released checkpoint against MANIFEST.json. Catches a truncated or partial
+    download, which otherwise scores with however many folds happened to arrive."""
+    man = CKPT_DIR / "MANIFEST.json"
+    if not man.exists():
+        raise SystemExit(f"no MANIFEST.json under {CKPT_DIR}. Unpack the released weights there, "
+                         f"or point JINDDG_CKPT_DIR at a directory that has them.")
+    m = json.loads(man.read_text())
+    want = {CKPT_DIR / "single_mut" / mem / f"{fold}.pt": rec
+            for mem, folds in m["single_mut"]["members"].items() for fold, rec in folds.items()}
+    want.update({CKPT_DIR / "multi_mut" / f"{fold}.pt": rec
+                 for fold, rec in m["multi_mut"]["folds"].items()})
+    missing = [p for p in want if not p.exists()]
+    corrupt = [p for p, rec in want.items()
+               if p.exists() and hashlib.sha256(p.read_bytes()).hexdigest() != rec["sha256"]]
+    for p in sorted(missing):
+        print(f"MISSING  {p}")
+    for p in sorted(corrupt):
+        print(f"CORRUPT  {p}")
+    print(f"[verify] {len(want) - len(missing) - len(corrupt)}/{len(want)} checkpoints match {man}")
+    return 1 if (missing or corrupt) else 0
+
+
+def expand_weights(patterns, flag: str = "--single_ddG_weights") -> list:
+    """Glob the checkpoint patterns. An empty match is fatal: the released weights are not in the
+    repository, so this is the first thing a fresh checkout hits."""
     out = []
     for p in patterns:
         hits = sorted(glob.glob(p))
         if not hits:
-            raise SystemExit(f"--single_ddG_weights: nothing matches {p!r}")
+            raise SystemExit(
+                f"{flag}: nothing matches {p!r}.\n"
+                f"The weights are released separately. Download the archive and unpack it so that\n"
+                f"  {CKPT_DIR}\n"
+                f"holds single_mut/<member>/fold{{0..4}}.pt and multi_mut/fold{{0..4}}.pt, or set\n"
+                f"JINDDG_CKPT_DIR to a directory that already has them. See the README.")
         out.extend(hits)
     return out
 
@@ -377,7 +437,9 @@ def single_distograms(ckpts: list, b: dict, dev: str, quiet: bool = False):
     for p in ckpts:
         ck = torch.load(p, map_location=dev, weights_only=False)
         m = build_model(ck["model_kwargs"]).to(dev)
-        m.load_state_dict(ck["model_state"], strict=False); m.eval()
+        # strict: a key mismatch means the file is not the model it claims to be. Loading it
+        # loosely would leave the unmatched modules randomly initialised and score anyway.
+        m.load_state_dict(ck["model_state"], strict=True); m.eval()
         nt = int(ck["model_kwargs"].get("n_targets", C.N_TARGETS))
         nb = int(ck["model_kwargs"]["n_classes"])
         edges, centers, scheme = bins_of(ck, nb)
@@ -408,7 +470,7 @@ def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str, 
     from jinddg.model.model_multi_mut import PairformerEpi
     ck = torch.load(ckpt, map_location=dev, weights_only=False)
     mm = PairformerEpi(**ck["model_kwargs"]).to(dev)
-    mm.load_state_dict(ck["model_state"], strict=False); mm.eval()
+    mm.load_state_dict(ck["model_state"], strict=True); mm.eval()
     combos = [([i for i, _a in v], [a for _i, a in v]) for v in variants]
     arr, _ = build_combo_arrays(combos, 0, dev)
     wt = b["aa_idx"]
@@ -427,9 +489,9 @@ def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str, 
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Predict ddG for every interface substitution of an antibody-antigen complex.")
-    ap.add_argument("--pdbfile", required=True, help="the antibody-antigen complex")
-    ap.add_argument("--ab_chains", required=True, help="antibody chain ids, e.g. H,L")
-    ap.add_argument("--ag_chains", required=True, help="antigen chain ids, e.g. A")
+    ap.add_argument("--pdbfile", help="the antibody-antigen complex (required unless --verify_weights)")
+    ap.add_argument("--ab_chains", help="antibody chain ids, e.g. H,L")
+    ap.add_argument("--ag_chains", help="antigen chain ids, e.g. A")
     ap.add_argument("--single_ddG_weights", nargs="+", metavar="CKPT", default=[SINGLE_CKPTS],
                     help="single-mutation checkpoints; globs allowed. The default is every "
                          "shipped member, which IS the read-out: the 4-member ensemble mean.")
@@ -456,7 +518,16 @@ def main() -> int:
     ap.add_argument("--antibody_only", action="store_true",
                     help="score only antibody-side residues (default: both sides)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--verify_weights", action="store_true",
+                    help="sha256 the checkpoints under the weights directory against its "
+                         "MANIFEST.json, report any missing or corrupt file, and exit")
     a = ap.parse_args()
+
+    if a.verify_weights:
+        return verify_weights()
+    for need in ("pdbfile", "ab_chains", "ag_chains"):
+        if getattr(a, need) is None:
+            ap.error(f"--{need} is required (unless --verify_weights)")
 
     pdb = Path(a.pdbfile)
     if not pdb.exists():
@@ -467,11 +538,24 @@ def main() -> int:
         raise SystemExit(f"--ab_chains and --ag_chains overlap: {sorted(set(ab) & set(ag))}")
     variants_spec = [parse_variant(s) for s in a.multi_mut]
 
+    # Resolve the weights BEFORE featurising: a missing checkpoint is the common first-run failure
+    # and ProteinMPNN takes far longer than a glob, so there is no reason to make the user wait for
+    # it only to be told the weights are not there.
+    ckpts = expand_weights(a.single_ddG_weights)
+    # The read-out is the MEAN over the whole ensemble, so a partial unpack does not fail -- it
+    # quietly averages whatever arrived and reports a different model's number.
+    if a.single_ddG_weights == [SINGLE_CKPTS]:
+        n_want = manifest_single_count()
+        if n_want is not None and len(ckpts) != n_want:
+            raise SystemExit(
+                f"found {len(ckpts)} single-mutation checkpoints under {CKPT_DIR}, but "
+                f"MANIFEST.json lists {n_want}. The read-out is their mean, so a partial set is a "
+                f"different model. Run `score.py --verify_weights` to see what is missing.")
+
     # sites named in --multi_mut are forced into the target set before the graph is built
     keep = {(ch, pos) for v in variants_spec for (ch, pos, _w, _m) in v if ch is not None}
     d, b, cb = featurise(pdb, ab, ag, keep, a.device)
 
-    ckpts = expand_weights(a.single_ddG_weights)
     prob, centers, edges = single_distograms(ckpts, b, a.device, quiet=False)
     ev = expected_ddg_from_logits(torch.from_numpy(np.log(np.clip(prob, 1e-12, None))),
                                  centers=centers).numpy()          # [L,20] E[ddG]
@@ -529,7 +613,7 @@ def main() -> int:
     # A variant is composed from the DEFAULT MEMBER's singles, not from the ensemble that produced
     # the table above -- the deployed multi read-out is that one member end to end. So a variant's
     # additive_ddg does NOT equal the sum of its mutations' pred_ddg rows, by construction.
-    mck = expand_weights(a.multi_single_weights)
+    mck = expand_weights(a.multi_single_weights, "--multi_single_weights")
     comp_prob, comp_cen, _e = single_distograms(mck, b, a.device, quiet=True)
     print(f"[score] variant singles: {len(mck)} checkpoint(s) from "
           f"{Path(mck[0]).parent.name}/ (the multi read-out is the default member alone, so "
