@@ -3,14 +3,7 @@
 
 Targets are the continuous FoldX saturation ΔΔG, binned by the distogram head and scored with
 distribution-CE. Training examples are reweighted online by L2RW (Ren et al. 2018) against a
-clean DMS meta-validation set, and the checkpoint is selected on the held-out antigen-cluster CV
-fold. Best checkpoint -> runs/<run>/best.pt.
-
-The shipped recipe lives in configs/{data,model,train,wandb}.yaml, so no --config is needed;
-per-run tweaks go through --set. `bash run.slurm train <name>` picks this cluster's GPU queue.
-
-  srun -p gpu --gres=gpu:1 -c 8 --mem=32G \
-    pixi run python -m jinddg.train.train_model_single_mut --run-name v1 --set train.epochs=60
+clean SPID DMS meta-validation set.
 
 Two stages make the shipped model, both run by this script:
   1. pretrain  --set data.label_source=foldx+gp   (SAbDab + general-protein FoldX dimers)
@@ -51,7 +44,7 @@ def set_seed(s: int) -> None:
 
 @torch.no_grad()
 def foldx_metrics(model, loader, device, dist: tuple) -> dict:
-    """Train-set sanity check on the FoldX masked labels: Spearman and MAE of the decoded
+    """Trainset sanity check on the FoldX masked labels: Spearman and MAE of the decoded
     expected ΔΔG against the continuous FoldX target. Not used for selection."""
     model.eval()
     yt, yp = [], []
@@ -71,10 +64,6 @@ def foldx_metrics(model, loader, device, dist: tuple) -> dict:
 
 
 def group_kfold_by_cluster(cid2cluster: dict[str, str], k: int) -> dict[str, int]:
-    """Assign each cid to a fold 0..k-1 so that all cids sharing an antigen cluster land
-    in the SAME fold (antigen-disjoint folds: an antigen never spans val/test). Clusters
-    are greedily packed into the currently-smallest fold (largest clusters first) for
-    roughly balanced fold sizes. Deterministic given (cid2cluster, k)."""
     clusters: dict[str, list[str]] = {}
     for cid, cl in cid2cluster.items():
         clusters.setdefault(cl, []).append(cid)
@@ -88,18 +77,11 @@ def group_kfold_by_cluster(cid2cluster: dict[str, str], k: int) -> dict[str, int
     return out
 
 
-LEAKFREE_SCHEMA = 2       # a schema-1 fold file used a different homology rule -> rejected
-LEAKFREE_KFOLD = 5        # the fold count the exclusion sets were built against
+LEAKFREE_SCHEMA = 2       
+LEAKFREE_KFOLD = 5        
 
 
 def load_leakfree_fold(f: int) -> dict:
-    """Read cache/leakfree_pretrain/fold{f}.json -- the complexes that may be trained on when
-    fold `f` is held out -- and refuse it if it does not match THIS run's fold assignment.
-
-    The failure this closes is silent: dropping or adding one antibody REFLOWS the antigen-cluster
-    folds, so fold f's exclusion list would be paired with fold f's NEW holdout and the run would
-    train on homologs of its own test set while still exiting 0. `roster_sha` is a hash of
-    (DMS roster, fold assignment), re-derived here from the live cluster map and compared."""
     import hashlib
     live_folds = group_kfold_by_cluster(
         json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text()), LEAKFREE_KFOLD)
