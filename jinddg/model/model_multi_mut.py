@@ -11,13 +11,7 @@
   * r_M  = a RESIDUAL DISTRIBUTION over `res_centers`. Per-pair features φ([z_ij, aa embeds]) are
            symmetrised, scaled by a learned SOFT Cβ-Cβ distance gate g(d_ij), SUM-pooled over the
            variant's C(k,2) pairs and read out by `res_head`. CE-trained against the binned residual
-           (exp − Σŝ); decoded to a scalar E[r_M] at composition.
-
-The full [L,L,400] grid is NEVER materialised: the pair track is queried only at the pairs that
-actually appear in a variant. Per COMPLEX only (the Pairformer's [L,L,d_pair] triangle ops are
-intra-complex); the EGNN + Pairformer forward run exactly once per complex and every consumer
-gathers from the cached (s, z).
-"""
+           (exp − Σŝ); decoded to a scalar E[r_M] at composition."""
 from __future__ import annotations
 
 import torch
@@ -53,10 +47,8 @@ def pair_input_dim(relpos_k: int, rbf_k: int) -> int:
 
 def build_pair_features(d: dict, device, relpos_k: int, rbf_k: int,
                         rbf_max: float) -> torch.Tensor:
-    """[L, L, pair_input_dim] relpos + backbone-atom RBF distance maps.
-
-    Uses mpnn_X (N/CA/C/O) gathered to graph-node order via mpnn_node_to_full, and
-    mpnn_residue_idx / mpnn_chain_enc for the relative-position encoding."""
+    """[L, L, pair_input_dim] relpos + backbone-atom RBF distance maps."""
+                            
     n2f = d["mpnn_node_to_full"].to(device).long()
     X = d["mpnn_X"].to(device).float()[n2f]                      # [L, 4, 3] per graph node
     resid = d["mpnn_residue_idx"].to(device).long()[n2f]         # [L]
@@ -88,9 +80,7 @@ def build_pair_features(d: dict, device, relpos_k: int, rbf_k: int,
 class SoftGate(nn.Module):
     """g(d) = sigmoid( scale·(thresh − d) ) in (0,1): a SINGLE learnable soft distance cutoff, monotone
     decreasing in the Cβ-Cβ distance d (≈1 for d<thresh, ≈0 for d>thresh), so distant residue pairs
-    contribute ~0 epistasis and capacity focuses on contacting pairs. The distance attenuation is
-    applied EXACTLY ONCE -- an earlier version added an MLP on distance features (rbf(d), contact) on
-    top of this term, i.e. gated distance TWICE; that MLP is removed."""
+    contribute ~0 epistasis and capacity focuses on contacting pairs."""
 
     def __init__(self, thresh0: float = 10.0, scale0: float = 1.0, g_min: float = 0.05):
         super().__init__()
@@ -104,12 +94,6 @@ class SoftGate(nn.Module):
 
 
 class PairformerEpi(nn.Module):
-    """`epi_output`, `moment_head` and `use_pair_rep` are kept as constructor arguments because every
-    shipped checkpoint stores them in `model_kwargs`, but only the deployed setting is accepted: the
-    scalar-ε head, the single-effect moment correction and the no-pair-rep ablation were measured and
-    dropped. A checkpoint asking for one of them is refused rather than silently rebuilt as the
-    default."""
-
     def __init__(self, egnn_kwargs: dict, centers, n_bins: int = 15,
                  d_single: int = 384, d_pair: int = 128, n_block: int = 4,
                  n_head_attention: int = 16, n_head_tri_attention: int = 4, p_drop: float = 0.1,
