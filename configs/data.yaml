@@ -1,13 +1,3 @@
-# data.yaml -- Dataset and label construction: which graphs are read, how a ddG becomes a target.
-#
-# Values are the ones the SHIPPED model was trained with (read out of its own
-# config.json), NOT a template. config.py declares the field names and types; this
-# file is the only place their values live. Override per run with --set data.<field>=<value>.
-#
-# TRAIN graphs are always the SAbDab FoldX saturation set, val/eval is always DMS, the mutation
-# axis is always all 20 amino acids, and the head always predicts a ΔΔG DISTRIBUTION over
-# data.bin_scheme's bins. None of those four is a knob.
-
 # When a complex has no cached ProteinMPNN IF logits, run ProteinMPNN at load time and write
 # the cache (dataset.compute_if_logits), instead of failing. OFF here because on the machine the
 # model was trained on a missing cache means something is wrong and should be loud; a deployed
@@ -15,21 +5,19 @@
 # see config.MPNN_REPO.
 if_autobuild: false
 
-# lower edge of the ΔΔG range the head covers (kcal/mol). A named bin_scheme carries its own
-# edges, so this bounds the range those edges were designed for rather than cutting the data.
+# lower edge of the ΔΔG range the head covers (kcal/mol).
 dist_lo: -4.0
 
 # upper edge of that range
 dist_hi: 8.0
 
-# bin layout for the distogram head (the `bins` table in model.yaml). model.n_classes must match
-# the scheme's bin count: ddg15 -> 15.
+# bin layout for the DMS head (the `bins` table in model.yaml). model.n_classes must match
 # allowed: ddg15
 bin_scheme: ddg15
 
 # which continuous-ΔΔG cache supplies the TRAIN labels.
-# "foldx" = cache/graphs_reg (SAbDab FoldX saturation, the fine-tune stage and the shipped
-# recipe). "foldx+gp" = that UNION general_protein, used only for the warm-start pretrain.
+# "foldx" = SAbDab FoldX saturation
+# "foldx+gp" = that UNION general_protein
 # allowed: foldx | foldx+gp
 label_source: foldx
 
