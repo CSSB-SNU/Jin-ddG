@@ -122,8 +122,8 @@ PDB on its own, which is why it works from a plain release checkout.
 | architecture | EGNN over the interface graph + a 6 Å context shell | PairformerEpi residual on a frozen backbone |
 | node features | AA identity, side, ProteinMPNN log-probs (bound **and** unbound) | inherited |
 | head | 15-bin ΔΔG distogram per (residue, target AA) | 15-bin residual distogram per variant |
-| training signal | FoldX saturation ΔΔG, L2RW-reweighted against DMS | DMS variants with \|M\| ≥ 2 |
-| read-out | mean of 4 members × 5 folds | the `d128L4` member alone, end to end |
+| training | FoldX saturation ΔΔG, L2RW-reweighted against DMS | DMS variants with \|M\| ≥ 2 |
+| ensemble | mean of 4 members × 5 folds | the `d128L4` member alone, end to end |
 
 Bins (`ddg15`) grow geometrically outward from a hard ΔΔG = 0 edge — ×1.6 over three stabilizing
 bins, ×1.2 over twelve destabilizing ones, from 0.10 kcal/mol each side — so the output
