@@ -7,6 +7,7 @@
 # The loss is always distribution-CE over the ddg15 bins in model.yaml, and the example
 # reweighter is always L2RW with DMS as the clean meta-validation target. Neither is a knob.
 
+# how long a run trains. Which epoch of it ships is `released_epochs` below.
 epochs: 30
 
 lr: 0.0003
@@ -37,7 +38,7 @@ save_epoch_ckpts: true
 # out of their first fine-tune epoch. Retraining a member means re-deriving its epochs.
 # ckpt/MANIFEST.json records the finetune epoch per file; `score.py --verify_weights` checks that
 # the two still agree.
-member_epochs:
+released_epochs:
   single_mut:
     d128L4:  {pretrain: 1, finetune: 5}
     d128L12: {pretrain: 0, finetune: 1}

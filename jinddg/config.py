@@ -191,7 +191,7 @@ THREE_TO_ONE = {
 # Data tables live INSIDE the config file of the domain they belong to, so there is one file per
 # domain and no extra ones. Loaded once at import; consumers read C.DIST_BIN_SCHEMES / C.DMS_PDB.
 # load_config() pops these keys before validating, since they are tables rather than fields.
-TABLE_KEYS = {"model": ("bins", "members"), "data": ("dms",), "train": ("member_epochs",)}
+TABLE_KEYS = {"model": ("bins",), "data": ("dms",), "train": ("released_epochs",)}
 
 
 def _table(section: str, key: str) -> dict:
@@ -208,18 +208,12 @@ def _table(section: str, key: str) -> dict:
 
 DIST_BIN_SCHEMES = _table("model", "bins")
 
-# The released ensemble, split across the two files by domain: the encoders in model.yaml, the
-# epochs they are taken at in train.yaml. Training selects nothing, so an epoch is a property of
-# the release rather than of a run -- see the member_epochs block.
-MEMBER_ARCH: dict = _table("model", "members")                 # member -> {dim, layers}
-_EPOCHS = _table("train", "member_epochs")
-MEMBER_EPOCHS: dict = _EPOCHS["single_mut"]                    # member -> {pretrain, finetune}
-MULTI_MUT_EPOCH: int = int(_EPOCHS["multi_mut"]["finetune"])
+# Which epoch each RELEASED checkpoint is taken at. Training selects nothing, so this is a
+# property of the release rather than of a run -- it is not train.epochs, the schedule length.
+_RELEASED = _table("train", "released_epochs")
+MEMBER_EPOCHS: dict = _RELEASED["single_mut"]                  # member -> {pretrain, finetune}
+MULTI_MUT_EPOCH: int = int(_RELEASED["multi_mut"]["finetune"])
 DEFAULT_MEMBER = "d128L4"       # the one the multi-mutation path uses end to end
-
-if set(MEMBER_ARCH) != set(MEMBER_EPOCHS):                     # one roster, two files
-    raise ValueError(f"members disagree: model.yaml has {sorted(MEMBER_ARCH)}, "
-                     f"train.yaml has {sorted(MEMBER_EPOCHS)}")
 
 
 def member_epoch(member: str, stage: str = "finetune") -> int:
