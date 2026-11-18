@@ -1,13 +1,3 @@
-"""Central configuration for the residue-wise ΔΔG model.
-
-Everything the repo itself owns hangs off `HERE`, which is derived from this
-file's location -- never hardcode the checkout path.
-
-The EXTERNAL inputs (the FoldX tree and the prepared cache) live outside the checkout and are
-machine-specific. NONE of them is hardcoded here: _ext() resolves each from $ENV, else
-configs/local.yaml (gitignored), else <repo>/<name>. Running on another machine is a matter of
-writing that file or exporting the variables, never of editing this one.
-"""
 from __future__ import annotations
 
 import glob
