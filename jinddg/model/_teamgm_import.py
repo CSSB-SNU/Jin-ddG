@@ -1,21 +1,5 @@
 """Import shim for the team-gm submodule's Pairformer.
 
-The Pairformer stack only needs pure-torch math, but importing it drags in two
-heavy / fragile top-level dependencies that are NEVER exercised under
-``ImplementationType.PYTORCH``:
-
-  * ``lightning.fabric.wrappers`` -- imported by ``team_gm.core.client`` and
-    ``team_gm.core.callbacks.ema`` (``_FabricDataLoader`` / ``_FabricModule``),
-    reached via ``team_gm/__init__.py`` -> ``from .core import ...``.
-  * ``cuequivariance_torch`` -- imported at the top of
-    ``team_gm.modules.layers.triangle_updates`` (``triangle_attention`` /
-    ``triangle_multiplicative_update``); only called on the CUEQUIVARIANCE path.
-
-Rather than installing those (a CUDA-matched cuequivariance wheel is brittle),
-we inject minimal ``sys.modules`` stubs BEFORE importing ``team_gm``. ``triton``
-(needed by ``team_gm.modules.kernels``) is a real dependency that ships with the
-CUDA pytorch build, so it is left alone.
-
 Usage::
 
     from jinddg.model._teamgm_import import Pairformer, ImplementationType
