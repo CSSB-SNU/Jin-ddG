@@ -18,7 +18,7 @@ dropout: 0.1
 # 20-AA mutation axis
 n_targets: 20
 
-# bin count of the distogram head; must equal the bin count of data.bin_scheme
+# bin count of the DMS head; must equal the bin count of data.bin_scheme
 n_classes: 15
 
 # --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
@@ -31,26 +31,7 @@ use_if: true
 # True -> also feed the chain-alone (unbound) log-probs -> 40-d input
 if_unbound: true
 
-# ddG bin layout for the distogram head, selected by data.bin_scheme. edges[n+1]/centers[n];
-# n_classes must equal the bin count.
-#
-# ddg15 -- the only scheme: 15 bins over the ddG axis. Rule-based, so nothing in the output
-# discretisation is fitted to the data the model is scored on: the
-# k-th bin out from zero has width u * r^(k-1), with u = 0.10 and r = 1.6 over 3 stabilising bins,
-# r = 1.2 over 12 destabilising ones. ddG = 0 is a hard edge (edges[3]); centers are true
-# midpoints. The two outer bins are OPEN in practice -- losses._bin_index bucketizes on interior
-# edges only -- so bin 0 is (-inf, -0.26) and bin 14 is [3.22, +inf), and the nominal -0.52 / 3.96
-# only set those centers.
-#
-# COST: 3 stabilising bins means everything below -0.26 is one bin, so neither enrichment
-# operating point (-0.50, -1.00) is an exact edge, and the stabilizer score E[ddG < T] of a single
-# substitution steps only at the three stabilising centres. Lower r_stab if that resolution is
-# needed.
-#
-# FROZEN alongside the released weights. A checkpoint records only the scheme NAME; the edges and
-# centres below are what every prediction is decoded against. Editing them while keeping the name
-# rescales every published ddG with no error anywhere. A new discretisation needs a new name AND
-# retrained weights.
+# ddG bin layout for the DMS head
 bins:
   ddg15:
     centers: [-0.39, -0.18, -0.05, 0.05, 0.16, 0.29, 0.45, 0.64, 0.865, 1.14, 1.47, 1.865,
