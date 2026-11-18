@@ -35,11 +35,16 @@ export PATH="$HOME/.pixi/bin:$PATH"
 CONDA_OVERRIDE_CUDA=12.0 pixi install   # CUDA build even on a GPU-less login node
 ```
 
-This unpacks ~9.7 GB into `.pixi/`. Almost all of it is the PyTorch CUDA runtime — libtorch,
-MAGMA, cuDNN, cuBLAS, NCCL and Triton are 2.8 GB of downloads between them — so the environment
-cannot be made much smaller while keeping GPU support. The first install is dominated by fetching
-~3.5 GB; a later one from a warm pixi cache takes about 25 s on local disk. Install onto local
-disk if you can, and if the checkout must live on NFS, point `PIXI_CACHE_DIR` at a local path.
+Measured on local disk: the first install takes about **5.5 minutes** and fetches **3.7 GB**,
+unpacking to **9.7 GB** in `.pixi/`. A later install on the same machine reuses the pixi cache and
+takes about **20 seconds**. The cache is a second copy on disk, not hardlinked into the
+environment, so budget roughly twice the environment size while both exist; it is shared across
+projects and safe to delete afterwards.
+
+Almost all of that is the PyTorch CUDA runtime — libtorch, MAGMA, cuDNN, cuBLAS, NCCL and Triton
+alone are 2.8 GB of the 3.7 — so the environment cannot be made much smaller while keeping GPU
+support. Install onto local disk if you can, and if the checkout must live on NFS, point
+`PIXI_CACHE_DIR` at a local path.
 
 **A lab does not need one copy per person.** Nothing is written to the environment at scoring
 time, so one shared read-only checkout serves everyone: install it once, then call that
