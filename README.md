@@ -16,7 +16,7 @@ prediction is the distribution of the sum, not a sum of point estimates.
 1. Clone this repo. The Pairformer blocks are a submodule, so clone recursively:
 
 ```bash
-git clone --recurse-submodules https://github.com/shp2001/Jin-ddG.git
+git clone --recurse-submodules git@github.com:CSSB-SNU/Jin-ddG.git
 cd Jin-ddG
 ```
 
@@ -40,11 +40,11 @@ export JINDDG_MPNN_REPO=$PWD/ProteinMPNN
 ```
 
 4. Download the model weights. They are ~600 MB, so they are a release asset rather than part of
-   the repository:
+   the repository. The repository is private, so this needs the GitHub CLI signed in
+   (`gh auth login`) with CSSB-SNU access:
 
 ```bash
-curl -L -o jinddg-weights.tar.gz \
-  https://github.com/shp2001/Jin-ddG/releases/latest/download/jinddg-weights.tar.gz
+gh release download -R CSSB-SNU/Jin-ddG --pattern jinddg-weights.tar.gz
 tar xzf jinddg-weights.tar.gz        # unpacks into ckpt/
 ```
 
