@@ -41,12 +41,12 @@ class EGNNLayer(nn.Module):
         self.edge_mlp = _mlp([2 * dim + 1 + edge_dim, dim, dim], last_act=True)
         self.node_mlp = _mlp([2 * dim, dim, dim])
         if update_coords:
-            # last linear initialised small -> coordinate updates start near 0
+            # last linear zero-initialised -> coordinate updates start at 0
             self.coord_mlp = _mlp([dim, dim, 1])
             nn.init.zeros_(self.coord_mlp[-1].weight)
             nn.init.zeros_(self.coord_mlp[-1].bias)
 
-    def forward(self, h, x, edge_index, edge_attr, batch=None):
+    def forward(self, h, x, edge_index, edge_attr):
         row, col = edge_index[0], edge_index[1]          # src, dst
         rel = x[row] - x[col]                             # [E,3]
         dist2 = (rel * rel).sum(-1, keepdim=True)         # [E,1]
@@ -127,7 +127,7 @@ class EGNN(nn.Module):
         ea = batch["edge_attr"]
         bidx = batch.get("batch")                        # per-node graph id
         for layer in self.layers:
-            h, x = layer(h, x, ei, ea, batch=bidx)
+            h, x = layer(h, x, ei, ea)
         return (h, h0) if return_init else h
 
     def forward(self, batch: dict):
@@ -140,18 +140,12 @@ def build_model(model_kwargs: dict) -> nn.Module:
     return EGNN(**model_kwargs)
 
 
-def expected_ddg_from_logits(logits: torch.Tensor, lo: float = -4.0,
-                             hi: float = 8.0, centers=None) -> torch.Tensor:
+def expected_ddg_from_logits(logits: torch.Tensor, centers) -> torch.Tensor:
     """Reduce ΔΔG-distribution logits [..., d] to a scalar expected ΔΔG [...]:
     E[ΔΔG] = sum_i softmax(logits)_i * center_i."""
-                            
     d = logits.shape[-1]
-    if centers is not None:
-        cen = torch.as_tensor(centers, device=logits.device, dtype=logits.dtype)
-        assert cen.numel() == d, f"centers len {cen.numel()} != n_bins {d}"
-    else:
-        width = (hi - lo) / d
-        cen = lo + (torch.arange(d, device=logits.device, dtype=logits.dtype) + 0.5) * width
+    cen = torch.as_tensor(centers, device=logits.device, dtype=logits.dtype)
+    assert cen.numel() == d, f"centers len {cen.numel()} != n_bins {d}"
     p = torch.softmax(logits, dim=-1)
     return (p * cen).sum(dim=-1)
 

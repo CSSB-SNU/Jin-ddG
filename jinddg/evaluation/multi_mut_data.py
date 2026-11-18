@@ -167,7 +167,7 @@ def load_eval_graph(cid: str, device):
         return None
     d = torch.load(p, map_location="cpu", weights_only=False)
     attach_mpnn(d, cid, dms=True, required=True)
-    attach_if(d, cid, dms=True, required=True, want_unbound=True)
+    attach_if(d, cid, required=True, want_unbound=True)
     attach_geom(d)
     b = to_device(collate_geom([d]), device)
     return move_extra(b, device)

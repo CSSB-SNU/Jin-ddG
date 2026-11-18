@@ -38,20 +38,20 @@ def load_dms_labels(path=C.REG_DMS_LABELS_JSON) -> dict[str, list[dict]]:
 
 
 @torch.no_grad()
-def evaluate(model, cids, by_cid, device, dist,
+def evaluate(model, cids, by_cid, device, dist_centers,
              enrich_thresh: float = -0.5, enrich_ratio: float = 10.0) -> dict:
     """Per-(node, target-AA) evaluation of the distogram head.
 
-    `dist` = (lo, hi, centers) -- the active bin scheme, exactly as the trainer built it. Each
+    `dist_centers` = the active bin scheme's per-bin ΔΔG representatives. Each
     label needs a continuous 'ddg'; labels without one are skipped."""
     model.eval()
     want_if = hasattr(model, "if_proj")              # EGNN(use_if) -> needs IF log-probs
     pred, true = [], []                              # pooled continuous (pred, measured) ΔΔG
     per_ab = defaultdict(lambda: {"p": [], "t": []})         # per-antibody continuous pairs
     # per-cid stab-enrichment inputs: measured ΔΔG + the FULL bin distribution, so EF can be
-    # computed at several tail thresholds from one pass
+    # computed at several stabilizer thresholds from one pass
     enrich_per_cid = defaultdict(lambda: {"ddg": [], "prob": []})
-    centers = np.asarray(dist[2], dtype=float)
+    centers = np.asarray(dist_centers, dtype=float)
     used_cids = []
     for cid in cids:
         labs = by_cid.get(cid)
@@ -60,12 +60,12 @@ def evaluate(model, cids, by_cid, device, dist,
         used_cids.append(cid)
         d = torch.load(C.dms_graph_path(cid), map_location="cpu", weights_only=False)
         if want_if:
-            attach_if(d, cid, dms=True, required=True,
+            attach_if(d, cid, required=True,
                       want_unbound=getattr(model, "if_unbound", False))
         batch = to_device(collate([d]), device)
         out = model(batch)                           # [N,20,n_bins]
-        prob = F.softmax(out, dim=-1).cpu()          # keep the full distribution for tail mass
-        grid = expected_ddg_from_logits(out, dist[0], dist[1], centers=dist[2]).cpu()  # [N,20]
+        prob = F.softmax(out, dim=-1).cpu()          # keep the full distribution for E[ΔΔG < T]
+        grid = expected_ddg_from_logits(out, dist_centers).cpu()  # [N,20]
         for e in labs:
             if e.get("ddg") is None:
                 continue
@@ -80,7 +80,7 @@ def evaluate(model, cids, by_cid, device, dist,
     m = _cont_metrics(true, pred)
     # AVG per-antibody Spearman: the headline bulk metric -- the mean over antibodies of
     # spearman(pred ΔΔG, measured ΔΔG). The INDIVIDUAL values are kept too, not just their mean:
-    # pooling folds into a leak-free OOF number and running the paired per-antibody Wilcoxon both
+    # pooling folds into a homology-controlled OOF number and running the paired per-antibody Wilcoxon both
     # need them, and having them in the per-epoch history means an OOF epoch curve costs no extra
     # forward pass and no per-epoch checkpoint.
     from scipy.stats import spearmanr as _spr
@@ -94,14 +94,14 @@ def evaluate(model, cids, by_cid, device, dist,
     m["avg_spearman"] = float(np.mean(list(_per.values()))) if _per else float("nan")
     m["cids"] = used_cids
 
-    # per-antibody MEAN stab-enrichment EF@ratio%: rank each antibody's cells by the tail mass
-    # P[ΔΔG<T] for THAT threshold, take the top ratio%, report enrichment over its base rate.
+    # per-antibody MEAN stab-enrichment EF@ratio%: rank each antibody's cells by the partial
+    # expectation E[ΔΔG<T] for THAT threshold, take the top ratio%, enrichment over its base rate.
     def _ef_at(T: float) -> dict:
         lt = centers < T
-        # The tail mass is QUANTISED: no bin centre below T means the score is 0 for every cell,
-        # argsort returns the input order and the EF is a meaningless constant. Under ddg15 (lowest
-        # centre -0.39) that is true of both -0.5 and -1.0. Report nothing rather than a number
-        # that looks like a measurement.
+        # The score is QUANTISED: no bin centre below T means it is 0 for every cell, argsort
+        # returns the input order and the EF is a meaningless constant. Under ddg15 (lowest centre
+        # -0.39) that is true of both -0.5 and -1.0. Report nothing rather than a number that
+        # looks like a measurement.
         if not lt.any():
             return {}
         efs: dict = {}
@@ -112,9 +112,10 @@ def evaluate(model, cids, by_cid, device, dist,
             base = float((ddg < T).mean())
             if base <= 0:
                 continue
-            tail = np.asarray(d_["prob"])[:, lt].sum(1)   # P[ΔΔG < T]
+            # E[ΔΔG < T] = sum of centre*p over the bins below T; kcal/mol, negative
+            pexp = (np.asarray(d_["prob"])[:, lt] * centers[lt]).sum(1)
             k = max(1, int(round(len(ddg) * enrich_ratio / 100.0)))
-            order = np.argsort(-tail, kind="stable")      # most-stabilizing tail mass first
+            order = np.argsort(pexp, kind="stable")       # most stabilizing (most negative) first
             efs[str(c)] = float((ddg[order][:k] < T).mean() / base)
         return efs
 
@@ -172,11 +173,9 @@ def main() -> int:
     cfg = C.apply_overrides(C.load_config(a.config), a.overrides)
     # The head is reduced to an expected ΔΔG with the SCHEME'S OWN bin centers -- the bins are
     # non-uniform, so a uniform grid would bias every score.
-    _, dist_centers = C.dist_bins(cfg.data.bin_scheme, cfg.data.dist_lo, cfg.data.dist_hi,
-                                  cfg.model.n_classes)
-    dist_lh = (cfg.data.dist_lo, cfg.data.dist_hi, dist_centers)
+    _, dist_centers = C.dist_bins(cfg.data.bin_scheme, cfg.model.n_classes)
     # val and test are the SAME set (splits.py assigns every DMS complex to both -- there is no
-    # holdout; the leak-free split is the antigen-cluster CV, not this one), so "both" reports the
+    # holdout; the homology-controlled split is the antigen-cluster CV, not this one), so "both" reports the
     # identical numbers twice.
     split_sel = a.split or "both"
 
@@ -192,7 +191,7 @@ def main() -> int:
     print(f"[eval] labels={C.REG_DMS_LABELS_JSON.name}  bin_scheme={cfg.data.bin_scheme}")
 
     for name in (["val", "test"] if split_sel == "both" else [split_sel]):
-        m = evaluate(model, split[name], by_cid, a.device, dist_lh)
+        m = evaluate(model, split[name], by_cid, a.device, dist_centers)
         print_metrics(name, m)
         for ab, rho in sorted(m["per_ab_spearman"].items()):
             print(f"      {ab:24s} rho={rho:.3f}")

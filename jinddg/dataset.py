@@ -194,7 +194,7 @@ def compute_if_logits(cid: str, device: str = "cpu", save: bool = True) -> dict:
     return rec
 
 
-def attach_if(d: dict, cid: str, dms: bool, required: bool = False,
+def attach_if(d: dict, cid: str, required: bool = False,
               want_unbound: bool = True, path=None, autobuild: "bool | None" = None) -> dict:
     """Merge ProteinMPNN inverse-folding per-residue log-probs (jinddg/data/build_if_logits.py)
     into a residue-graph dict IN PLACE, gathered to GRAPH-NODE order:
@@ -265,7 +265,7 @@ class GraphDataset(Dataset):
         if self.with_mpnn:
             attach_mpnn(d, d["cid"], dms=False, required=True)
         if self.with_if:
-            attach_if(d, d["cid"], dms=False, required=True, want_unbound=self.if_unbound)
+            attach_if(d, d["cid"], required=True, want_unbound=self.if_unbound)
         return d
 
 
@@ -405,7 +405,7 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
         item["y"] = y_dms
         item["mask"] = mask_dms
         if with_if:                    # IF log-probs needed by EGNN(use_if)
-            attach_if(item, cid, dms=True, required=True, want_unbound=if_unbound)
+            attach_if(item, cid, required=True, want_unbound=if_unbound)
         items.append(item)
         n_used_labels += used
         n_complex += 1

@@ -82,9 +82,9 @@ GRAPH_CACHE = CACHE_DIR / f"graphs{GRAPH_NS}"       # augmented graphs (coords+f
 
 REG_GRAPH_CACHE = CACHE_DIR / f"graphs_reg{GRAPH_NS}"   # FoldX train graphs, y = CONTINUOUS ΔΔG
 
-DMS_GRAPH_CACHE = CACHE_DIR / f"dms_graphs{GRAPH_NS}"   # expanded EVAL graphs for DMS complexes:
+DMS_GRAPH_CACHE = CACHE_DIR / f"dms_graphs{GRAPH_NS}"   # expanded EVAL graphs for DMS complexes
 
-DMS_REG_GRAPH_CACHE = CACHE_DIR / f"dms_graphs_reg{GRAPH_NS}"  # DMS graphs w/ CONTINUOUS ΔΔG y for
+DMS_REG_GRAPH_CACHE = CACHE_DIR / f"dms_graphs_reg{GRAPH_NS}"  # DMS graphs w/ CONTINUOUS ΔΔG y
 
 SPLIT_JSON = CACHE_DIR / "split.json"
 
@@ -97,8 +97,6 @@ REG_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_reg.json"
 
 DMS_ANTIGEN_CLUSTER_JSON = CACHE_DIR / "dms_antigen_cluster.json"  # {cid: ag_cluster} for DMS complexes
 
-#   interface nodes (ab+ag) PLUS every DMS-scanned CDR residue, so the DMS eval can
-#   cover all scanned residues (not just interface). Training still uses GRAPH_CACHE.
 EXTRA_DIR = CACHE_DIR / "extra"                     # complexes built here (not in SAbDab/FoldX)
 
 EXTRA_CIF = EXTRA_DIR / "cif"
@@ -190,11 +188,8 @@ THREE_TO_ONE = {
     "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
 }
 
-# Data tables: the `bins` block of configs/model.yaml, the `dms` block of configs/data.yaml.
-# Fitted bin edges and the DMS roster -- data, not code. Loaded once at import; consumers still
-# read C.DIST_BIN_SCHEMES / C.DMS_PDB.
-# Data tables live INSIDE the config file of the domain they belong to -- the bin layouts in
-# model.yaml, the DMS roster in data.yaml -- so there is one file per domain and no extra ones.
+# Data tables live INSIDE the config file of the domain they belong to, so there is one file per
+# domain and no extra ones. Loaded once at import; consumers read C.DIST_BIN_SCHEMES / C.DMS_PDB.
 # load_config() pops these keys before validating, since they are tables rather than fields.
 TABLE_KEYS = {"model": ("bins", "members"), "data": ("dms",), "train": ("member_epochs",)}
 
@@ -239,10 +234,9 @@ def member_epoch(member: str, stage: str = "finetune") -> int:
     return int(rec[stage])
 
 
-def dist_bins(scheme: str, lo: float, hi: float, n_classes: int):
+def dist_bins(scheme: str, n_classes: int):
     """Return (edges, centers) for a distogram bin scheme: the NON-UNIFORM table in model.yaml,
-    one entry per scheme. `lo`/`hi` are accepted (callers pass the configured ΔΔG range) but a
-    named scheme carries its own edges, so they are not read.
+    one entry per scheme.
 
     edges is a list of len n_classes+1 -> the loss takes the bucketize path. ΔΔG=0 is a hard edge
     in every shipped scheme, so no bin straddles it."""
@@ -355,14 +349,12 @@ def ensure_dirs() -> None:
 
 # ============================================================================
 # RUN CONFIG
-# The schema for configs/{data,model,train,eval,wandb}.yaml, and its loader.
+# The schema for configs/{data,model,train,wandb}.yaml, and its loader.
 # ============================================================================
 
 @dataclass
 class DataCfg:
     if_autobuild: bool
-    dist_lo: float
-    dist_hi: float
     label_source: str
     # Not a knob -- one scheme exists, so it is not in data.yaml. It stays a field because every
     # checkpoint records it and score.py refuses a checkpoint whose scheme it cannot resolve.
@@ -397,7 +389,7 @@ class TrainCfg:
     meta_weight_unit: str
     cv_folds: int
     cv_fold: int
-    leakfree_foldx: bool
+    homology_control: bool
 
 @dataclass
 class WandbCfg:

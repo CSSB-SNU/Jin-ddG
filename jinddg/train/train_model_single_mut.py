@@ -7,12 +7,12 @@ clean SPID DMS meta-validation set.
 
 The schedule is FIXED: training runs for train.epochs and selects nothing. Every epoch is written
 to runs/<run>/ep{e}.pt and the per-epoch metrics to history.json; which epoch is deployed is
-decided afterwards, per member, from the leak-free OOF curves. There is no best.pt.
+decided afterwards, per member, from the homology-controlled OOF curves. There is no best.pt.
 
 Two stages make the shipped model, both run by this script:
   1. pretrain  --set data.label_source=foldx+gp   (SAbDab + general-protein FoldX dimers)
   2. fine-tune --set data.label_source=foldx --set train.init_ckpt=<stage-1 ckpt>
-Both stages honour train.leakfree_foldx, because both draw from the same SAbDab pool and that
+Both stages honour train.homology_control, because both draw from the same SAbDab pool and that
 pool contains the held-out antibody's own complex under FoldX pseudo-labels.
 """
 from __future__ import annotations
@@ -38,7 +38,7 @@ from jinddg.train.losses import masked_distribution_ce_loss
 from jinddg.evaluation.eval_dms import evaluate, load_dms_labels, print_metrics
 from jinddg.train.metalearn import reweight_step
 
-GRAD_CLIP_NORM = 5.0   # max grad-norm for clip_grad_norm_, shared by every optimizer-step path
+GRAD_CLIP_NORM = 5.0   # max grad-norm for clip_grad_norm_ in the non-meta step
 
 
 def set_seed(s: int) -> None:
@@ -47,14 +47,14 @@ def set_seed(s: int) -> None:
 
 
 @torch.no_grad()
-def foldx_metrics(model, loader, device, dist: tuple) -> dict:
+def foldx_metrics(model, loader, device, dist_centers) -> dict:
     """Trainset sanity check on the FoldX masked labels: Spearman and MAE of the decoded
     expected ΔΔG against the continuous FoldX target. Not used for selection."""
     model.eval()
     yt, yp = [], []
     for batch in loader:
         b = to_device(batch, device)
-        out = expected_ddg_from_logits(model(b), dist[0], dist[1], centers=dist[2])  # [N,20]
+        out = expected_ddg_from_logits(model(b), dist_centers)  # [N,20]
         m = b["mask"].bool()
         if m.any():
             yp.append(out[m].cpu().numpy())
@@ -81,23 +81,23 @@ def group_kfold_by_cluster(cid2cluster: dict[str, str], k: int) -> dict[str, int
     return out
 
 
-LEAKFREE_SCHEMA = 2       
-LEAKFREE_KFOLD = 5        
+HC_SCHEMA = 2       
+HC_KFOLD = 5        
 
 
-def load_leakfree_fold(f: int) -> dict:
+def load_hc_fold(f: int) -> dict:
     import hashlib
     live_folds = group_kfold_by_cluster(
-        json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text()), LEAKFREE_KFOLD)
+        json.loads(C.DMS_ANTIGEN_CLUSTER_JSON.read_text()), HC_KFOLD)
     p = C.CACHE_DIR / "leakfree_pretrain" / f"fold{f}.json"
     if not p.exists():
         raise FileNotFoundError(
-            f"{p} missing -- train.leakfree_foldx=true needs the per-fold exclusion sets.")
+            f"{p} missing -- train.homology_control=true needs the per-fold exclusion sets.")
     rec = json.loads(p.read_text())
     got_schema = int(rec.get("meta", {}).get("schema", 1))
-    if got_schema != LEAKFREE_SCHEMA:
+    if got_schema != HC_SCHEMA:
         raise SystemExit(
-            f"[leakfree] {p.name} is schema {got_schema}, this build expects {LEAKFREE_SCHEMA}. "
+            f"[hc] {p.name} is schema {got_schema}, this build expects {HC_SCHEMA}. "
             f"The two call a pair homologous by different rules, so their exclusion lists are "
             f"not interchangeable and the difference only shows up as a differently-sized "
             f"training set.")
@@ -106,12 +106,12 @@ def load_leakfree_fold(f: int) -> dict:
     got = rec["meta"]["roster_sha"]
     if got != want:
         raise SystemExit(
-            f"[leakfree] {p.name} was built against a DIFFERENT DMS roster/split "
+            f"[hc] {p.name} was built against a DIFFERENT DMS roster/split "
             f"(roster_sha {got} != live {want}), so fold {f}'s exclusion list would be paired "
             f"with a different holdout.")
     live_ho = sorted(c for c, v in live_folds.items() if v == f)
     if sorted(rec["holdout"]) != live_ho:
-        raise SystemExit(f"[leakfree] fold {f} holdout mismatch: file {sorted(rec['holdout'])} "
+        raise SystemExit(f"[hc] fold {f} holdout mismatch: file {sorted(rec['holdout'])} "
                          f"vs live {live_ho}")
     return rec
 
@@ -165,9 +165,7 @@ def main() -> int:
     split = json.loads(C.SPLIT_JSON.read_text())
     # Bin layout (data.bin_scheme). dist_edges is the d+1 edge list the loss bucketizes on;
     # dist_centers is the per-bin ΔΔG representative used to reduce [N,20,d] logits -> E[ΔΔG].
-    dist_edges, dist_centers = C.dist_bins(cfg.data.bin_scheme, cfg.data.dist_lo,
-                                           cfg.data.dist_hi, cfg.model.n_classes)
-    dist_lh = (cfg.data.dist_lo, cfg.data.dist_hi, dist_centers)
+    dist_edges, dist_centers = C.dist_bins(cfg.data.bin_scheme, cfg.model.n_classes)
     if cfg.model.n_classes < 2:
         raise ValueError("model.n_classes is the bin count of data.bin_scheme and must be >= 2")
 
@@ -175,40 +173,40 @@ def main() -> int:
     label_source = cfg.data.label_source
     train_cids = list(split["train"])
     n_sab_all = len(train_cids)
-    lf_rec = None
-    if cfg.train.leakfree_foldx:
-        # LEAK-FREE FoldX DISTILLATION SET. Keep only the complexes proven BELOW 40% antigen
+    hc_rec = None
+    if cfg.train.homology_control:
+        # HOMOLOGY-CONTROLLED FoldX DISTILLATION SET. Keep only the complexes proven BELOW 40% antigen
         # sequence identity to EVERY antigen fold cv_fold holds out. This applies to BOTH stages:
         # the foldx+gp pretrain and the foldx-only L2RW fine-tune, because the fine-tune's own
         # train set is the same SAbDab distillation pool and contains the held-out antibody's own
-        # complex. load_fold() raises if the exclusion file is missing or was built against a
+        # complex. load_hc_fold() raises if the exclusion file is missing or was built against a
         # different DMS roster -- a reflowed split would otherwise pair this fold's list with a
         # different holdout.
         if cfg.train.cv_folds <= 0:
-            raise ValueError("train.leakfree_foldx requires cv_folds>0 -- the held-out fold "
+            raise ValueError("train.homology_control requires cv_folds>0 -- the held-out fold "
                              "whose homologs it must exclude only exists under "
                              "antigen-cluster CV")
         kf = cfg.train.cv_fold % cfg.train.cv_folds
-        lf_rec = load_leakfree_fold(kf)
-        sab_keep = set(lf_rec["sab_keep"])
+        hc_rec = load_hc_fold(kf)
+        sab_keep = set(hc_rec["sab_keep"])
         # Every kept cid must exist in the universe we just read. A silent mismatch here (a
         # stale exclusion file, a rebuilt split) would quietly shrink the train set and still
         # exit 0, so it is an error rather than a set intersection.
         miss_s = sorted(sab_keep - set(train_cids))
         if miss_s:
             raise SystemExit(
-                f"[train] leakfree fold {kf}: {len(miss_s)} SAbDab kept cids are not in "
+                f"[train] homology control fold {kf}: {len(miss_s)} SAbDab kept cids are not in "
                 f"split['train'] -- the exclusion file is stale. Rebuild: python -m "
                 f"jinddg.data.build_leakfree_pretrain_sets --stage all --force. "
                 f"Examples {miss_s[:5]}")
         train_cids = [c for c in train_cids if c in sab_keep]
         if not train_cids:
-            raise SystemExit(f"[train] leakfree fold {kf} left 0 SAbDab complexes")
-        print(f"[train] LEAK-FREE FoldX fold {kf} (holdout {sorted(lf_rec['holdout'])}): "
+            raise SystemExit(f"[train] homology control fold {kf} left 0 SAbDab complexes")
+        print(f"[train] HOMOLOGY-CONTROLLED FoldX fold {kf} (holdout {sorted(hc_rec['holdout'])}): "
               f"SAbDab {len(train_cids)}/{n_sab_all} kept "
               f"(-{n_sab_all - len(train_cids)}) at antigen seq-id < "
-              f"{lf_rec['meta']['seqid_min']}; worst kept "
-              f"{lf_rec['worst_kept_seqid']['sab']}", flush=True)
+              f"{hc_rec['meta']['seqid_min']}; worst kept "
+              f"{hc_rec['worst_kept_seqid']['sab']}", flush=True)
 
     train_cache_dir = C.REG_GRAPH_CACHE       # continuous-ΔΔG SAbDab graphs
     cache_map = None                          # set for the foldx+gp union (else None)
@@ -220,22 +218,22 @@ def main() -> int:
         gp_cache = C.GP_REG_GRAPH_CACHE
         gp_cids = sorted(p.stem for p in gp_cache.glob("*.pt"))
         n_gp_all = len(gp_cids)
-        if lf_rec is not None:
-            gp_keep = set(lf_rec["gp_keep"])
+        if hc_rec is not None:
+            gp_keep = set(hc_rec["gp_keep"])
             miss_g = sorted(gp_keep - set(gp_cids))
             if miss_g:
                 raise SystemExit(
-                    f"[train] leakfree: {len(miss_g)} gp kept cids are not in the live graph "
+                    f"[train] homology control: {len(miss_g)} gp kept cids are not in the live graph "
                     f"cache -- the exclusion file is stale. Rebuild: python -m "
                     f"jinddg.data.build_leakfree_pretrain_sets --stage all --force. "
                     f"Examples {miss_g[:5]}")
             gp_cids = [c for c in gp_cids if c in gp_keep]
             if not gp_cids:
-                raise SystemExit("[train] leakfree left 0 gp complexes")
-            print(f"[train] LEAK-FREE gp: {len(gp_cids)}/{n_gp_all} kept "
+                raise SystemExit("[train] homology control left 0 gp complexes")
+            print(f"[train] HOMOLOGY-CONTROLLED gp: {len(gp_cids)}/{n_gp_all} kept "
                   f"(-{n_gp_all - len(gp_cids)}) at chain seq-id < "
-                  f"{lf_rec['meta']['seqid_min']}; worst kept "
-                  f"{lf_rec['worst_kept_seqid']['gp']}", flush=True)
+                  f"{hc_rec['meta']['seqid_min']}; worst kept "
+                  f"{hc_rec['worst_kept_seqid']['gp']}", flush=True)
         n_sab_keep = len(train_cids)
         cache_map = {c: train_cache_dir for c in train_cids}
         cache_map.update({c: gp_cache for c in gp_cids})
@@ -244,7 +242,7 @@ def main() -> int:
               f"{len(train_cids)} train graphs", flush=True)
     else:
         print(f"[train] label_source=foldx: {len(train_cids)} SAbDab train graphs"
-              f"{'' if lf_rec is None else ' (leak-free subset)'}", flush=True)
+              f"{'' if hc_rec is None else ' (homology-controlled subset)'}", flush=True)
 
     val_cids = split.get("val", [])
     with_if = cfg.model.use_if                           # inverse-folding log-prob node feature
@@ -292,15 +290,15 @@ def main() -> int:
             # skip the strict kwargs check.
             miss, unexp = model.load_state_dict(ck["model_state"], strict=False)
             print(f"[train] partial-warmstart init from {cfg.train.init_ckpt} (strict=False; "
-                  f"missing={len(miss)} unexpected={len(unexp)}; epoch {ck.get('epoch')}, "
-                  f"score {ck.get('score')})", flush=True)
+                  f"missing={len(miss)} unexpected={len(unexp)}; epoch {ck.get('epoch')})",
+                  flush=True)
         else:
             if prev_kw and prev_kw != model_kwargs:
                 raise ValueError(
                     f"init_ckpt model_kwargs != current:\n  ckpt={prev_kw}\n  cur ={model_kwargs}")
             model.load_state_dict(ck["model_state"])
             print(f"[train] fine-tune from {cfg.train.init_ckpt} "
-                  f"(epoch {ck.get('epoch')}, score {ck.get('score')})", flush=True)
+                  f"(epoch {ck.get('epoch')})", flush=True)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[train] EGNN params: {n_params:,}  head: ({cfg.model.n_targets},{cfg.model.n_classes})",
           flush=True)
@@ -318,9 +316,8 @@ def main() -> int:
     by_cid = load_dms_labels(C.REG_DMS_LABELS_JSON) if C.REG_DMS_LABELS_JSON.exists() else {}
     use_dms_val = bool(val_cids and by_cid)
 
-    # --- antigen-cluster CV: the held-out TEST fold is pulled OUT of the meta-loop and out of
-    # model selection entirely (leak-free generalization test). Those complexes stay in FoldX
-    # training, exactly as the baseline does. ---
+    # --- antigen-cluster CV: the held-out TEST fold is pulled OUT of the meta-loop (homology-controlled
+    # generalization test). Those complexes stay in FoldX training. ---
     dms_antigen_cluster: dict[str, str] = {}
     if cfg.train.cv_folds > 0:
         if not C.DMS_ANTIGEN_CLUSTER_JSON.exists():
@@ -437,23 +434,23 @@ def main() -> int:
 
         sched.step()
 
-        tr = foldx_metrics(model, eval_loader, device, dist_lh)
+        tr = foldx_metrics(model, eval_loader, device, dist_centers)
         rec = {"epoch": epoch, "loss": tot / max(nb, 1),
                "train_spearman": tr["spearman"], "train_mae": tr["mae"]}
         vm = hm = None
         if use_dms_val:
-            vm = evaluate(model, meta_cids, by_cid, device, dist_lh)
+            vm = evaluate(model, meta_cids, by_cid, device, dist_centers)
             rec.update(val_spearman=vm.get("spearman"), val_mae=vm.get("mae"),
                        val_enrich=vm.get("enrich_ef10"), val_enrich_n=vm.get("enrich_n_targets"),
                        val_ef10_05=vm.get("enrich_ef10_05"), val_ef10_10=vm.get("enrich_ef10_10"),
                        # PER-ANTIBODY values, not just their means: with these in history.json a
-                       # leak-free OOF epoch curve (avg per-ab Spearman + per-ab EF, pooled over
+                       # homology-controlled OOF epoch curve (avg per-ab Spearman + per-ab EF, pooled over
                        # the folds) is a pure post-hoc read of the logs -- no per-epoch
                        # checkpoints and no second forward pass.
                        val_avg_spearman=vm.get("avg_spearman"),
                        val_per_ab_spearman=vm.get("per_ab_spearman"))
-            if test_cids:                          # leak-free held-out TEST, watched each epoch
-                hm = evaluate(model, test_cids, by_cid, device, dist_lh)
+            if test_cids:                          # homology-controlled held-out TEST, watched each epoch
+                hm = evaluate(model, test_cids, by_cid, device, dist_centers)
                 rec.update(test_spearman=hm.get("spearman"), test_mae=hm.get("mae"),
                            test_enrich=hm.get("enrich_ef10"),
                            test_ef10_05=hm.get("enrich_ef10_05"),
@@ -499,7 +496,7 @@ def main() -> int:
             wb.log(wlog)
 
         # Every epoch is a candidate -- the deployed one is picked afterwards, per member, from
-        # the leak-free OOF curves. The last epoch is always written so a run with
+        # the homology-controlled OOF curves. The last epoch is always written so a run with
         # save_epoch_ckpts off still leaves something to score.
         if cfg.train.save_epoch_ckpts or epoch == cfg.train.epochs - 1:
             torch.save({"model_state": model.state_dict(), "model_kwargs": model_kwargs,
@@ -512,10 +509,10 @@ def main() -> int:
     vlast = None
     if use_dms_val:
         print("\n=== last epoch on DMS (ddG) ===")
-        vlast = evaluate(model, meta_cids, by_cid, device, dist_lh)
+        vlast = evaluate(model, meta_cids, by_cid, device, dist_centers)
         print_metrics("val(meta)" if test_cids else "val", vlast)
         if test_cids:
-            hlast = evaluate(model, test_cids, by_cid, device, dist_lh)
+            hlast = evaluate(model, test_cids, by_cid, device, dist_centers)
             print(f"[HELDOUT-test] complexes: {test_cids}")
             print_metrics("HELDOUT-test", hlast)
 

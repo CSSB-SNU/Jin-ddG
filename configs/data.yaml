@@ -5,12 +5,6 @@
 # see config.MPNN_REPO.
 if_autobuild: false
 
-# lower edge of the ΔΔG range the head covers (kcal/mol).
-dist_lo: -4.0
-
-# upper edge of that range
-dist_hi: 8.0
-
 # which continuous-ΔΔG cache supplies the TRAIN labels.
 # "foldx" = SAbDab FoldX saturation
 # "foldx+gp" = that UNION general_protein

@@ -108,7 +108,7 @@ pixi run python -m jinddg.train.train_model_single_mut --run-name single_f0 \
 # 3. the epsilon head, on a frozen backbone
 pixi run python -m jinddg.train.train_model_multi_mut --fold 0 \
     --init-ckpt runs/single_f0_<ts>/ep5.pt --run-name epsilon_f0 \
-    --epi-output distogram --epi-reweight 3 --save-epoch-ckpts --max-l 900
+    --epi-reweight 3 --save-epoch-ckpts --max-l 900
 ```
 
 Training also needs prepared caches that are not in this repository — the builders and the

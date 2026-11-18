@@ -86,10 +86,6 @@ def main() -> None:
     ap.add_argument("--epi-reweight", type=float, default=1.0,
                     help="CE weight = 1 + w·|ddg - Σs| (mean-normalised); upweights epistatic "
                          "variants to fight the r_M≈0 collapse. 0 = plain CE.")
-    ap.add_argument("--epi-output", default="distogram", choices=["distogram"],
-                    help="ε head output. The residual DISTRIBUTION over n_bins residual bins, "
-                         "CE-trained (target = exp − Σŝ, magnitude-reweighted) -- the only head that "
-                         "ships. Kept as a flag so the launch scripts read the same as the runs.")
     ap.add_argument("--res-lo", type=float, default=-6.0, help="residual-distogram lower edge")
     ap.add_argument("--res-hi", type=float, default=6.0, help="residual-distogram upper edge")
     # model hyperparams
@@ -131,7 +127,7 @@ def main() -> None:
     dev = a.device
     run_name = a.run_name or f"pfepi_f{a.fold}"
 
-    # ---- fold / leak-free cid partition ----
+    # ---- fold / homology-controlled cid partition ----
     folds = json.loads(Path(a.folds).read_text())
     dms_cids = sorted(set(load_dms_double()) | set(load_dms_multi()))
     if not (0 <= a.fold < folds["k"]):
@@ -165,7 +161,7 @@ def main() -> None:
         raise SystemExit(f"[pfepi] --n-bins {a.n_bins} != backbone n_classes {_bb_ncls} ({ck_path})")
     # ---- bins. The backbone's single centers decode Σŝ; a named scheme carries its own edges, so
     #      dist_bins' lo/hi arguments are inert (see config.dist_bins). ----
-    _edges, centers = C.dist_bins(a.bin_scheme, -4.0, 8.0, a.n_bins)
+    _edges, centers = C.dist_bins(a.bin_scheme, a.n_bins)
     # residual bins: UNIFORM over [res_lo, res_hi], n_bins bins
     _re = np.linspace(a.res_lo, a.res_hi, a.n_bins + 1)
     res_edges = _re.tolist(); res_centers = (0.5 * (_re[:-1] + _re[1:])).tolist()
@@ -178,7 +174,7 @@ def main() -> None:
         relpos_k=a.relpos_k, rbf_k=a.rbf_k, rbf_max=a.rbf_max,
         single_to_pair=bool(a.single_to_pair), use_gate=bool(a.use_gate),
         gate_thresh=a.gate_thresh, eps_init_scale=a.eps_init_scale,
-        epi_output=a.epi_output, res_centers=res_centers, res_edges=res_edges).to(dev)
+        res_centers=res_centers, res_edges=res_edges).to(dev)
     missing, unexpected = model.egnn.load_state_dict(ck["model_state"], strict=False)
     for p in model.egnn.parameters():    # freeze the additive backbone (EGNN + single head)
         p.requires_grad_(False)

@@ -42,7 +42,7 @@ def load_complex(cid: str, device):
         return None
     d = torch.load(p, map_location="cpu", weights_only=False)
     attach_mpnn(d, cid, dms=True, required=True)
-    attach_if(d, cid, dms=True, required=True, want_unbound=True)
+    attach_if(d, cid, required=True, want_unbound=True)
     attach_geom(d)
     b = to_device(collate([d]), device)
     cb = d["cb_pos"].to(device).float()
@@ -140,7 +140,7 @@ def evaluate(model: PairformerEpi, device, only_cids: set | None = None,
 
     d_avg, d_nab = _avg_ab(d_mo_ab); da_avg, _ = _avg_ab(d_ad_ab)
     m_avg, m_nab = _avg_ab(m_mo_ab); ma_avg, _ = _avg_ab(m_ad_ab)
-    # checkpoint-selection metric (STANDING user 2026-07-16): PER-ANTIBODY Spearman over that
+    # headline metric: PER-ANTIBODY Spearman over that
     # antibody's double+multi variants COMBINED, then AVERAGED across antibodies (NOT pooled across
     # antibodies). Also expose per-antibody rho (model & additive) for logging.
     a_mo_ab = defaultdict(lambda: ([], [])); a_ad_ab = defaultdict(lambda: ([], []))

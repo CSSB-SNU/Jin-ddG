@@ -57,7 +57,6 @@ CKPT_DIR = Path(os.environ.get("JINDDG_CKPT_DIR") or Path(__file__).resolve().pa
 SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "*" / "fold*.pt")
 # The MULTI read-out is the default member alone, end to end -- see --multi_single_weights.
 MULTI_SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / C.DEFAULT_MEMBER / "fold*.pt")
-MULTI_CKPT_GLOB = str(CKPT_DIR / "multi_mut" / "fold*.pt")
 BB = ("N", "CA", "C", "O")
 DX = 0.05                         # composition grid (A of ddG); fine enough that the composed mean
                                   # equals the sum of component means to float precision
@@ -113,8 +112,8 @@ def build_graph(cid: str, pdb: Path, ab: list, ag: list, keep_sites: set,
                 context_radius: float = CONTEXT_RADIUS):
     """Interface graph: target nodes (indices 0..n_core-1) ++ a context shell.
 
-    Targets are the interface residues by the training rule, UNION `keep_sites` (so a site named in
-    --multi_mut is always addressable even if it sits just outside the interface). Context nodes
+    Targets are the interface residues by the training rule, UNION `keep_sites` (so a chain-qualified
+    site named in --multi_mut is addressable even if it sits just outside the interface). Context nodes
     feed message passing but carry mask=0, so they can never be scored."""
     res = read_pdb(pdb)
     side_of = {k: ("ab" if k[0] in ab else "ag" if k[0] in ag else None) for k in res}
@@ -255,7 +254,7 @@ def featurise(pdb: Path, ab: list, ag: list, keep_sites: set, dev: str, quiet: b
         mp, ip = Path(td) / "mpnn.pt", Path(td) / "if.pt"
         torch.save(struct, mp); torch.save(iflog, ip)
         attach_mpnn(d, cid, dms=True, required=True, path=mp)
-        attach_if(d, cid, dms=True, required=True, want_unbound=True, path=ip)
+        attach_if(d, cid, required=True, want_unbound=True, path=ip)
     attach_geom(d)
     if not quiet:
         print(f"[score] {cid}: {d['n_core']} interface targets (+{d['num_nodes'] - d['n_core']} "
@@ -395,7 +394,7 @@ def verify_weights() -> int:
     print(f"[verify] {len(want) - len(missing) - len(corrupt)}/{len(want)} checkpoints match {man}")
 
     # The deployed epoch is recorded twice -- per file in MANIFEST.json, per member in
-    # model.yaml -- and they are read by different code paths, so check they still agree.
+    # train.yaml -- and they are read by different code paths, so check they still agree.
     drift = [f"{mem}: train.yaml {C.member_epoch(mem)} vs MANIFEST {ep}"
              for mem, ep in m["single_mut"]["epochs"].items()
              if mem in C.MEMBER_EPOCHS and int(ep) != C.member_epoch(mem)]
@@ -432,7 +431,7 @@ def expand_weights(patterns, flag: str = "--single_ddG_weights") -> list:
 
 
 def bins_of(ck: dict, nb: int):
-    """-> (edges, centers) for a checkpoint, from the bin scheme IT was trained with.
+    """-> (edges, centers, scheme) for a checkpoint, from the bin scheme IT was trained with.
 
     Never defaulted: a checkpoint scored against the wrong scheme returns plausible numbers on the
     wrong scale, silently. dist_bins ignores lo/hi for a named scheme."""
@@ -441,7 +440,7 @@ def bins_of(ck: dict, nb: int):
     if not scheme:
         raise SystemExit("checkpoint does not record data.bin_scheme -- refusing to guess it")
     # lo/hi are read only by the "uniform" scheme; a named one carries its own edges.
-    edges, centers = C.dist_bins(scheme, data.get("dist_lo", 0.0), data.get("dist_hi", 0.0), nb)
+    edges, centers = C.dist_bins(scheme, nb)
     return edges, centers, scheme
 
 
@@ -515,8 +514,8 @@ def main() -> int:
                          "shipped member, which IS the read-out: the 4-member ensemble mean.")
     ap.add_argument("--multi_ddG_weights", default=None, metavar="CKPT",
                     help=f"epsilon-head checkpoint, used only with --multi_mut; without it a "
-                         f"variant is the convolution of its independent mutations. Pass "
-                         f"{MULTI_CKPT_GLOB} to use a shipped fold.")
+                         f"variant is the convolution of its independent mutations. One file, "
+                         f"e.g. {CKPT_DIR / 'multi_mut' / 'fold0.pt'}.")
     ap.add_argument("--multi_single_weights", nargs="+", metavar="CKPT",
                     default=[MULTI_SINGLE_CKPTS],
                     help="the SINGLE-mutation checkpoints a variant is composed from; globs "
@@ -570,7 +569,7 @@ def main() -> int:
                 f"MANIFEST.json lists {n_want}. The read-out is their mean, so a partial set is a "
                 f"different model. Run `score.py --verify_weights` to see what is missing.")
 
-    # sites named in --multi_mut are forced into the target set before the graph is built
+    # chain-qualified sites in --multi_mut are forced into the target set before the graph is built
     keep = {(ch, pos) for v in variants_spec for (ch, pos, _w, _m) in v if ch is not None}
     d, b, cb = featurise(pdb, ab, ag, keep, a.device)
 

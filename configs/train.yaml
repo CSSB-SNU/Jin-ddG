@@ -16,7 +16,7 @@ weight_decay: 0.0001
 batch_size: 32
 
 # Training runs for exactly `epochs` epochs. There is no in-run checkpoint selection and no early
-# stopping: the deployed epoch is chosen afterwards, per member, from the leak-free OOF curves,
+# stopping: the deployed epoch is chosen afterwards, per member, from the homology-controlled OOF curves,
 # and that choice is not something the trainer can see. Every epoch is therefore written out and
 # the metrics below are a record, not a criterion.
 
@@ -26,7 +26,7 @@ save_epoch_ckpts: true
 
 # --- Which epoch each RELEASED checkpoint is taken at ------------------------------------------
 # Both stages run the fixed `epochs` schedule above; these are the epochs the release actually
-# uses out of it, chosen per member from the leak-free OOF curves after training.
+# uses out of it, chosen per member from the homology-controlled OOF curves after training.
 #
 #   pretrain -- the epoch of the stage-1 (foldx+gp) run that stage 2 warm-starts from, i.e. what
 #               train.init_ckpt pointed at. NOT a number the pretrain stopped at.
@@ -65,7 +65,7 @@ init_ckpt_partial: false
 
 # --- meta-learning example reweighting (Ren et al. 2018, L2RW): reweight the FoldX training
 #     cells by their effect on the DMS meta-val loss. The meta-val is always DMS; the held-out
-#     CV fold is excluded from it, so selection and evaluation stay leak-free. ---
+#     CV fold is excluded from it, so selection and evaluation stay homology-controlled. ---
 use_metalearn: true
 
 # virtual SGD step size alpha (~ train.lr)
@@ -88,7 +88,7 @@ cv_folds: 5
 cv_fold: 0
 
 
-# --- LEAK-FREE FoldX DISTILLATION SET ----------------------------------------
+# --- HOMOLOGY-CONTROLLED FoldX DISTILLATION SET ----------------------------------------
 # true (the shipped default): restrict the FoldX training universe to complexes
 # below 40% sequence identity to every antigen held out by fold `cv_fold`.
 # SAbDab is judged on its antigen chain(s), general-protein dimers on the MAX
@@ -101,4 +101,4 @@ cv_fold: 0
 #
 # Requires cv_folds>0. Raises if the exclusion file is missing or was built
 # against a different DMS roster.
-leakfree_foldx: true
+homology_control: true
