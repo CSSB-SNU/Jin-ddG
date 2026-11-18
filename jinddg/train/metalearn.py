@@ -1,17 +1,5 @@
 """Online example reweighting (Ren et al., 2018, *Learning to Reweight Examples
-for Robust Deep Learning*) for the FoldX->DMS EGNN.
-
-FoldX is a biased, noisy proxy for the DMS measurements the model is scored on, so minimising the
-mean FoldX loss trusts every sample equally. Algorithm 1 instead takes a virtual SGD step on
-per-sample weights, measures the loss on a clean validation set (here DMS), and differentiates it
-w.r.t. those weights: samples whose gradient aligns with the DMS gradient are up-weighted, those
-pointing away go to zero.
-
-Two choices worth knowing. `cfg.train.meta_weight_unit` ships as "entry" (one weight per masked
-(residue, target-AA) cell) rather than "complex", because the Ren2018 hard clamp zeros ~half the
-weights and a handful of per-complex units can collapse to all-zero. Validation is the full DMS
-meta set every step, built once by the caller with the held-out CV fold excluded. The virtual step
-is plain SGD as in the paper; the real update still uses the caller's AdamW.
+for Robust Deep Learning*) for the FoldX-> SPID DMS EGNN.
 """
 from __future__ import annotations
 
@@ -21,12 +9,6 @@ from torch.nn.utils import clip_grad_norm_
 
 
 def entry_graph_ids(eff_mask: torch.Tensor, batch_vec: torch.Tensor) -> torch.Tensor:
-    """Graph id for each masked (residue, target-AA) loss entry, aligned with the
-    order `masked_distribution_ce_loss(..., reduction="none")` returns its [M] vector.
-
-    The loss flattens [N,T] -> [N*T] (row/node-major) then selects `mask==1`. We build
-    the matching [N*T] graph-id vector from the per-node `batch` vector and select the
-    same entries, so `ids[k]` is the complex of the k-th element of the loss vector."""
     if eff_mask.dim() == 2:
         n, t = eff_mask.shape
         valid_flat = eff_mask.reshape(-1).bool()                       # [N*T]
@@ -37,8 +19,6 @@ def entry_graph_ids(eff_mask: torch.Tensor, batch_vec: torch.Tensor) -> torch.Te
 
 
 def _per_graph_mean(loss_vec: torch.Tensor, gid: torch.Tensor, n_graphs: int) -> torch.Tensor:
-    """Mean of per-entry losses within each graph -> [n_graphs] (0 for empty graphs).
-    Out-of-place index_add keeps the second-order graph clean."""
     sums = loss_vec.new_zeros(n_graphs).index_add(0, gid, loss_vec)
     cnts = loss_vec.new_zeros(n_graphs).index_add(0, gid, torch.ones_like(loss_vec))
     return sums / cnts.clamp(min=1.0)
@@ -46,7 +26,7 @@ def _per_graph_mean(loss_vec: torch.Tensor, gid: torch.Tensor, n_graphs: int) ->
 
 def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg,
                   clip: float = 5.0):
-    """One meta-reweighted training step (Algorithm 1). Performs the real AdamW update
+    """One meta-reweighted training step. Performs the real AdamW update
     in place and returns `(loss_value, w_mean, w_frac_zero)`, or None if the train batch
     has no labelled entries (caller should fall back to the standard step).
 
@@ -72,9 +52,6 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg,
     l_f = (eps * base).sum()                          # value 0, but graph carries d/d eps
 
     # 3) virtual SGD step on the model params (theta_hat depends on eps).
-    #    allow_unused: the LAST layer's coord_mlp only updates coordinates x, which the
-    #    head never reads (output = head(h)), so those params have no path to the loss
-    #    -> grad None -> keep them unchanged in theta_hat.
     tr_names = [n for n, p in params.items() if p.requires_grad]
     grads = torch.autograd.grad(l_f, [params[n] for n in tr_names], create_graph=True,
                                 allow_unused=True)
@@ -92,29 +69,12 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg,
         if was_training:
             model.train()
 
-    # 5) meta-gradient w.r.t. eps -> per-sample weights.
-    #    retain_graph=True so the base -> params subgraph survives the real backward.
+    # 5) meta-gradient
     #    Ren et al. 2018 (Eq. 7-9): w = max(-grad_eps, 0) / sum (hard clamp -> ~half 0).
     grad_eps = torch.autograd.grad(l_val, eps, retain_graph=True)[0]   # [M] or [B]
     w_tilde = (-grad_eps).clamp(min=0.0)
     denom = w_tilde.sum()
     if float(denom) <= 0.0:
-        # DEGENERATE: the clamp zeroed EVERY weight, i.e. no sample's gradient points toward
-        # reducing the meta-val loss. Returning None routes the caller to its standard
-        # mean-loss step, the same contract this function already uses for an empty batch.
-        #
-        # It used to fall through with w = all-zeros, which makes l_hat exactly 0, and then
-        # still ran opt.zero_grad/backward/step. AdamW applies WEIGHT DECAY on a zero gradient,
-        # so a degenerate step does not merely waste time, it decays the model while learning
-        # nothing. Measured in a port of this algorithm to the multi-mutation head: one fold hit
-        # w_frac_zero = 1.00 for all 3,914 steps of an epoch and its loss read 0.0133 against
-        # 0.65-0.90 on the folds that were learning.
-        #
-        # NOT a fix to any shipped checkpoint. Every deployed single-mut run was audited over
-        # 20 runs x 30 epochs: w_frac_zero stayed in 0.53-0.77 and never once reached 0.99, so
-        # this branch never fired there. `meta_weight_unit=entry` is why -- thousands of
-        # per-cell weights make an all-zero draw ~impossible. This closes the latent path, it
-        # does not change history.
         return None
     w = w_tilde / denom
 
