@@ -1,14 +1,12 @@
 """Pure-PyTorch E(n)-equivariant GNN (Satorras et al., 2021) for residue-wise,
-per-target-AA ddG prediction. No torch_geometric / torch_scatter dependency --
-message aggregation uses Tensor.index_add_, so a flat (concatenated) batch with
-offset edge indices works out of the box.
+per-target-AA ddG prediction.
 
 Input is one (batched) interface graph:
   aa_idx    [N]        amino-acid index 0..20 (X=20)        -> embedding
   side      [N]        0=antibody, 1=antigen                -> embedding
   pos       [N, 3]     CA coordinates (Angstrom)
   edge_index[2, E]     bidirectional edges (row=src, col=dst)
-  edge_attr [E, 2]     [min_nonH_dist (A), is_inter (0/1)]
+  edge_attr [E, 2]     [heavy_atom_dist (A), is_inter (0/1)]
 Output:
   logits    [N, n_targets, n_classes]   per-residue, per-target-AA bin logits
                                         (n_targets=20 = the AA_ORDER axis, WT slot masked;
@@ -32,9 +30,7 @@ def _mlp(sizes: list[int], act=nn.SiLU, last_act=False) -> nn.Sequential:
 
 
 class EGNNLayer(nn.Module):
-    """One EGNN message-passing layer. Updates node features h and (optionally)
-    coordinates x; both are E(3)-invariant / equivariant respectively because the
-    only geometric input is the squared inter-node distance."""
+    """One EGNN message-passing layer. Updates node features h."""
 
     def __init__(self, dim: int, edge_dim: int, update_coords: bool = True,
                  dist_scale: float = 0.1):
@@ -141,25 +137,14 @@ class EGNN(nn.Module):
 
 
 def build_model(model_kwargs: dict) -> nn.Module:
-    """Build the EGNN from a (checkpoint) model_kwargs dict.
-
-    A thin alias for EGNN(**kwargs) now that there is one architecture. Kept because every
-    trainer, evaluator and score.py reaches a checkpoint through this one function, so a future
-    architecture split has somewhere to go."""
     return EGNN(**model_kwargs)
 
-# Decoding the head, not a loss: the distogram -> a scalar expected ddG. It lives with the
-# model because the multi-mutation head calls it to turn this model's frozen output into the
-# per-mutation term it composes, and 57 drivers read it the same way. The losses moved to
-# jinddg/train/losses.py on 2026-08-31; this went the other way.
+
 def expected_ddg_from_logits(logits: torch.Tensor, lo: float = -4.0,
                              hi: float = 8.0, centers=None) -> torch.Tensor:
     """Reduce ΔΔG-distribution logits [..., d] to a scalar expected ΔΔG [...]:
-    E[ΔΔG] = sum_i softmax(logits)_i * center_i.
-
-    Uniform bins: center_i = lo + (i+0.5)*(hi-lo)/d (from lo/hi). NON-UNIFORM bins: pass `centers`
-    (len d, e.g. per-bin data means) -- lo/hi are ignored and these are used verbatim. Using the
-    per-bin MEAN ΔΔG (not the geometric midpoint) keeps E[ΔΔG] unbiased on wide/uneven bins."""
+    E[ΔΔG] = sum_i softmax(logits)_i * center_i."""
+                            
     d = logits.shape[-1]
     if centers is not None:
         cen = torch.as_tensor(centers, device=logits.device, dtype=logits.dtype)
