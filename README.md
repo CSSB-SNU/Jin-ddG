@@ -32,14 +32,9 @@ cd Jin-ddG
 
 ```bash
 export PATH="$HOME/.pixi/bin:$PATH"
-CONDA_OVERRIDE_CUDA=12.0 pixi install   # CUDA build even on a GPU-less login node
+CONDA_OVERRIDE_CUDA=12.0 pixi install 
 ```
 
-Measured on local disk: the first install takes about **5.5 minutes** and fetches **3.7 GB**,
-unpacking to **9.7 GB** in `.pixi/`. A later install on the same machine reuses the pixi cache and
-takes about **20 seconds**. The cache is a second copy on disk, not hardlinked into the
-environment, so budget roughly twice the environment size while both exist; it is shared across
-projects and safe to delete afterwards.
 
 Almost all of that is the PyTorch CUDA runtime — libtorch, MAGMA, cuDNN, cuBLAS, NCCL and Triton
 alone are 2.8 GB of the 3.7 — so the environment cannot be made much smaller while keeping GPU
