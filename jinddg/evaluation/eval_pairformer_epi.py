@@ -25,7 +25,7 @@ import numpy as np
 import torch
 from scipy.stats import spearmanr
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root, for bench/ and analysis/
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root
 from jinddg import config as C
 from jinddg.dataset import attach_if, attach_mpnn, collate, to_device
 from jinddg.model.model_multi_mut import PairformerEpi, N_AA

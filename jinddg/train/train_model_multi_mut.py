@@ -10,21 +10,10 @@ Loss = magnitude-reweighted cross-entropy on the BINNED RESIDUAL (exp − Σŝ) 
 EGNN + Pairformer forward run exactly once per complex per step and every variant's loss gathers
 from the cached (s, z).
 
-Leak-free protocol (epistasis_cv_bb_folds.json, k=5 backbone-aligned folds):
-  * held-out fold = folds[fold]['test_cids'] (the DMS antibodies of the held-out antigen clusters)
-    -> the eval probe. TRAIN = DMS multi of the NON-held-out antibodies.
-  * frozen backbone = the FOLD-MATCHED single-mutation checkpoint (--init-ckpt) whose training and
-    meta-val did NOT see the held-out fold's antigens.
-
-Prefer the launcher in scripts/ over the line below: it pins MLGRAPH_NS and reads the backbone's
-selected epoch instead of hardcoding one. Shown here only to name the arguments:
-
-    MLGRAPH_NS=_ctx6 srun -p gpu --gres=gpu:A6000:1 -c 8 --mem=48G -t 12:00:00 \
-      pixi run --manifest-path "$PWD/pixi.toml" \
-      python -u -m jinddg.train.train_model_multi_mut --fold 0 \
-        --init-ckpt 'runs/<single-mut run>_cv_f0_*/ep<E>.pt' \
-        --run-name <epsilon run>_f0 --epi-output distogram --epi-reweight 3 \
-        --save-epoch-ckpts --max-l 900
+Leak-free protocol (epistasis_cv_bb_folds.json, k=5 backbone-aligned folds): the held-out fold's
+DMS antibodies are the eval probe and training uses the rest, with the frozen backbone the
+fold-matched single-mutation checkpoint (--init-ckpt), whose training and meta-val never saw the
+held-out antigens. Set MLGRAPH_NS for the cache generation; see the README for an invocation.
 """
 from __future__ import annotations
 
@@ -40,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root, for bench/ and analysis/
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # repo root
 from jinddg import config as C
 from jinddg.train.losses import masked_distribution_ce_loss
 from jinddg.model.model_multi_mut import PairformerEpi, N_AA
@@ -101,7 +90,7 @@ def main() -> None:
                          "per-antibody Spearman over that antibody's double+multi COMBINED, then "
                          "averaged over antibodies -- the metric jinddg.evaluation.eval_pairformer_epi "
                          "documents as standing (user 2026-07-16). NOTE the DEPLOYED epoch is not "
-                         "best.pt: it is picked across folds by analysis/oof_pairformer_epi.py from "
+                         "best.pt: one epoch is picked across folds from "
                          "the per-epoch checkpoints (--save-epoch-ckpts).")
     ap.add_argument("--init-ckpt", required=True,
                     help="FOLD-MATCHED single-mutation ckpt (glob ok); frozen EGNN backbone + single head")

@@ -125,7 +125,7 @@ MPNN_STRUCT_CACHE = CACHE_DIR / "mpnn_struct"
 def _find_mpnn_repo() -> "Path":
     """JINDDG_MPNN_REPO, else the first candidate that exists, else the README's location.
 
-    `./ProteinMPNN` is what the README's clone step produces; `bench/repos/` is the dev tree, which
+    `./ProteinMPNN` is what the README's clone step produces; the second candidate is a dev tree, which
     is not part of the distribution."""
     env = os.environ.get("JINDDG_MPNN_REPO", "")
     if env:

@@ -1,27 +1,17 @@
 """Online example reweighting (Ren et al., 2018, *Learning to Reweight Examples
 for Robust Deep Learning*) for the FoldX->DMS EGNN.
 
-Plain training minimises the mean FoldX loss, treating every FoldX-labelled sample
-equally. But FoldX (the training signal) is a biased/noisy proxy for the DMS
-measurements we actually care about. This module implements the paper's Algorithm 1:
-at every step we take a *virtual* SGD step on per-sample weights, measure the loss
-on a clean validation set (here: DMS), and use the second-order (backward-on-backward)
-gradient of that validation loss w.r.t. the weights to decide how much to trust each
-training sample. Samples whose gradient aligns with the DMS-validation gradient are
-up-weighted; those that point away are driven to zero.
+FoldX is a biased, noisy proxy for the DMS measurements the model is scored on, so minimising the
+mean FoldX loss trusts every sample equally. Algorithm 1 instead takes a virtual SGD step on
+per-sample weights, measures the loss on a clean validation set (here DMS), and differentiates it
+w.r.t. those weights: samples whose gradient aligns with the DMS gradient are up-weighted, those
+pointing away go to zero.
 
-Design choices:
-  * weight granularity is `cfg.train.meta_weight_unit` ({"complex","entry"}):
-    "complex" = one weight per antibody-antigen graph (per-entry FoldX loss averaged within
-    each complex first); "entry" = one weight per masked (residue, target-AA) cell, i.e.
-    **per mutation**. The shipped recipe is "entry", because the Ren2018 hard clamp (step 5)
-    zeros ~half the weights and the few-units-per-batch "complex" granularity can collapse to
-    all-zero, whereas thousands of per-entry weights ~cannot.
-  * validation = the **full DMS meta set every step** (built once by the caller, with the
-    held-out CV fold excluded).
-
-The virtual step uses plain SGD (`theta - meta_lr * grad`) exactly as the paper; the
-real parameter update still uses the caller's AdamW optimiser.
+Two choices worth knowing. `cfg.train.meta_weight_unit` ships as "entry" (one weight per masked
+(residue, target-AA) cell) rather than "complex", because the Ren2018 hard clamp zeros ~half the
+weights and a handful of per-complex units can collapse to all-zero. Validation is the full DMS
+meta set every step, built once by the caller with the held-out CV fold excluded. The virtual step
+is plain SGD as in the paper; the real update still uses the caller's AdamW.
 """
 from __future__ import annotations
 

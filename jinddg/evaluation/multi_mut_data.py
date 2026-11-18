@@ -1,34 +1,8 @@
 """The shared multi-mutation DATA layer: DMS label loaders, combo flattening, graph geometry.
 
-This module used to live at the top of `jinddg/evaluation/eval_double_mut.py`, alongside the
-evaluator for `DoubleMutModel`. That model was superseded by the PairformerEpi epsilon head and both
-it and its evaluator were deleted on 2026-08-31 -- but the loaders below were never
-DoubleMutModel-specific. They are what the DEPLOYED multi-mutation path reads:
-
-    jinddg/train/train_model_multi_mut.py    trains the epsilon head
-    jinddg/evaluation/eval_pairformer_epi.py   evaluates it
-    analysis/multi_epi_ens_ef.py               produces the manuscript's multi-mutation numbers
-    jinddg/data/build_mutant_seqs.py      materialises the variant sequences
-
-so they were moved here rather than deleted with the model that happened to share their file.
-
-WHY THIS IS ONE MODULE. `load_dms_multi` is the SINGLE choke point for the n_mut <= 9 bound
-(user 2026-08-29): the trainer, the evaluator and the deployed scorer all read their variants
-through it, so the bound cannot hold in one path and silently not in another. Splitting these
-loaders across call sites is exactly how that guarantee would rot.
-
-ONE THING DELIBERATELY NOT CARRIED OVER: eval_double_mut.py ran `sys.path.insert(0, <repo root>)` at
-import, which every one of its importers inherited. It was unreachable dead weight -- importing
-`jinddg.evaluation.anything` already requires the repo root to be on sys.path, and every caller
-inserts it itself before the import line -- so the statement could only ever re-add a path that was
-already there. Dropped rather than copied forward.
-
-That argument rests on a premise worth writing down, because it is not local to this file: `jinddg`
-is NEVER installed into the pixi environment (no pypi/editable entry in pixi.toml, nothing under
-site-packages), so `import jinddg` succeeding IMPLIES the repo root is on sys.path, which in turn
-makes `bench.*` and `analysis.*` importable. If jinddg is ever added to pixi.toml as a dependency,
-that implication breaks: a caller that reached `bench.*`/`analysis.*` only via the old insert would
-then fail at import, and this side effect would have to come back.
+`load_dms_multi` is the single choke point for the |M| <= 9 bound: the trainer, the evaluator and
+the scorer all read their variants through it, so the bound cannot hold in one path and silently
+not in another.
 """
 from __future__ import annotations
 
@@ -84,7 +58,7 @@ def load_dms_multi(min_nmut: int = 3, binders_only: bool = True,
 
     `max_nmut` is INCLUSIVE and defaults to config.MULTI_MAX_NMUT (user 2026-08-29: multi-mutation
     training AND evaluation are bounded at 9). This is the single choke point -- the trainer
-    (train_pairformer_epi.gather_variants), the deployed evaluator (analysis/multi_epi_ens_ef) and
+    (train_pairformer_epi.gather_variants), the deployed evaluator and
     eval_pairformer_epi all come through here, so the bound cannot hold in one path and not another.
     Pass `max_nmut=None` to opt out explicitly; the sentinel -1 means "use the config default".
 
