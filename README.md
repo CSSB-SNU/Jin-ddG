@@ -14,9 +14,7 @@ read-outs:
 | `E[ΔΔG]` | `pred_ddg` | ranking by expected effect; the model's correlation read-out |
 | `E[ΔΔG < T]` | `e_ddg_lt_-0.1` | **picking stabilizers**; the model's selection read-out |
 
-Both are kcal/mol and more negative is more stabilizing. A variant's per-mutation distributions
-are convolved with a learned epistasis term, so its prediction is the distribution of the sum, not
-a sum of point estimates.
+Both are kcal/mol and more negative is more stabilizing.
 
 ## Install
 
