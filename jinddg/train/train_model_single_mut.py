@@ -10,7 +10,7 @@ checkpoint written (runs/<run>/ep{epochs-1}.pt) and the only one evaluated; per-
 history.json. There is no best.pt. To ship an earlier epoch, train for that many.
 
 Two stages make the shipped model, both run by this script:
-  1. pretrain  --set data.label_source=foldx+gp   (SAbDab + general-protein FoldX dimers)
+  1. pretrain  --set data.label_source=foldx+gp --set train.use_metalearn=false
   2. fine-tune --set data.label_source=foldx --set train.init_ckpt=<stage-1 ckpt>
 Both stages honour train.homology_control, because both draw from the same SAbDab pool and that
 pool contains the held-out antibody's own complex under FoldX pseudo-labels.
@@ -257,7 +257,7 @@ def main() -> int:
                              collate_fn=collate, num_workers=cfg.train.num_workers)
 
     print(f"[train] fixed schedule: {cfg.train.epochs} epochs, no checkpoint selection "
-          f"(the deployed epoch is chosen afterwards from the OOF curves)")
+          f"(configs/train.yaml records the released epoch per member)")
 
     model_kwargs = dict(dim=cfg.model.dim, n_layers=cfg.model.layers,
                         edge_dim=cfg.model.edge_dim,
@@ -320,7 +320,7 @@ def main() -> int:
     use_dms_val = bool(val_cids and by_cid)
 
     # --- antigen-cluster CV: the held-out TEST fold is pulled OUT of the meta-loop (homology-controlled
-    # generalization test). Those complexes stay in FoldX training. ---
+    # generalization test). homology_control drops them from FoldX. ---
     dms_antigen_cluster: dict[str, str] = {}
     if cfg.train.cv_folds > 0:
         if not C.DMS_ANTIGEN_CLUSTER_JSON.exists():
@@ -463,8 +463,7 @@ def main() -> int:
         vlast = evaluate(model, meta_cids, by_cid, device, dist_centers)
         print_metrics("val(meta)" if test_cids else "val", vlast)
         final.update(val_spearman=vlast.get("spearman"), val_mae=vlast.get("mae"),
-                     val_ef10_05=vlast.get("enrich_ef10_05"),
-                     val_ef10_10=vlast.get("enrich_ef10_10"),
+                     val_ef10=vlast.get("enrich_ef10"),
                      val_avg_spearman=vlast.get("avg_spearman"),
                      val_per_ab_spearman=vlast.get("per_ab_spearman"))
         if test_cids:
@@ -472,12 +471,10 @@ def main() -> int:
             print(f"[HELDOUT-test] complexes: {test_cids}")
             print_metrics("HELDOUT-test", hlast)
             final.update(test_spearman=hlast.get("spearman"), test_mae=hlast.get("mae"),
-                         test_ef10_05=hlast.get("enrich_ef10_05"),
-                         test_ef10_10=hlast.get("enrich_ef10_10"),
+                         test_ef10=hlast.get("enrich_ef10"),
                          test_avg_spearman=hlast.get("avg_spearman"),
                          test_per_ab_spearman=hlast.get("per_ab_spearman"),
-                         test_ef_per_cid_05=hlast.get("enrich_per_cid_05"),
-                         test_ef_per_cid_10=hlast.get("enrich_per_cid_10"))
+                         test_ef_per_cid=hlast.get("enrich_per_cid"))
     history[-1].update(final)
     (run_dir / "history.json").write_text(json.dumps(history, indent=2))
     print(f"[train] done: {cfg.train.epochs} epochs -> {run_dir}/ep{last}.pt")

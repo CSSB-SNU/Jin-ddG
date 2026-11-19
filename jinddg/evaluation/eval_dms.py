@@ -39,7 +39,7 @@ def load_dms_labels(path=C.REG_DMS_LABELS_JSON) -> dict[str, list[dict]]:
 
 @torch.no_grad()
 def evaluate(model, cids, by_cid, device, dist_centers,
-             enrich_thresh: float = -0.5, enrich_ratio: float = 10.0) -> dict:
+             enrich_thresh: float = -0.1, enrich_ratio: float = 10.0) -> dict:
     """Per-(node, target-AA) evaluation of the distogram head.
 
     `dist_centers` = the active bin scheme's per-bin ΔΔG representatives. Each
@@ -118,14 +118,11 @@ def evaluate(model, cids, by_cid, device, dist_centers,
             efs[str(c)] = float((ddg[order][:k] < T).mean() / base)
         return efs
 
-    for T, key in ((-0.5, "05"), (-1.0, "10")):
-        efs = _ef_at(T)
-        m[f"enrich_ef10_{key}"] = float(np.mean(list(efs.values()))) if efs else float("nan")
-        m[f"enrich_n_{key}"] = len(efs)
-        m[f"enrich_per_cid_{key}"] = efs              # the per-antibody EFs behind the mean
-    ef_def = _ef_at(enrich_thresh)                    # EF at the selection threshold
+    ef_def = _ef_at(enrich_thresh)                    # EF at the read-out threshold
     m["enrich_ef10"] = float(np.mean(list(ef_def.values()))) if ef_def else float("nan")
     m["enrich_n_targets"] = len(ef_def)
+    m["enrich_per_cid"] = ef_def                      # the per-antibody EFs behind the mean
+    m["enrich_thresh"] = enrich_thresh
     return m
 
 
@@ -156,8 +153,8 @@ def print_metrics(tag: str, m: dict) -> None:
     print(f"[{tag}] n={m['n']}  pooled rho={_f(m.get('spearman'))}  "
           f"avg per-ab rho={_f(m.get('avg_spearman'))}  "
           f"pearson={_f(m.get('pearson'))}  MAE={_f(m.get('mae'))}")
-    print(f"    EF@10% [ddG<-0.5] {_f(m.get('enrich_ef10_05'))} (n={m.get('enrich_n_05')})  "
-          f"[ddG<-1] {_f(m.get('enrich_ef10_10'))} (n={m.get('enrich_n_10')})")
+    print(f"    EF@10% [ddG<{m.get('enrich_thresh')}] {_f(m.get('enrich_ef10'))} "
+          f"(n={m.get('enrich_n_targets')})")
 
 
 def main() -> int:

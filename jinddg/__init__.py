@@ -6,7 +6,7 @@ Layout (2026-08-31). Everything here used to sit loose at the repository root, w
     jinddg.config       paths, the two generation namespaces, and the configs/*.yaml loader
     jinddg.dataset      graph loading, collation, feature attachment; runs ProteinMPNN itself when
                         a complex has no cached inverse-folding logits
-    jinddg.model        the EGNN (single mutations), the PairformerEpi epsilon head (multi), losses
+    jinddg.model        the EGNN (single mutations), the PairformerEpi epsilon head (multi)
     jinddg.train        the two trainers and the L2RW meta-reweighter
     jinddg.evaluation   the DMS evaluators, and the shared multi-mutation data layer
     jinddg.data         builds the caches from raw FoldX / DMS input. NOT part of this release:

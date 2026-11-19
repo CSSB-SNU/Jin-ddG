@@ -85,7 +85,8 @@ A:H30A_A:Y32A_A:Y50A,3,3.2357,2.8535,-0.5071
 
 This is a **different model** from the table above — the `d128L4` member alone, end to end — so
 `additive_ddg` is not the sum of that variant's rows in `ddg.csv`. The epsilon head covers
-2 ≤ |M| ≤ 9. 
+2 ≤ |M| ≤ 9, and needs the `team-gm` submodule, which is internal to the lab; the
+per-substitution table above does not. 
 
 
 # Training

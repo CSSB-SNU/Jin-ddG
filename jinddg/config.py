@@ -91,9 +91,8 @@ SPLIT_JSON = CACHE_DIR / "split.json"
 
 DMS_LABELS_JSON = CACHE_DIR / "dms_labels.json"
 
-# reg (regression) mode: DMS val labels carry continuous ΔΔG (measured only, non_binding
-# dropped). FoldX train target is the continuous ΔΔG looked up from the saturation TSV at
-# load time (no new cache).
+# DMS val labels carry continuous ΔΔG (measured only, non_binding dropped). The FoldX
+# train target is the continuous ΔΔG in REG_GRAPH_CACHE above.
 REG_DMS_LABELS_JSON = CACHE_DIR / "dms_labels_reg.json"
 
 DMS_ANTIGEN_CLUSTER_JSON = CACHE_DIR / "dms_antigen_cluster.json"  # {cid: ag_cluster} for DMS complexes
@@ -210,7 +209,7 @@ def _table(section: str, key: str) -> dict:
 DIST_BIN_SCHEMES = _table("model", "bins")
 
 # Which epoch each RELEASED checkpoint is taken at. Training selects nothing, so this is a
-# property of the release rather than of a run -- it is not train.epochs, the schedule length.
+# property of the release rather than of a run -- it is not train.epochs, the run length.
 _RELEASED = _table("train", "released_epochs")
 MEMBER_EPOCHS: dict = _RELEASED["single_mut"]                  # member -> {pretrain, finetune}
 MULTI_MUT_EPOCH: int = int(_RELEASED["multi_mut"]["finetune"])

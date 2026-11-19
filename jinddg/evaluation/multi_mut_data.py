@@ -1,8 +1,8 @@
 """The shared multi-mutation DATA layer: DMS label loaders, combo flattening, graph geometry.
 
-`load_dms_multi` is the single choke point for the |M| <= 9 bound: the trainer, the evaluator and
-the scorer all read their variants through it, so the bound cannot hold in one path and silently
-not in another.
+`load_dms_multi` is the single choke point for the |M| <= 9 bound: the trainer and the evaluator
+read their variants through it, so the bound cannot hold in one path and silently not in another.
+score.py does not -- it takes its variants from --multi_mut and is not bounded.
 """
 from __future__ import annotations
 
@@ -58,8 +58,8 @@ def load_dms_multi(min_nmut: int = 3, binders_only: bool = True,
 
     `max_nmut` is INCLUSIVE and defaults to config.MULTI_MAX_NMUT (user 2026-08-29: multi-mutation
     training AND evaluation are bounded at 9). This is the single choke point -- the trainer
-    (train_pairformer_epi.gather_variants), the deployed evaluator and
-    eval_pairformer_epi all come through here, so the bound cannot hold in one path and not another.
+    (train_model_multi_mut.gather_variants) and eval_pairformer_epi
+    come through here, so the bound cannot hold in one path and not another.
     Pass `max_nmut=None` to opt out explicitly; the sentinel -1 means "use the config default".
 
     `binders_only=False`: see load_dms_double -- non-binders kept, `binding` appended as a 5th

@@ -52,7 +52,7 @@ dev = ["dev"]
 [tasks]
 # All of these must be launched THROUGH SLURM, e.g.:
 #   srun -p gpu --gres=gpu:1 -c 8 --mem=32G pixi run train --run-name v1
-#   srun -p gpu --gres=gpu:1 -c 4 --mem=16G pixi run evaldms --ckpt runs/v1/best.pt
+#   srun -p gpu --gres=gpu:1 -c 4 --mem=16G pixi run evaldms --ckpt runs/v1_<ts>/ep29.pt
 # (bash run.slurm picks the partition for you.)
 #
 # There are no prepare/splits/dmsmap tasks: those pointed at a `data_prep` package that no longer

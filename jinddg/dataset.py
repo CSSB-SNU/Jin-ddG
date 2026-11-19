@@ -375,7 +375,7 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
     (`C.dms_graph_path`), zero out y/mask, then scatter the measured ΔΔG at
     (node_idx, aa_idx) for every label. Labels whose node_idx/aa_idx fall outside the
     loaded graph are skipped and counted -- a non-zero out-of-range count signals a
-    graph<->label mismatch (e.g. `cache/dms_graphs/` missing so dms_graph_path fell back
+    graph<->label mismatch (e.g. C.DMS_GRAPH_CACHE missing so dms_graph_path fell back
     to the interface graph)."""
     items: list[dict] = []
     n_used_labels = n_oob = n_complex = 0
@@ -414,6 +414,6 @@ def build_dms_val_items(val_cids: list[str], by_cid: dict[str, list[dict]],
               f"out-of-range labels skipped: {n_oob}", flush=True)
         if n_oob:
             print("[metalearn] WARNING: out-of-range DMS labels -> likely a "
-                  "graph<->label mismatch (cache/dms_graphs/ missing?). Verify "
+                  "graph<->label mismatch (C.DMS_GRAPH_CACHE missing?). Verify "
                   "before trusting DMS-val.", flush=True)
     return items
