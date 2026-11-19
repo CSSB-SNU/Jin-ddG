@@ -18,8 +18,7 @@ set -euo pipefail
 # machine, which is the same reason the package carries no absolute paths.
 command -v pixi >/dev/null || export PATH="${PIXI_HOME:-$HOME/.pixi}/bin:$PATH"
 cd "$(dirname "$0")"
-# The caches are namespaced by graph generation; the shipped model was trained on _ctx6, and a run
-# without this reads a different (probably absent) cache tree.
+# _ctx6 is config.py's default too; exported so a child process that re-reads the env agrees.
 export MLGRAPH_NS="${MLGRAPH_NS:-_ctx6}"
 # The GPU queue differs per machine (h100 on one login node, gpu/A6000 on the other), so pick the
 # one this cluster actually has instead of hardcoding either; JINDDG_SLURM_Q overrides.

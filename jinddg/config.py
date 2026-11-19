@@ -42,11 +42,13 @@ def _ext(env: str, name: str) -> Path:
     everything else."""
     return Path(os.environ.get(env) or _LOCAL.get(name) or (HERE / name))
 
-# GRAPH namespace (MLGRAPH_NS). "" = original graphs; "_ctx6" = same target nodes plus a 6 A
-# context shell (y=IGNORE, mask=0, so context feeds message passing but never the loss). Every
-# graph cache below is suffixed with it; if_logits/mpnn_struct are not, being keyed by
-# (chain, label_seq) over the full structure, so one copy serves both generations.
-GRAPH_NS = os.environ.get("MLGRAPH_NS", "")
+# GRAPH namespace (MLGRAPH_NS). "_ctx6" (the default, and what the released model was trained on)
+# = target nodes plus a 6 A context shell (y=IGNORE, mask=0, so context feeds message passing but
+# never the loss); "" = the retired original graphs. Every graph cache below is suffixed with it;
+# if_logits/mpnn_struct are not, being keyed by (chain, label_seq) over the full structure, so one
+# copy serves both generations. Inference does not read these caches -- score.py featurises a PDB
+# itself -- so this only affects training and eval_dms.
+GRAPH_NS = os.environ.get("MLGRAPH_NS", "_ctx6")
 
 if GRAPH_NS not in ("", "_ctx6"):
     raise ValueError(f"MLGRAPH_NS must be '' or '_ctx6', got {GRAPH_NS!r}")
