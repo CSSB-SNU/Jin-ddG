@@ -7,6 +7,7 @@ labeling. Conceptually the per-graph view is (B, L, *); the flat view is (sum L,
 """
 from __future__ import annotations
 
+import json
 import os
 import random
 import zlib
@@ -143,17 +144,42 @@ def _mpnn_logp(model, X, mask, ridx, cenc) -> torch.Tensor:
     return lp[0, :, :20].float().cpu()
 
 
+def _partner_blocks(cid: str, chains=None) -> "list[set] | None":
+    """The two partner blocks AS THE STRUCTURE NAMES ITS CHAINS, or None if the cid is not
+    `pdb_<grp1>_<grp2>`. The cid carries DEPOSITED letters, the structure the renamed ones, so
+    the complex json decides: `ab_chains`/`ag_chains` are already renamed, `chain_map` maps
+    deposited -> renamed. `chains` are the structure's own chain ids, checked against the blocks
+    because a chain in neither block would keep all-zero unbound rows."""
+    parts = str(cid).split("_")
+    if len(parts) < 3:
+        return None
+    p = C.complex_json_path(cid)
+    grps = [set(parts[1]), set(parts[2])]
+    if p.exists():
+        j = json.loads(p.read_text())
+        ab, ag = j.get("ab_chains"), j.get("ag_chains")
+        if ab and ag:
+            grps = [set(ab), set(ag)]
+        else:
+            cm = j.get("chain_map") or {}
+            grps = [{cm.get(c, c) for c in parts[1]}, {cm.get(c, c) for c in parts[2]}]
+    missed = set(chains or ()) - (grps[0] | grps[1])
+    if missed:
+        raise ValueError(f"{cid}: chains {sorted(missed)} are in neither partner block "
+                         f"{[sorted(g) for g in grps]}")
+    return grps
+
+
 @torch.no_grad()
 def compute_if_logits(cid: str, device: str = "cpu", save: bool = True) -> dict:
     """Run ProteinMPNN for one complex -> {"bound":[L,20], "unbound":[L,20], "seq_map":...}.
 
     bound   = the whole complex as context, so partner context is included.
-    unbound = the complex split into its TWO partner blocks from the cid's chain groups
-              (pdb_<grp1>_<grp2>): each block keeps its OWN multi-chain context (VH+VL stay
-              together) and only the other partner is removed. The bound backbone coordinates are
-              reused -- partners are dropped from the kNN graph, nothing is refolded. A cid without
-              the 2-group form gets bound copied into unbound, which makes their difference zero
-              rather than wrong.
+    unbound = the complex split into its TWO partner blocks (see _partner_blocks): each block
+              keeps its OWN multi-chain context (VH+VL stay together) and only the other partner
+              is removed. The bound backbone coordinates are reused -- partners are dropped from
+              the kNN graph, nothing is refolded. A cid without the 2-group form gets bound copied
+              into unbound, which makes their difference zero rather than wrong.
 
     (bound - unbound) is what isolates the BINDING contribution of a mutation, which is why both
     are needed. Ported from jinddg/data/build_if_logits.py so this module can produce the feature
@@ -171,20 +197,20 @@ def compute_if_logits(cid: str, device: str = "cpu", save: bool = True) -> dict:
 
     bound = _mpnn_logp(model, X, mask, ridx, cenc)                       # [L,20]
     L = X.shape[0]
-    parts = str(cid).split("_")
+    inv = {int(row): ch for (ch, _ls), row in a["seq_map"].items()}
+    chain_of = [inv.get(i) for i in range(L)]
+    grps = _partner_blocks(cid, [c for c in chain_of if c is not None])
     unbound = bound.clone()                                              # non-2group fallback
-    if len(parts) >= 3:
-        inv = {int(row): ch for (ch, _ls), row in a["seq_map"].items()}
-        chain_of = [inv.get(i) for i in range(L)]
+    if grps is not None:
         unbound = torch.zeros(L, 20, dtype=torch.float32)
-        for grp in (set(parts[1]), set(parts[2])):                       # antibody block, antigen block
+        for grp in grps:                                                 # antibody block, antigen block
             sel = torch.tensor([c in grp for c in chain_of], dtype=torch.bool, device=X.device)
             if not bool(sel.any()):
                 continue
             idx = sel.nonzero(as_tuple=True)[0]
             unbound[idx.cpu()] = _mpnn_logp(model, X[sel], mask[sel], ridx[sel], cenc[sel])
     rec = {"cid": cid, "bound": bound, "unbound": unbound, "seq_map": a["seq_map"],
-           "unbound_mode": "2block" if len(parts) >= 3 else "bound_copy"}
+           "unbound_mode": "2block" if grps is not None else "bound_copy"}
     if save:
         out = C.if_logits_path(cid)
         out.parent.mkdir(parents=True, exist_ok=True)
