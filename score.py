@@ -118,7 +118,7 @@ def build_graph(cid: str, pdb: Path, ab: list, ag: list, keep_sites: set,
     res = read_pdb(pdb)
     side_of = {k: ("ab" if k[0] in ab else "ag" if k[0] in ag else None) for k in res}
     unknown = {k[0] for k in res if side_of[k] is None}
-    keys = [k for k in res if side_of[k] is not None and "CA" in res[k]["atoms"]]
+    keys = [k for k in res if side_of[k] is not None and all(b in res[k]["atoms"] for b in BB)]
     if not keys:
         raise SystemExit(f"no residues on chains {ab} / {ag}; chains present: "
                          f"{sorted({k[0] for k in res})}")
