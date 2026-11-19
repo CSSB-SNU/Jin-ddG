@@ -10,6 +10,11 @@
 # how long a run trains. Which epoch of it ships is `released_epochs` below.
 epochs: 30
 
+# cosine schedule length; 0 = epochs. Set it when stopping a run early, so the learning rate
+# follows the schedule the released weights were trained under: 10 for the pretrain, 30 for the
+# fine-tune. Leaving it at 0 while shortening `epochs` trains at a different LR at every step.
+lr_t_max: 0
+
 lr: 0.0003
 
 weight_decay: 0.0001
@@ -21,11 +26,10 @@ batch_size: 32
 
 
 # --- Which epoch each RELEASED checkpoint is taken at ------------------------------------------
-# A run ships its last epoch, so these are also the `epochs` each stage was run for: set
-# train.epochs to the number below for the member you are reproducing.
+# A run ships its last epoch, so reproducing one means train.epochs = <number below> + 1, with
+# lr_t_max set to the schedule that run was trained under (pretrain 10, fine-tune 30).
 #
-#   pretrain -- the stage-1 (foldx+gp) epoch that stage 2 warm-starts from, i.e. what
-#               train.init_ckpt pointed at.
+#   pretrain -- the stage-1 (foldx+gp, use_metalearn=false) epoch that stage 2 warm-starts from.
 #   finetune -- the stage-2 epoch that is deployed. THIS IS THE SHIPPED CHECKPOINT.
 #
 # BOTH DIFFER BY MODEL SIZE and are not interchangeable: the small default member warm-starts one

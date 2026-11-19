@@ -385,6 +385,10 @@ class TrainCfg:
     cv_folds: int
     cv_fold: int
     homology_control: bool
+    # Cosine schedule length; 0 = train.epochs. The released weights come from a 30-epoch
+    # schedule stopped early, so reproducing one needs the schedule it was trained under, not
+    # the number of epochs actually run.
+    lr_t_max: int = 0
 
 @dataclass
 class WandbCfg:

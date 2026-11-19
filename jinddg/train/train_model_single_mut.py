@@ -309,7 +309,10 @@ def main() -> int:
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.train.lr,
                             weight_decay=cfg.train.weight_decay)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.train.epochs)
+    t_max = cfg.train.lr_t_max or cfg.train.epochs
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=t_max)
+    if t_max != cfg.train.epochs:
+        print(f"[train] cosine schedule over {t_max} epochs, stopping at {cfg.train.epochs}")
 
     # The distogram head is scored on continuous ΔΔG, so the continuous DMS label file is the
     # one to read.
