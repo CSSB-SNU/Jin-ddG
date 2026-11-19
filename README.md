@@ -68,12 +68,6 @@ Both score columns are kcal/mol and more negative is more stabilizing. `pred_ddg
 the mean of the predicted distribution. `e_ddg_lt_-0.1` is the partial expectation over the bins
 below the threshold.
 
-```
-(head -1 ddg.csv; tail -n +2 ddg.csv | sort -t, -k7,7g) | head -20
-```
-
-`side` is `ab` or `ag`. The table covers both sides, but only antibody mutations were validated,
-so pass `--antibody_only` or filter `side == "ab"` for design.
 
 ### Multiple mutations
 
