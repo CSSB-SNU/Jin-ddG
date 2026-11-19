@@ -99,17 +99,22 @@ This is a **different model** from the table above — the `d128L4` member alone
 ```
 # 1. pretrain on SAbDab + general-protein FoldX
 pixi run python -m jinddg.train.train_model_single_mut --run-name pretrain_f0 \
-    --set data.label_source=foldx+gp --set train.cv_fold=0
+    --set data.label_source=foldx+gp --set train.cv_fold=0 --set train.epochs=2
 
 # 2. fine-tune on SAbDab, L2RW-reweighted against DMS
 pixi run python -m jinddg.train.train_model_single_mut --run-name single_f0 \
-    --set train.cv_fold=0 --set train.init_ckpt=runs/pretrain_f0_<ts>/ep1.pt
+    --set train.cv_fold=0 --set train.epochs=6 \
+    --set train.init_ckpt=runs/pretrain_f0_<ts>/ep1.pt
 
 # 3. the epsilon head, on a frozen backbone
-pixi run python -m jinddg.train.train_model_multi_mut --fold 0 \
+pixi run python -m jinddg.train.train_model_multi_mut --fold 0 --epochs 2 \
     --init-ckpt runs/single_f0_<ts>/ep5.pt --run-name epsilon_f0 \
-    --epi-reweight 3 --save-epoch-ckpts --max-l 900
+    --epi-reweight 3 --max-l 900
 ```
+
+A run trains for `epochs` and ships that last epoch — one checkpoint, `ep<epochs-1>.pt`, no
+selection. The epochs above reproduce the default `d128L4` member; `released_epochs` in
+`configs/train.yaml` has them per member, and they differ by model size.
 
 Training also needs prepared caches that are not in this repository — the builders and the
 caches will be released after publication. Inference needs none of it: `score.py` featurises a

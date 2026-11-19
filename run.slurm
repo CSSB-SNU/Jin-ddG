@@ -35,11 +35,11 @@ case "$cmd" in
   score)   srun $Q --gres=gpu:1 -c 4 --mem=16G pixi run python -u score.py "$@" ;;
   # Every knob goes through --set (the trainer takes only --config/--set/--run-name/--device).
   smoke)   srun $Q --gres=gpu:1 -c 4 --mem=16G pixi run python -u -m jinddg.train.train_model_single_mut \
-             --run-name smoke --set train.epochs=1 --set train.save_epoch_ckpts=false \
+             --run-name smoke --set train.epochs=1 \
              --set wandb.enabled=false ;;
   train)   srun $Q --gres=gpu:1 -c 8 --mem=32G pixi run python -u -m jinddg.train.train_model_single_mut \
              --run-name "${1:-v1}" "${@:2}" ;;
-  # There is no best.pt: training keeps one checkpoint per epoch, so name the epoch.
+  # A run leaves one checkpoint, ep<epochs-1>.pt, so name it.
   eval)    srun $Q --gres=gpu:1 -c 4 --mem=16G pixi run python -u -m jinddg.evaluation.eval_dms \
              --ckpt "runs/${1:-v1}/${2:-ep0}.pt" --split "${3:-both}" ;;
   *) echo "usage: bash run.slurm {score|smoke|train|eval} ..."; exit 1 ;;

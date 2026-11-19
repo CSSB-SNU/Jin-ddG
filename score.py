@@ -38,11 +38,11 @@ from scipy.fft import irfft, next_fast_len, rfft
 from scipy.spatial import cKDTree
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from jinddg import config as C                                              # noqa: E402
-from jinddg.dataset import (_mpnn_logp, _mpnn_model, attach_if, attach_mpnn,  # noqa: E402
+from jinddg import config as C
+from jinddg.dataset import (_mpnn_logp, _mpnn_model, attach_if, attach_mpnn,
                             collate, to_device)
-from jinddg.evaluation.multi_mut_data import attach_geom, build_combo_arrays  # noqa: E402
-from jinddg.model import build_model, expected_ddg_from_logits              # noqa: E402
+from jinddg.evaluation.multi_mut_data import attach_geom, build_combo_arrays
+from jinddg.model import build_model, expected_ddg_from_logits
 
 # The node rule the model was trained on: a residue is an interface node when its CA is within
 # 10 A of the other side's CA, OR any non-hydrogen atom is within 6 A of the other side.

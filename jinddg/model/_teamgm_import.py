@@ -25,7 +25,7 @@ def _install_stub(name: str, attrs: dict[str, object]) -> None:
     try:  # if the real thing is installed, use it
         __import__(name)
         return
-    except Exception:  # noqa: BLE001 -- any import failure -> stub it
+    except Exception:  # any import failure -> stub it
         pass
     # materialise parent packages (e.g. "lightning", "lightning.fabric")
     parts = name.split(".")
@@ -45,7 +45,7 @@ def _install_stub(name: str, attrs: dict[str, object]) -> None:
         setattr(sys.modules[".".join(parts[:-1])], parts[-1], leaf)
 
 
-def _unused(*_a, **_k):  # noqa: ANN002, ANN003
+def _unused(*_a, **_k):
     raise RuntimeError(
         "team-gm CUEQUIVARIANCE/lightning path invoked, but only "
         "ImplementationType.PYTORCH is supported in this project."
@@ -72,8 +72,8 @@ def _bootstrap() -> None:
 
 _bootstrap()
 
-from team_gm.modules.blocks.pairformer import Pairformer, PairformerBlock  # noqa: E402
-from team_gm.modules.exceptions import ImplementationType  # noqa: E402
-from team_gm.modules.layers import OuterProduct  # noqa: E402
+from team_gm.modules.blocks.pairformer import Pairformer, PairformerBlock
+from team_gm.modules.exceptions import ImplementationType
+from team_gm.modules.layers import OuterProduct
 
 __all__ = ["ImplementationType", "OuterProduct", "Pairformer", "PairformerBlock"]

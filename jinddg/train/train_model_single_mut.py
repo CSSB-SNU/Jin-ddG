@@ -5,9 +5,9 @@ Targets are the continuous FoldX saturation ΔΔG, binned by the distogram head 
 distribution-CE. Training examples are reweighted online by L2RW (Ren et al. 2018) against a
 clean SPID DMS meta-validation set.
 
-The schedule is FIXED: training runs for train.epochs and selects nothing. Every epoch is written
-to runs/<run>/ep{e}.pt and the per-epoch metrics to history.json; which epoch is deployed is
-decided afterwards, per member, from the homology-controlled OOF curves. There is no best.pt.
+The schedule is FIXED: training runs for train.epochs and ships that last epoch. It is the only
+checkpoint written (runs/<run>/ep{epochs-1}.pt) and the only one evaluated; per-epoch loss goes to
+history.json. There is no best.pt. To ship an earlier epoch, train for that many.
 
 Two stages make the shipped model, both run by this script:
   1. pretrain  --set data.label_source=foldx+gp   (SAbDab + general-protein FoldX dimers)
@@ -134,7 +134,7 @@ def main() -> int:
     set_seed(cfg.train.seed)
 
     # Unique run directory: runs/<run_name>_<timestamp>/ -- every artifact (config,
-    # train.log, ep{e}.pt, history.json) is saved here so runs never overwrite.
+    # train.log, the checkpoint, history.json) is saved here so runs never overwrite.
     run_id = (f"{a.run_name}_{time.strftime('%Y%m%d_%H%M%S')}" if a.run_name
               else time.strftime("run_%Y%m%d_%H%M%S"))
     run_dir = C.RUNS_DIR / run_id
@@ -434,95 +434,60 @@ def main() -> int:
 
         sched.step()
 
-        tr = foldx_metrics(model, eval_loader, device, dist_centers)
-        rec = {"epoch": epoch, "loss": tot / max(nb, 1),
-               "train_spearman": tr["spearman"], "train_mae": tr["mae"]}
-        vm = hm = None
-        if use_dms_val:
-            vm = evaluate(model, meta_cids, by_cid, device, dist_centers)
-            rec.update(val_spearman=vm.get("spearman"), val_mae=vm.get("mae"),
-                       val_enrich=vm.get("enrich_ef10"), val_enrich_n=vm.get("enrich_n_targets"),
-                       val_ef10_05=vm.get("enrich_ef10_05"), val_ef10_10=vm.get("enrich_ef10_10"),
-                       # PER-ANTIBODY values, not just their means: with these in history.json a
-                       # homology-controlled OOF epoch curve (avg per-ab Spearman + per-ab EF, pooled over
-                       # the folds) is a pure post-hoc read of the logs -- no per-epoch
-                       # checkpoints and no second forward pass.
-                       val_avg_spearman=vm.get("avg_spearman"),
-                       val_per_ab_spearman=vm.get("per_ab_spearman"))
-            if test_cids:                          # homology-controlled held-out TEST, watched each epoch
-                hm = evaluate(model, test_cids, by_cid, device, dist_centers)
-                rec.update(test_spearman=hm.get("spearman"), test_mae=hm.get("mae"),
-                           test_enrich=hm.get("enrich_ef10"),
-                           test_ef10_05=hm.get("enrich_ef10_05"),
-                           test_ef10_10=hm.get("enrich_ef10_10"),
-                           test_avg_spearman=hm.get("avg_spearman"),
-                           test_per_ab_spearman=hm.get("per_ab_spearman"),
-                           test_ef_per_cid_05=hm.get("enrich_per_cid_05"),
-                           test_ef_per_cid_10=hm.get("enrich_per_cid_10"))
-        history.append(rec)
-
-        def _f(x):
-            return "n/a" if x is None or x != x else f"{x:.3f}"
-        msg = (f"[train] ep {epoch:3d} loss {rec['loss']:.4f} "
-               f"trainRho {tr['spearman']:.3f}")
+        rec = {"epoch": epoch, "loss": tot / max(nb, 1)}
+        msg = f"[train] ep {epoch:3d} loss {rec['loss']:.4f}"
         if w_n > 0:                          # L2RW weight health (w0=frac-zero; ->1 = collapse)
             rec["w_mean"] = w_sum / w_n
             rec["w_frac_zero"] = wz_sum / w_n
             msg += f" [Lw mean={w_sum/w_n:.3f} w0={wz_sum/w_n:.2f}]"
-        if vm is not None:
-            msg += (f" | valRho {_f(vm.get('spearman'))} "
-                    f"valAvgRho {_f(vm.get('avg_spearman'))} valMAE {_f(vm.get('mae'))}"
-                    f" valEF@10[<-.5 {_f(vm.get('enrich_ef10_05'))}"
-                    f" <-1 {_f(vm.get('enrich_ef10_10'))}]")
-        if hm is not None:
-            msg += (f" || TESTrho {_f(hm.get('spearman'))} "
-                    f"TESTavgRho {_f(hm.get('avg_spearman'))}"
-                    f" TESTEF@10[<-.5 {_f(hm.get('enrich_ef10_05'))}"
-                    f" <-1 {_f(hm.get('enrich_ef10_10'))}]")
+        history.append(rec)
         print(msg, flush=True)
 
-        if wb is not None:                           # per-EPOCH metrics
-            wlog = {"epoch": epoch, "train/epoch_loss": rec["loss"],
-                    "train/spearman": tr["spearman"]}
-            for m_, pre in ((vm, "val"), (hm, "test")):
-                if m_ is None:
-                    continue
-                for k, kk in (("spearman", "spearman"), ("avg_spearman", "avg_spearman"),
-                              ("mae", "mae"), ("enrich_ef10_05", "ef10_lt05"),
-                              ("enrich_ef10_10", "ef10_lt10")):
-                    v = m_.get(k)
-                    if v is not None and v == v:
-                        wlog[f"{pre}/{kk}"] = v
-            wb.log(wlog)
+        if wb is not None:                           # per-EPOCH loss
+            wb.log({"epoch": epoch, "train/epoch_loss": rec["loss"]})
 
-        # Every epoch is a candidate -- the deployed one is picked afterwards, per member, from
-        # the homology-controlled OOF curves. The last epoch is always written so a run with
-        # save_epoch_ckpts off still leaves something to score.
-        if cfg.train.save_epoch_ckpts or epoch == cfg.train.epochs - 1:
-            torch.save({"model_state": model.state_dict(), "model_kwargs": model_kwargs,
-                        "epoch": epoch, "config": cfg_dict}, run_dir / f"ep{epoch}.pt")
+    # The run trains for train.epochs and ships its LAST epoch, so that is the only checkpoint
+    # written and the only one evaluated. To ship an earlier epoch, train for that many.
+    last = cfg.train.epochs - 1
+    torch.save({"model_state": model.state_dict(), "model_kwargs": model_kwargs,
+                "epoch": last, "config": cfg_dict}, run_dir / f"ep{last}.pt")
 
-    (run_dir / "history.json").write_text(json.dumps(history, indent=2))
-    print(f"[train] done: {cfg.train.epochs} epochs -> {run_dir}/ep*.pt. "
-          f"Per-epoch metrics are in history.json; no epoch was selected here.")
-
-    vlast = None
+    tr = foldx_metrics(model, eval_loader, device, dist_centers)
+    final = {"epoch": last, "train_spearman": tr["spearman"], "train_mae": tr["mae"]}
+    print(f"\n[train] ep {last} (shipped): trainRho {tr['spearman']:.3f}")
+    vlast = hlast = None
     if use_dms_val:
-        print("\n=== last epoch on DMS (ddG) ===")
         vlast = evaluate(model, meta_cids, by_cid, device, dist_centers)
         print_metrics("val(meta)" if test_cids else "val", vlast)
+        final.update(val_spearman=vlast.get("spearman"), val_mae=vlast.get("mae"),
+                     val_ef10_05=vlast.get("enrich_ef10_05"),
+                     val_ef10_10=vlast.get("enrich_ef10_10"),
+                     val_avg_spearman=vlast.get("avg_spearman"),
+                     val_per_ab_spearman=vlast.get("per_ab_spearman"))
         if test_cids:
             hlast = evaluate(model, test_cids, by_cid, device, dist_centers)
             print(f"[HELDOUT-test] complexes: {test_cids}")
             print_metrics("HELDOUT-test", hlast)
+            final.update(test_spearman=hlast.get("spearman"), test_mae=hlast.get("mae"),
+                         test_ef10_05=hlast.get("enrich_ef10_05"),
+                         test_ef10_10=hlast.get("enrich_ef10_10"),
+                         test_avg_spearman=hlast.get("avg_spearman"),
+                         test_per_ab_spearman=hlast.get("per_ab_spearman"),
+                         test_ef_per_cid_05=hlast.get("enrich_per_cid_05"),
+                         test_ef_per_cid_10=hlast.get("enrich_per_cid_10"))
+    history[-1].update(final)
+    (run_dir / "history.json").write_text(json.dumps(history, indent=2))
+    print(f"[train] done: {cfg.train.epochs} epochs -> {run_dir}/ep{last}.pt")
 
     if wb is not None:
-        summ = {"last/epoch": cfg.train.epochs - 1}
-        if vlast is not None:
+        summ = {"last/epoch": last, "last/train_spearman": tr["spearman"]}
+        for m_, pre in ((vlast, "val"), (hlast, "test")):
+            if m_ is None:
+                continue
             for k in ("spearman", "avg_spearman", "mae"):
-                v = vlast.get(k)
+                v = m_.get(k)
                 if v is not None and v == v:
-                    summ[f"last/val_{k}"] = v
+                    summ[f"last/{pre}_{k}"] = v
         wb.summary.update(summ)
     return 0
 

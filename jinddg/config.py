@@ -51,7 +51,7 @@ GRAPH_NS = os.environ.get("MLGRAPH_NS", "")
 if GRAPH_NS not in ("", "_ctx6"):
     raise ValueError(f"MLGRAPH_NS must be '' or '_ctx6', got {GRAPH_NS!r}")
 import math as _math
-from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass  # noqa: E402
+from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass
 
 
 # ============================================================================
@@ -372,7 +372,6 @@ class TrainCfg:
     lr: float
     weight_decay: float
     batch_size: int
-    save_epoch_ckpts: bool
     num_workers: int
     seed: int
     init_ckpt: str

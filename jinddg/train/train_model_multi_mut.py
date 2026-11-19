@@ -115,10 +115,6 @@ def main() -> None:
                          "and the composed read-out carries that bias times n_mut -- silently. "
                          "Never give this a hardcoded default.")
     ap.add_argument("--n-bins", type=int, default=15)
-    ap.add_argument("--val-every", type=int, default=1)
-    ap.add_argument("--save-epoch-ckpts", action="store_true",
-                    help="write ep{e}.pt every epoch, which is what the fixed-epoch selection "
-                         "reads. Without it only the last epoch is kept.")
     ap.add_argument("--seed", type=int, default=2022)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
@@ -256,22 +252,21 @@ def main() -> None:
                 opt.step(); opt.zero_grad()
         dt = time.time() - t0
         rec = {"epoch": ep, "loss": sum_l / max(nb, 1)}
-        line = f"[ep {ep:03d}] loss {rec['loss']:.4f} ({dt:.0f}s)"
-        if ep % a.val_every == 0 or ep == a.epochs - 1:
-            res = evaluate(model, dev, only_cids=test_cids, verbose=False, multi=True)
-            rec.update(res)
-            line += (f" | held-out double ρ {res['double_avg']:.4f} (add {res['double_add_avg']:.4f}) "
-                     f"multi ρ {res['multi_avg']:.4f} (add {res['multi_add_avg']:.4f})")
-        # Every epoch is a candidate; the deployed one is picked across folds afterwards. The last
-        # epoch is always written so a run without --save-epoch-ckpts still leaves something.
-        if a.save_epoch_ckpts or ep == a.epochs - 1:
-            torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
-                        "fold": a.fold, "epoch": ep}, run_dir / f"ep{ep}.pt")
-        print(line, flush=True)
+        print(f"[ep {ep:03d}] loss {rec['loss']:.4f} ({dt:.0f}s)", flush=True)
         history.append(rec); (run_dir / "history.json").write_text(json.dumps(history, indent=1))
 
-    print(f"[pfepi] done: {a.epochs} epochs -> {run_dir}/ep*.pt. Per-epoch metrics are in "
-          f"history.json; no epoch was selected here.", flush=True)
+    # The run trains for --epochs and ships its LAST epoch, so that is the only checkpoint written
+    # and the only one evaluated. To ship an earlier epoch, train for that many.
+    last = a.epochs - 1
+    torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
+                "fold": a.fold, "epoch": last}, run_dir / f"ep{last}.pt")
+    res = evaluate(model, dev, only_cids=test_cids, verbose=False, multi=True)
+    history[-1].update(res)
+    (run_dir / "history.json").write_text(json.dumps(history, indent=1))
+    print(f"[ep {last:03d}] (shipped) held-out double ρ {res['double_avg']:.4f} "
+          f"(add {res['double_add_avg']:.4f}) multi ρ {res['multi_avg']:.4f} "
+          f"(add {res['multi_add_avg']:.4f})", flush=True)
+    print(f"[pfepi] done: {a.epochs} epochs -> {run_dir}/ep{last}.pt", flush=True)
 
 
 if __name__ == "__main__":

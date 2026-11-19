@@ -6,9 +6,9 @@ The head predicts a ΔΔG DISTRIBUTION, so every cell is reduced two ways and bo
     pooled and as the AVERAGE over per-antibody Spearmans (the headline bulk metric);
   * the stabilizing partial expectation E[ΔΔG < T] -> per-antibody enrichment EF@ratio%.
 
-Used standalone and inside `-m jinddg.train.train_model_single_mut`, which calls evaluate() every
-epoch for the per-epoch history. Nothing here selects a checkpoint: the trainer runs a fixed
-schedule and the deployed epoch is chosen afterwards from the OOF curves.
+Used standalone and inside `-m jinddg.train.train_model_single_mut`, which calls evaluate() on its
+final epoch. Nothing here selects a checkpoint: the trainer runs a fixed schedule and ships that
+epoch.
 
   srun -p gpu --gres=gpu:1 -c 4 --mem=16G \
     pixi run python -m jinddg.evaluation.eval_dms --ckpt runs/<run>/ep5.pt --split test
@@ -80,9 +80,8 @@ def evaluate(model, cids, by_cid, device, dist_centers,
     m = _cont_metrics(true, pred)
     # AVG per-antibody Spearman: the headline bulk metric -- the mean over antibodies of
     # spearman(pred ΔΔG, measured ΔΔG). The INDIVIDUAL values are kept too, not just their mean:
-    # pooling folds into a homology-controlled OOF number and running the paired per-antibody Wilcoxon both
-    # need them, and having them in the per-epoch history means an OOF epoch curve costs no extra
-    # forward pass and no per-epoch checkpoint.
+    # pooling folds into a homology-controlled OOF number and running the paired per-antibody
+    # Wilcoxon both need them, and history.json keeps them for a post-hoc read of the run.
     from scipy.stats import spearmanr as _spr
     _per: dict[str, float] = {}
     for _ab, v in per_ab.items():
