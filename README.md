@@ -124,9 +124,6 @@ PDB on its own, which is why it works from a plain release checkout.
 | training | FoldX saturation ΔΔG, L2RW-reweighted against DMS | DMS variants with \|M\| ≥ 2 |
 | ensemble | mean of 4 members × 5 folds | the `d128L4` member alone, end to end |
 
-Bins (`ddg15`) grow geometrically outward from a hard ΔΔG = 0 edge — ×1.6 over three stabilizing
-bins, ×1.2 over twelve destabilizing ones, from 0.10 kcal/mol each side — so the output
-discretisation is not fitted to the data the model is scored on.
 
 # Disclaimer
 
