@@ -46,8 +46,7 @@ def _ext(env: str, name: str) -> Path:
 # = target nodes plus a 6 A context shell (y=IGNORE, mask=0, so context feeds message passing but
 # never the loss); "" = the retired original graphs. Every graph cache below is suffixed with it;
 # if_logits/mpnn_struct are not, being keyed by (chain, label_seq) over the full structure, so one
-# copy serves both generations. Inference does not read these caches -- score.py featurises a PDB
-# itself -- so this only affects training and eval_dms.
+# copy serves both generations.
 GRAPH_NS = os.environ.get("MLGRAPH_NS", "_ctx6")
 
 if GRAPH_NS not in ("", "_ctx6"):
@@ -403,8 +402,6 @@ class Config:
     train: TrainCfg = field(default_factory=TrainCfg)
     wandb: WandbCfg = field(default_factory=WandbCfg)
 
-# Only fields with a real choice. data.bin_scheme is not here: one scheme exists, and dist_bins
-# already raises on a name model.yaml does not define.
 _ENUMS = {
     "data.label_source": {"foldx", "foldx+gp"},
     "train.meta_weight_unit": {"complex", "entry"},
@@ -418,10 +415,8 @@ def _build_section(cls, d: dict, where: str):
     """Construct one config section, requiring the YAML to supply every field that has no default.
 
     configs/<section>.yaml is the single place a tunable value lives, so a missing key is a real
-    gap rather than something silently filled in from Python. The exception is a field with a
-    dataclass default, which is one the YAML deliberately does not expose because there is nothing
-    to choose -- data.bin_scheme is the only one. An unknown key is an error either way; that is
-    what catches a setting left behind by a deleted arm."""
+    gap rather than something silently filled in from Python. An unknown key is equally an error --
+    that is what catches a setting left behind by a deleted arm."""
     valid = {f.name for f in fields(cls)}
     bad = sorted(set(d) - valid)
     if bad:
