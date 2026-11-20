@@ -10,9 +10,8 @@ from pathlib import Path
 # Repo root, external roots, and the graph-cache namespace.
 # ============================================================================
 
-# REPOSITORY ROOT, one level above this file: config.py lives in jinddg/, but HERE anchors
-# runs/, cache/ and configs/ at the repository root. `.parent` alone would point every one of
-# them at jinddg/.
+# REPOSITORY ROOT: config.py lives in jinddg/, so HERE is one level up -- `.parent` alone would
+# anchor runs/, cache/ and configs/ inside jinddg/ instead.
 HERE = Path(__file__).resolve().parent.parent
 
 CONFIG_DIR = HERE / "configs"        # the YAML config + data tables
@@ -42,11 +41,10 @@ def _ext(env: str, name: str) -> Path:
     everything else."""
     return Path(os.environ.get(env) or _LOCAL.get(name) or (HERE / name))
 
-# GRAPH namespace (MLGRAPH_NS). "_ctx6" (the default, and what the released model was trained on)
-# = target nodes plus a 6 A context shell (y=IGNORE, mask=0, so context feeds message passing but
-# never the loss); "" = the retired original graphs. Every graph cache below is suffixed with it;
-# if_logits/mpnn_struct are not, being keyed by (chain, label_seq) over the full structure, so one
-# copy serves both generations.
+# GRAPH namespace (MLGRAPH_NS), suffixed onto every graph cache below. "_ctx6" (the default, and
+# what the released model was trained on) = target nodes plus a 6 A context shell (y=IGNORE,
+# mask=0: context feeds message passing, never the loss); "" = the retired original graphs.
+# if_logits/mpnn_struct carry no suffix, being keyed by (chain, label_seq) over the structure.
 GRAPH_NS = os.environ.get("MLGRAPH_NS", "_ctx6")
 
 if GRAPH_NS not in ("", "_ctx6"):
@@ -105,11 +103,10 @@ EXTRA_CIF = EXTRA_DIR / "cif"
 # head and the ProteinMPNN pass; graph-order-agnostic, so one copy serves train and DMS-eval.
 MPNN_STRUCT_CACHE = CACHE_DIR / "mpnn_struct"
 
-# Pretrained soluble ProteinMPNN (k_neighbors=48, 0.20 train backbone noise). It produces the
-# IF-logit node feature the default model depends on, and it is NOT part of this package -- it is a
-# third-party repo + weights. The default location is the clone used on this machine; a deployed
-# user points JINDDG_MPNN_REPO at their own clone instead. dataset.compute_if_logits loads it and
-# raises with these paths named when it is absent.
+# Pretrained soluble ProteinMPNN (k_neighbors=48, 0.20 train backbone noise) produces the IF-logit
+# node feature the default model depends on. It is third-party, not part of this package: the
+# default below is this machine's clone, and a deployed user points JINDDG_MPNN_REPO at their own.
+# dataset.compute_if_logits loads it and raises with these paths named when it is absent.
 def _find_mpnn_repo() -> "Path":
     """JINDDG_MPNN_REPO, else the first candidate that exists, else the README's location.
 
@@ -137,10 +134,9 @@ IF_LOGITS_CACHE = CACHE_DIR / "if_logits"
 def if_logits_path(cid: str) -> "Path":
     return IF_LOGITS_CACHE / f"{cid}.pt"
 
-# general_protein: 41k FoldX-saturation general protein-protein dimers (same interface binding-ΔΔG
-# format as SAbDab FoldX). Inputs (graph_residue/<cid>.pt skeletons, complexes/<cid>.{pdb,json}
-# residue_map, ddg_saturation.tsv) are already in cache/general_protein. Build into DEDICATED gp
-# caches so the SAbDab caches stay untouched; trained as a UNION via data.label_source=foldx+gp.
+# general_protein: 41k FoldX-saturation protein-protein dimers in the same interface binding-ΔΔG
+# format as SAbDab FoldX, with their own inputs and DEDICATED caches so the SAbDab ones stay
+# untouched. Trained as a UNION via data.label_source=foldx+gp.
 GENERAL_PROTEIN_DIR = CACHE_DIR / "general_protein"
 
 GP_GRAPH_DIR = GENERAL_PROTEIN_DIR / "graph_residue"   # input interface skeletons (exist)
@@ -188,9 +184,8 @@ THREE_TO_ONE = {
     "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
 }
 
-# Data tables live INSIDE the config file of the domain they belong to, so there is one file per
-# domain and no extra ones. Loaded once at import; consumers read C.DIST_BIN_SCHEMES / C.DMS_PDB.
-# load_config() pops these keys before validating, since they are tables rather than fields.
+# Data tables live inside their own domain's config file. Loaded once at import (consumers read
+# C.DIST_BIN_SCHEMES / C.DMS_PDB); load_config() pops them before validating, being tables.
 TABLE_KEYS = {"model": ("bins",), "data": ("dms",), "train": ("released_epochs",)}
 
 
@@ -242,9 +237,8 @@ def dist_bins(scheme: str, n_classes: int):
         f"bin_scheme={scheme} has {len(s['edges'])-1} bins but n_classes={n_classes}"
     return list(s["edges"]), list(s["centers"])
 
-# Upper bound (INCLUSIVE) on mutations per variant for multi-mutation training AND evaluation.
-# One constant instead of the six scattered CLI defaults that previously disagreed -- the published
-# artifacts were tagged `_nmut2to10` while the manuscript text said "2 <= n_mut <= 9".
+# Upper bound (INCLUSIVE) on mutations per variant, for multi-mutation training AND evaluation.
+# One constant instead of the six scattered CLI defaults that previously disagreed.
 MULTI_MAX_NMUT = 9
 
 
@@ -330,8 +324,7 @@ def ensure_extra_dirs() -> None:
 
 # ============================================================================
 # OUTPUTS
-# Where training runs write. The figure/benchmark path helpers that used to live here drove the
-# analysis tree, which is not part of this package.
+# Where training runs write.
 # ============================================================================
 
 RUNS_DIR = HERE / "runs"
@@ -383,9 +376,8 @@ class TrainCfg:
     cv_folds: int
     cv_fold: int
     homology_control: bool
-    # Cosine schedule length; 0 = train.epochs. The released weights come from a 30-epoch
-    # schedule stopped early, so reproducing one needs the schedule it was trained under, not
-    # the number of epochs actually run.
+    # Cosine schedule length; 0 = train.epochs. The released weights come from a 30-epoch schedule
+    # stopped early, so reproducing one needs that schedule, not the number of epochs run.
     lr_t_max: int = 0
 
 @dataclass

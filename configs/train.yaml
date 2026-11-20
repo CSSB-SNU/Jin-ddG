@@ -1,18 +1,14 @@
-# train.yaml -- Optimisation, the L2RW meta-reweighter and CV.
-#
-# Values are the ones the SHIPPED model was trained with (read out of its own
-# config.json), NOT a template. config.py declares the field names and types; this
-# file is the only place their values live. Override per run with --set train.<field>=<value>.
-#
-# The loss is always distribution-CE over the ddg15 bins in model.yaml, and the example
-# reweighter is always L2RW with DMS as the clean meta-validation target. Neither is a knob.
+# train.yaml -- optimisation, the L2RW meta-reweighter and CV.
+# Values are the SHIPPED model's own (read out of its config.json), not a template; config.py
+# declares the field names and types. Override per run with --set train.<field>=<value>.
+# The loss is always distribution-CE over the ddg15 bins in model.yaml and the example reweighter
+# is always L2RW with DMS as the clean meta-validation target. Neither is a knob.
 
 # how long a run trains. Which epoch of it ships is `released_epochs` below.
 epochs: 30
 
-# cosine schedule length; 0 = epochs. Set it when stopping a run early, so the learning rate
-# follows the schedule the released weights were trained under: 10 for the pretrain, 30 for the
-# fine-tune. Leaving it at 0 while shortening `epochs` trains at a different LR at every step.
+# cosine schedule length; 0 = epochs. Set it when stopping a run early (10 for the pretrain, 30 for
+# the fine-tune) so the LR follows the schedule the released weights were trained under.
 lr_t_max: 0
 
 lr: 0.0003
@@ -21,21 +17,19 @@ weight_decay: 0.0001
 
 batch_size: 32
 
-# Training runs for exactly `epochs` epochs and ships that last one. No in-run selection, no early
-# stopping, one checkpoint per run. Shipping an earlier epoch means training for that many.
-
 
 # --- Which epoch each RELEASED checkpoint is taken at ------------------------------------------
-# A run ships its last epoch, so reproducing one means train.epochs = <number below> + 1, with
-# lr_t_max set to the schedule that run was trained under (pretrain 10, fine-tune 30).
+# A run ships its LAST epoch -- no in-run selection, no early stopping, one checkpoint per run --
+# so reproducing one means train.epochs = <number below> + 1, with lr_t_max set to the schedule
+# that run was trained under (pretrain 10, fine-tune 30).
 #
 #   pretrain -- the stage-1 (foldx+gp, use_metalearn=false) epoch that stage 2 warm-starts from.
 #   finetune -- the stage-2 epoch that is deployed. THIS IS THE SHIPPED CHECKPOINT.
 #
-# BOTH DIFFER BY MODEL SIZE and are not interchangeable: the small default member warm-starts one
-# epoch later and trains four epochs longer than the three deeper ones, which ship out of their
-# first fine-tune epoch. ckpt/MANIFEST.json records the finetune epoch per file;
-# `score.py --verify_weights` checks that the two still agree.
+# Both differ by model size: the small default member warm-starts one epoch later and trains four
+# epochs longer than the three deeper ones, which ship out of their first fine-tune epoch.
+# ckpt/MANIFEST.json records the finetune epoch per file; `score.py --verify_weights` checks that
+# the two still agree.
 released_epochs:
   single_mut:
     d128L4:  {pretrain: 1, finetune: 5}
@@ -50,16 +44,13 @@ num_workers: 4
 
 seed: 0
 
-# Warm-start checkpoint; "" = train from scratch. Left EMPTY on purpose: the path is
-# machine-specific, and every launcher passes it with --set train.init_ckpt=<path>.
-# The shipped recipe warm-starts the fine-tune from the foldx+gp pretrain.
+# Warm-start checkpoint; "" = train from scratch. EMPTY on purpose: the path is machine-specific
+# and every launcher passes it with --set train.init_ckpt=<path>.
 init_ckpt: ""
 
-# True -> load init_ckpt by NAME (strict=False) and SKIP the
-# model_kwargs-equality check, so a SUPER-SET architecture (e.g.
-# an extra node-feature projection) can warm-start its shared EGNN
+# True -> load init_ckpt by NAME (strict=False) and SKIP the model_kwargs-equality check, so a
+# SUPER-SET architecture (e.g. an extra node-feature projection) can warm-start its shared EGNN
 # from a pretrain that lacks it (new params keep their init).
-# For adding a feature axis.
 init_ckpt_partial: false
 
 # --- meta-learning example reweighting (Ren et al. 2018, L2RW): reweight the FoldX training
@@ -73,10 +64,9 @@ meta_lr: 0.001
 # 0 = full DMS set every step; >0 = sample K complexes
 meta_val_batch: 0
 
-# reweight granularity {"complex","entry"}; the shipped recipe is "entry" (per-mutation: one
-# weight per (residue,target-AA) cell). "entry" avoids the Ren2018 all-zero collapse that the
+# reweight granularity, complex | entry. The shipped recipe is "entry" (one weight per
+# (residue,target-AA) cell), which avoids the Ren2018 all-zero collapse that the
 # few-units-per-batch "complex" granularity risks.
-# allowed: complex | entry
 meta_weight_unit: entry
 
 # --- antigen-cluster grouped K-fold CV (held-out test by antigen 40% seq-id) ---
@@ -88,16 +78,11 @@ cv_fold: 0
 
 
 # --- HOMOLOGY-CONTROLLED FoldX DISTILLATION SET ----------------------------------------
-# true (the shipped default): restrict the FoldX training universe to complexes
-# below 40% sequence identity to every antigen held out by fold `cv_fold`.
-# SAbDab is judged on its antigen chain(s), general-protein dimers on the MAX
-# over both chains. Lists come from cache/leakfree_pretrain/fold{cv_fold}.json
-# (jinddg.data.build_leakfree_pretrain_sets).
-#
-# Applies to BOTH stages: the pretrain and the L2RW fine-tune draw from the same
-# SAbDab pool, which contains the held-out antibody's own complex under FoldX
-# pseudo-labels, so cleaning only the pretrain leaves the same hole.
-#
-# Requires cv_folds>0. Raises if the exclusion file is missing or was built
-# against a different DMS roster.
+# true (the shipped default): keep only the complexes below 40% sequence identity to every antigen
+# held out by fold `cv_fold` -- SAbDab judged on its antigen chain(s), general-protein dimers on
+# the MAX over both chains; lists from cache/leakfree_pretrain/fold{cv_fold}.json
+# (jinddg.data.build_leakfree_pretrain_sets). Applies to BOTH stages, because the fine-tune draws
+# from the same SAbDab pool and that pool contains the held-out antibody's own complex under FoldX
+# pseudo-labels, so cleaning only the pretrain leaves the same hole. Requires cv_folds>0; raises
+# if the exclusion file is missing or was built against a different DMS roster.
 homology_control: true

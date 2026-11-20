@@ -1,8 +1,7 @@
-# When a complex has no cached ProteinMPNN IF logits, run ProteinMPNN at load time and write
-# the cache (dataset.compute_if_logits), instead of failing. OFF here because on the machine the
-# model was trained on a missing cache means something is wrong and should be loud; a deployed
-# user who has structures but no precomputed features turns it on. Needs a ProteinMPNN clone --
-# see config.MPNN_REPO.
+# When a complex has no cached ProteinMPNN IF logits, run ProteinMPNN at load time and write the
+# cache (dataset.compute_if_logits) instead of failing. OFF here: on the training machine a missing
+# cache means something is wrong and should be loud. A deployed user with structures but no
+# precomputed features turns it on (needs a ProteinMPNN clone -- see config.MPNN_REPO).
 if_autobuild: false
 
 # which continuous-ΔΔG cache supplies the TRAIN labels.

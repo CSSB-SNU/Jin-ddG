@@ -79,9 +79,8 @@ def evaluate(model, cids, by_cid, device, dist_centers,
 
     m = _cont_metrics(true, pred)
     # AVG per-antibody Spearman: the headline bulk metric -- the mean over antibodies of
-    # spearman(pred ΔΔG, measured ΔΔG). The INDIVIDUAL values are kept too, not just their mean:
-    # pooling folds into a homology-controlled OOF number and running the paired per-antibody
-    # Wilcoxon both need them, and history.json keeps them for a post-hoc read of the run.
+    # spearman(pred ΔΔG, measured ΔΔG). The INDIVIDUAL values are kept too: pooling folds into an
+    # OOF number and the paired Wilcoxon both need them, and history.json keeps them for later.
     from scipy.stats import spearmanr as _spr
     _per: dict[str, float] = {}
     for _ab, v in per_ab.items():
@@ -97,10 +96,9 @@ def evaluate(model, cids, by_cid, device, dist_centers,
     # P[ΔΔG<T] for THAT threshold, take the top ratio%, enrichment over its base rate.
     def _ef_at(T: float) -> dict:
         lt = centers < T
-        # The score is QUANTISED: no bin centre below T means it is 0 for every cell, argsort
-        # returns the input order and the EF is a meaningless constant. Under ddg15 (lowest centre
-        # -0.39) that is true of any T <= -0.39. Report nothing rather than a number that
-        # looks like a measurement.
+        # The score is QUANTISED: with no bin centre below T it is 0 for every cell, argsort
+        # returns the input order and the EF is a meaningless constant (ddg15: any T <= -0.39).
+        # Report nothing rather than a number that looks like a measurement.
         if not lt.any():
             return {}
         efs: dict = {}
@@ -170,9 +168,8 @@ def main() -> int:
     # The head is reduced to an expected ΔΔG with the SCHEME'S OWN bin centers -- the bins are
     # non-uniform, so a uniform grid would bias every score.
     _, dist_centers = C.dist_bins(cfg.data.bin_scheme, cfg.model.n_classes)
-    # val and test are the SAME set (splits.py assigns every DMS complex to both -- there is no
-    # holdout; the homology-controlled split is the antigen-cluster CV, not this one), so "both" reports the
-    # identical numbers twice.
+    # val and test are the SAME set (splits.py assigns every DMS complex to both; the
+    # homology-controlled split is the antigen-cluster CV, not this one), so "both" repeats itself.
     split_sel = a.split or "both"
 
     split = json.loads(C.SPLIT_JSON.read_text())

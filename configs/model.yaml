@@ -1,9 +1,7 @@
-# model.yaml -- Architecture. These round-trip into every checkpoint's model_kwargs, so changing one
-# means existing checkpoints no longer rebuild.
-#
-# Values are the ones the SHIPPED model was trained with (read out of its own
-# config.json), NOT a template. config.py declares the field names and types; this
-# file is the only place their values live. Override per run with --set model.<field>=<value>.
+# model.yaml -- architecture. These round-trip into every checkpoint's model_kwargs, so changing
+# one means existing checkpoints no longer rebuild.
+# Values are the SHIPPED model's own (read out of its config.json), not a template; config.py
+# declares the field names and types. Override per run with --set model.<field>=<value>.
 
 # d128L4, the default member. The three larger members differ only in these two.
 dim: 128
@@ -22,10 +20,10 @@ n_targets: 20
 # bin count of the DMS head; must equal the bin count of the ddg15 scheme below
 n_classes: 15
 
-# --- ProteinMPNN inverse-folding per-residue log-probs as an additive node feature (EGNN.if_proj),
-#     attached per node (-m jinddg.data.build_if_logits -> cache/if_logits; dataset.attach_if). The
-#     [N,20] structure-conditioned log P(aa|structure) is projected and added to the node init,
-#     then the shared LayerNorm normalises it with the rest of the node init (no separate scaling). ---
+# --- ProteinMPNN inverse-folding log-probs as an additive node feature (EGNN.if_proj), built by
+#     -m jinddg.data.build_if_logits -> cache/if_logits and attached by dataset.attach_if. The
+#     [N,20] log P(aa|structure) is projected and added to the node init, which the shared
+#     LayerNorm then normalises with everything else (no separate scaling). ---
 # True -> add IF-logit node feature (EGNN.if_proj)
 use_if: true
 

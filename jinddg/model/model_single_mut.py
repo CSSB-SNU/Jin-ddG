@@ -54,20 +54,17 @@ class EGNNLayer(nn.Module):
             [h[row], h[col], dist2 * self.dist_scale, edge_attr], dim=-1)
         m = self.edge_mlp(edge_in)                        # [E,dim] messages
 
-        # aggregate messages onto destination nodes (sum).
-        # NOTE: out-of-place index_add (no trailing underscore) -- numerically
-        # IDENTICAL to the in-place scatter-add, but keeps the double-backward graph
-        # clean for the meta-learning reweighter (Ren et al. 2018, create_graph=True).
-        # Do NOT revert to index_add_ (in-place can break second-order autograd).
+        # Sum messages onto destination nodes with OUT-OF-PLACE index_add (no trailing
+        # underscore): numerically identical to the in-place scatter-add, but keeps the
+        # double-backward graph clean for L2RW (create_graph=True). Never revert to index_add_.
         agg = torch.zeros_like(h).index_add(0, col, m)
         h = h + self.node_mlp(torch.cat([h, agg], dim=-1))
 
         if self.update_coords:
             w = self.coord_mlp(m)                         # [E,1]
-            # normalise relative vector so far-apart CA pairs don't dominate.
-            # NOTE: sqrt(dist2+1), NOT sqrt(dist2)+1 -- the latter has an INFINITE
-            # gradient at dist2=0 (coincident nodes) and produces NaN grads. Adding
-            # the 1 INSIDE the sqrt keeps the argument >=1 so the backward is bounded.
+            # Normalise the relative vector so far-apart CA pairs don't dominate. NOTE:
+            # sqrt(dist2+1), NOT sqrt(dist2)+1 -- the latter has an INFINITE gradient at dist2=0
+            # (coincident nodes) and produces NaN grads; the 1 INSIDE the sqrt bounds the backward.
             trans = (rel / (dist2 + 1.0).sqrt()) * w      # [E,3]
             # out-of-place scatter-add (see note above) for clean double-backward
             x_agg = torch.zeros_like(x).index_add(0, col, trans)

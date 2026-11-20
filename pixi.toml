@@ -5,9 +5,8 @@ description = "Jin-ddG: per-residue antibody-antigen ΔΔG distributions, traine
 channels = ["conda-forge"]
 platforms = ["linux-64"]
 
-# Force CUDA-enabled builds even though `pixi install` runs on the (GPU-less)
-# login node -- compute nodes (h100) have the GPUs. Without this the solver on a
-# CPU-only node would pick CPU pytorch.
+# Force CUDA-enabled builds even though `pixi install` runs on the GPU-less login node (the
+# compute nodes have the GPUs); without it the solver would pick CPU pytorch.
 [system-requirements]
 cuda = "12.0"
 
@@ -17,26 +16,23 @@ pytorch-gpu = "*"        # conda-forge metapackage -> cuda-enabled pytorch
 numpy = "*"
 scipy = "*"              # ndimage/fft for the distogram composition, stats for the metrics
 pyyaml = "*"             # YAML run configs
-# team-gm Pairformer import-time deps (pure-python). Heavy/fragile ones (lightning,
-# cuequivariance_torch) are NOT installed -- imported at module top level and never called under
-# implementation=PYTORCH, so jinddg/model/_teamgm_import.py stubs them. triton is NOT stubbed:
-# team_gm.modules.kernels imports it for real, and it ships with the CUDA pytorch build anyway.
+# team-gm Pairformer import-time deps (pure-python). The heavy ones (lightning,
+# cuequivariance_torch) are never called under implementation=PYTORCH, so _teamgm_import.py stubs
+# them; triton is NOT stubbed, being imported for real and shipped with the CUDA pytorch build.
 einops = "*"             # team-gm layers (rearrange)
 pydantic = "*"           # Pairformer.Config BaseModel
 jaxtyping = "*"          # team_gm.typecheck shape annotations
 beartype = "*"           # team_gm.typecheck runtime checker
 
-# NOT in the default environment, on purpose -- verified to have zero importers across the 29
-# shipped files. Install cost here is metadata-bound, so file count is the lever, not megabytes.
-#   wandb: the import is lazy and wrapped (a missing wandb prints "continuing without"), so
-#     tracking is opt-in -- `pixi add wandb`.
-#   tqdm, easydict, python-pptx: zero importers.
-# pandas / scikit-learn / matplotlib-base / gemmi / biopython moved to the `dev` feature below.
+# NOT in the default environment, on purpose -- zero importers across the 29 shipped files, and
+# install cost is metadata-bound, so file count is the lever, not megabytes.
+#   wandb: lazily imported and wrapped (a missing wandb prints "continuing without"), so tracking
+#     is opt-in -- `pixi add wandb`.  tqdm, easydict, python-pptx: zero importers.
+# pandas / scikit-learn / matplotlib-base / gemmi / biopython are in the `dev` feature below.
 
-# The analysis and cache-building trees are NOT part of the shipped package, but they live in the
-# development checkout and they do need these. Keeping them out of the default environment is what
-# makes a release install small; `pixi install -e dev` puts them back.
-#   pixi run -e dev python analysis/<script>.py
+# The analysis and cache-building trees are not shipped, but they live in the development checkout
+# and need these; keeping them out of the default environment is what makes a release install
+# small. `pixi install -e dev` puts them back:  pixi run -e dev python analysis/<script>.py
 [feature.dev.dependencies]
 pandas = "*"
 scikit-learn = "*"       # metrics in the older evaluation scripts
@@ -53,11 +49,8 @@ dev = ["dev"]
 # All of these must be launched THROUGH SLURM, e.g.:
 #   srun -p gpu --gres=gpu:1 -c 8 --mem=32G pixi run train --run-name v1
 #   srun -p gpu --gres=gpu:1 -c 4 --mem=16G pixi run evaldms --ckpt runs/v1_<ts>/ep29.pt
-# (bash run.slurm picks the partition for you.)
-#
-# There are no prepare/splits/dmsmap tasks: those pointed at a `data_prep` package that no longer
-# exists -- the cache builders live in jinddg/data/ and are NOT part of the shipped package
-# (run.slurm says the same). Run them by module path when you need them.
+# (bash run.slurm picks the partition for you.) There are no prepare/splits/dmsmap tasks: the cache
+# builders live in jinddg/data/, are not part of the shipped package, and run by module path.
 train    = "python -m jinddg.train.train_model_single_mut"
 trainepi = "python -m jinddg.train.train_model_multi_mut"
 evaldms  = "python -m jinddg.evaluation.eval_dms"

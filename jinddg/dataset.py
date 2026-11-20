@@ -50,10 +50,9 @@ def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False, path=None)
         if j < 0:
             miss_idx.append(i)
     if miss_idx:
-        # A handful of graph residues can be absent from the parsed structure (parser drops
-        # nonstandard residues / residues lacking N/CA/C). They cannot be featurised, so MASK
-        # their labels (excluded from loss/eval). A LARGE fraction instead signals a real
-        # chain/numbering mismatch -> fail loud.
+        # A few graph residues can be absent from the parsed structure (nonstandard, or lacking
+        # N/CA/C). They cannot be featurised, so MASK their labels (excluded from loss/eval); a
+        # LARGE fraction instead signals a real chain/numbering mismatch -> fail loud.
         frac = len(miss_idx) / max(n, 1)
         ex = [(d["node_chain"][i], int(d["node_label_seq"][i])) for i in miss_idx[:3]]
         if frac > 0.02:
@@ -79,11 +78,9 @@ def attach_mpnn(d: dict, cid: str, dms: bool, required: bool = False, path=None)
 # IF log-probs are the one node feature the shipped model cannot do without, and they come from a
 # pretrained ProteinMPNN, not from this repo. attach_if reads cache/if_logits/<cid>.pt; with
 # `data.if_autobuild=true` (or JINDDG_IF_AUTOBUILD=1) a missing entry is computed here and written
-# to that cache instead of raising. A fixed featuriser with no labels in it, so computing it at
-# load time is identical to precomputing it.
-#
-# OFF by default: it loads a ~1.7M-parameter network per process, and silently building would hide
-# a missing cache, which on this machine means something is wrong.
+# to that cache instead of raising -- a fixed, label-free featuriser, so computing it at load time
+# is identical to precomputing it. OFF by default: it loads a ~1.7M-parameter network per process,
+# and silently building would hide a missing cache.
 # --------------------------------------------------------------------------- #
 _MPNN_MODEL = None                      # lazily built, reused across every complex in a process
 IF_AUTOBUILD = os.environ.get("JINDDG_IF_AUTOBUILD", "") not in ("", "0", "false", "False")
@@ -266,10 +263,9 @@ class GraphDataset(Dataset):
                  with_mpnn: bool = False,
                  with_if: bool = False, if_unbound: bool = False,
                  cache_map: "dict | None" = None):
-        # cache_map (cid -> graph dir) overrides the single cache_dir, so a UNION of graph
-        # sources (SAbDab graphs_reg + general_protein graphs_reg, i.e. label_source=foldx+gp)
-        # can be loaded; cids are disjoint. Every cid here is a TRAIN graph, so its IF logits
-        # always come from the non-DMS cache.
+        # cache_map (cid -> graph dir) overrides cache_dir so a UNION of graph sources can be
+        # loaded (label_source=foldx+gp; the cids are disjoint). Every cid here is a TRAIN graph,
+        # so its IF logits always come from the non-DMS cache.
         if cache_map is not None:
             self.paths = [cache_map[c] / f"{c}.pt" for c in cids
                           if (cache_map[c] / f"{c}.pt").exists()]
@@ -306,9 +302,9 @@ def collate(items: list[dict]) -> dict:
     y_multi, mask_multi = [], []
     rmask, bind = [], []
     if_b, if_u = [], []
-    # ProteinMPNN encoder inputs stay PER-GRAPH lists (kNN is intra-structure; node_to_full
-    # indexes into each graph's OWN full structure, so no flat offsetting). The model loops
-    # graphs in this same order, so gathered features align with the flat node arrays.
+    # ProteinMPNN encoder inputs stay PER-GRAPH lists (kNN is intra-structure and node_to_full
+    # indexes each graph's OWN structure, so no flat offsetting). The model loops graphs in this
+    # same order, so gathered features align with the flat node arrays.
     m_X, m_ridx, m_cenc, m_mask, m_n2f = [], [], [], [], []
     off = 0
     for k, d in enumerate(items):

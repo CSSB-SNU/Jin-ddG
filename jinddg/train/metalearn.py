@@ -40,9 +40,9 @@ def reweight_step(model, b, eff_mask, val_batch, val_mask, loss_fn, opt, cfg,
     if c_f.numel() == 0:
         return None                               # nothing to weight this step
     # 2) choose weighting granularity, init per-unit weights eps=0
-    #    'entry'  -> one weight per masked (residue, target-AA) loss entry (vector [M]);
-    #               with thousands of weights the all-zero collapse is ~impossible.
-    #    'complex'-> one weight per antibody-antigen graph (per-complex mean loss [B]).
+    #    'entry'   -> one weight per masked (residue, target-AA) loss entry [M]; thousands of
+    #                 weights make the all-zero collapse ~impossible.
+    #    'complex' -> one weight per antibody-antigen graph (per-complex mean loss [B]).
     if cfg.train.meta_weight_unit == "entry":
         base = c_f                                # [M] per-entry losses
     else:

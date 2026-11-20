@@ -82,9 +82,8 @@ def read_pdb(pdb: Path) -> "OrderedDict":
         if ln[16] not in (" ", "A"):
             continue
         # Residues are keyed by (chain, resSeq) with no insertion code, so H100 and H100A would
-        # merge into one node carrying the first residue's identity and both their atoms. Kabat and
-        # Chothia numbering put insertion codes in exactly the loop we care about most, CDR-H3, so
-        # refuse the file rather than score a residue that does not exist.
+        # merge into one node carrying the first residue's identity and both their atoms -- and
+        # Kabat/Chothia put insertion codes in CDR-H3. Refuse the file rather than score a fiction.
         if ln[26] != " ":
             site = f"{ln[21]}{ln[22:26].strip()}"
             raise SystemExit(
@@ -95,10 +94,9 @@ def read_pdb(pdb: Path) -> "OrderedDict":
         key = (ln[21], int(ln[22:26]))
         e = res.setdefault(key, {"aa": aa, "atoms": OrderedDict()})
         name = ln[12:16].strip()
-        # Drop hydrogens -- the training interface rule is heavy-atom. The element column decides
-        # when it is filled; when it is blank (older and MD-derived files) fall back to the name,
-        # where PDB v2 puts the H in second place: "1HB", "2HG1". Missing that pattern would let
-        # hydrogens into the 6 A contact test and the 4.5 A edge distances, moving every number.
+        # Drop hydrogens -- the training interface rule is heavy-atom. Use the element column when
+        # filled, else the name, where PDB v2 puts the H second ("1HB", "2HG1"). A hydrogen that
+        # slips through enters the 6 A contact test and the 4.5 A edges, moving every number.
         if (ln[76:78].strip() == "H" or name[:1] == "H"
                 or (name[:1].isdigit() and name[1:2] == "H")):
             continue
@@ -494,9 +492,8 @@ def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str, 
     z = mm.pair_reps(h, d, wt, b["side"], dev)
     rl, _sum_s = mm.residual_logits(s, z, wt, cb, arr)
     pr = torch.softmax(rl, -1).cpu().numpy() if rl.numel() else None
-    # The epsilon checkpoint carries no config block, so the bin scheme is the singles'. Same
-    # scheme by construction: the head is warm-started from the default member. A bin-count
-    # mismatch means it is not the matching generation, so stop rather than compose two grids.
+    # The epsilon checkpoint carries no config block, so the bin scheme is the singles' -- the same
+    # one by construction. A bin-count mismatch means a different generation: stop, never compose.
     if lg.shape[-1] != len(centers):
         raise SystemExit(f"epsilon head has {lg.shape[-1]} bins, singles have {len(centers)}")
     return pr, np.asarray(mm.res_centers, float)
@@ -554,9 +551,8 @@ def main() -> int:
         raise SystemExit(f"--ab_chains and --ag_chains overlap: {sorted(set(ab) & set(ag))}")
     variants_spec = [parse_variant(s) for s in a.multi_mut]
 
-    # Resolve the weights BEFORE featurising: a missing checkpoint is the common first-run failure
-    # and ProteinMPNN takes far longer than a glob, so there is no reason to make the user wait for
-    # it only to be told the weights are not there.
+    # Resolve the weights BEFORE featurising: a missing checkpoint is the common first-run failure,
+    # and ProteinMPNN takes far longer than a glob.
     ckpts = expand_weights(a.single_ddG_weights)
     # The read-out is the MEAN over the whole ensemble, so a partial unpack does not fail -- it
     # quietly averages whatever arrived and reports a different model's number.
@@ -627,8 +623,7 @@ def main() -> int:
         resolved.append(v)
 
     # A variant is composed from the DEFAULT MEMBER's singles, not from the ensemble that produced
-    # the table above -- the deployed multi read-out is that one member end to end. So a variant's
-    # additive_ddg does NOT equal the sum of its mutations' pred_ddg rows, by construction.
+    # the table above, so additive_ddg does NOT equal the sum of its mutations' pred_ddg rows.
     mck = expand_weights(a.multi_single_weights, "--multi_single_weights")
     comp_prob, comp_cen, _e = single_distograms(mck, b, a.device, quiet=True)
     print(f"[score] variant singles: {len(mck)} checkpoint(s) from "

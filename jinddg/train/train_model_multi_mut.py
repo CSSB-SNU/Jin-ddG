@@ -255,8 +255,7 @@ def main() -> None:
         print(f"[ep {ep:03d}] loss {rec['loss']:.4f} ({dt:.0f}s)", flush=True)
         history.append(rec); (run_dir / "history.json").write_text(json.dumps(history, indent=1))
 
-    # The run trains for --epochs and ships its LAST epoch, so that is the only checkpoint written
-    # and the only one evaluated. To ship an earlier epoch, train for that many.
+    # The run ships its LAST epoch: the only checkpoint written, and the only one evaluated.
     last = a.epochs - 1
     torch.save({"model_state": model.state_dict(), "model_kwargs": model.kwargs(),
                 "fold": a.fold, "epoch": last}, run_dir / f"ep{last}.pt")

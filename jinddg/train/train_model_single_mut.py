@@ -153,10 +153,9 @@ def main() -> int:
     sys.stdout = _Tee(sys.__stdout__, _logf)
     sys.stderr = _Tee(sys.__stderr__, _logf)
     cfg_dict = C.config_to_dict(cfg)
-    # Which GRAPH GENERATION this run was trained on (env MLGRAPH_NS; see config.py). It is not a
-    # config field -- it selects the cache directories at import time -- so record it explicitly:
-    # a checkpoint is only meaningful on the generation it saw, and the init_ckpt check below
-    # refuses to warm-start across generations.
+    # Which GRAPH GENERATION this run saw (env MLGRAPH_NS). Not a config field -- it picks the
+    # cache directories at import time -- so record it: a checkpoint is only meaningful on its own
+    # generation, and the init_ckpt check below refuses to warm-start across generations.
     cfg_dict["graph_ns"] = C.GRAPH_NS
     (run_dir / "config.json").write_text(json.dumps(cfg_dict, indent=2))
     print(f"[train] run dir: {run_dir}  | graph_ns={C.GRAPH_NS or '(base)'} | "
@@ -175,13 +174,11 @@ def main() -> int:
     n_sab_all = len(train_cids)
     hc_rec = None
     if cfg.train.homology_control:
-        # HOMOLOGY-CONTROLLED FoldX DISTILLATION SET. Keep only the complexes proven BELOW 40% antigen
-        # sequence identity to EVERY antigen fold cv_fold holds out. This applies to BOTH stages:
-        # the foldx+gp pretrain and the foldx-only L2RW fine-tune, because the fine-tune's own
-        # train set is the same SAbDab distillation pool and contains the held-out antibody's own
-        # complex. load_hc_fold() raises if the exclusion file is missing or was built against a
-        # different DMS roster -- a reflowed split would otherwise pair this fold's list with a
-        # different holdout.
+        # HOMOLOGY-CONTROLLED FoldX DISTILLATION SET: keep only the complexes proven BELOW 40%
+        # antigen sequence identity to EVERY antigen fold cv_fold holds out. Both stages need it,
+        # the fine-tune drawing from the same SAbDab pool as the pretrain -- a pool that contains
+        # the held-out antibody's own complex. load_hc_fold() raises on an exclusion file built
+        # against a different DMS roster, which would pair a stale list with this holdout.
         if cfg.train.cv_folds <= 0:
             raise ValueError("train.homology_control requires cv_folds>0 -- the held-out fold "
                              "whose homologs it must exclude only exists under "
@@ -189,9 +186,8 @@ def main() -> int:
         kf = cfg.train.cv_fold % cfg.train.cv_folds
         hc_rec = load_hc_fold(kf)
         sab_keep = set(hc_rec["sab_keep"])
-        # Every kept cid must exist in the universe we just read. A silent mismatch here (a
-        # stale exclusion file, a rebuilt split) would quietly shrink the train set and still
-        # exit 0, so it is an error rather than a set intersection.
+        # Every kept cid must exist in the universe just read: a stale exclusion file or a rebuilt
+        # split would otherwise shrink the train set and still exit 0, so this is an error.
         miss_s = sorted(sab_keep - set(train_cids))
         if miss_s:
             raise SystemExit(
@@ -211,9 +207,8 @@ def main() -> int:
     train_cache_dir = C.REG_GRAPH_CACHE       # continuous-ΔΔG SAbDab graphs
     cache_map = None                          # set for the foldx+gp union (else None)
     if label_source == "foldx+gp":
-        # UNION: SAbDab + general_protein FoldX pseudo-labels (dedicated caches). cids are
-        # disjoint; route each cid's graph to its own cache. Interleave so any prefix spans both
-        # sources (the loader shuffles anyway).
+        # UNION: SAbDab + general_protein FoldX pseudo-labels. cids are disjoint, so route each to
+        # its own dedicated cache; interleave so any prefix spans both sources.
         from itertools import zip_longest
         gp_cache = C.GP_REG_GRAPH_CACHE
         gp_cids = sorted(p.stem for p in gp_cache.glob("*.pt"))
@@ -268,10 +263,9 @@ def main() -> int:
     model = build_model(model_kwargs).to(device)
     # Fine-tune init: load weights from a prior checkpoint (the stage-1 pretrain).
     if cfg.train.init_ckpt:
-        # A warm start only transfers if the base saw the SAME graph generation: the context-shell
-        # graphs change every node's neighbourhood (and so its in-degree normalisation), so a
-        # base trained on the other generation is a silently worse init, not an error torch
-        # would catch. The generation is recorded next to the ckpt by the block above.
+        # A warm start only transfers if the base saw the SAME graph generation: the context shell
+        # changes every node's neighbourhood (and its in-degree normalisation), so the other
+        # generation is a silently worse init, not an error torch would catch.
         _ic = Path(cfg.train.init_ckpt).resolve().parent / "config.json"
         _base_ns = (json.loads(_ic.read_text()).get("graph_ns", "") if _ic.exists() else None)
         if _base_ns is not None and _base_ns != C.GRAPH_NS:
@@ -285,9 +279,8 @@ def main() -> int:
         ck = torch.load(cfg.train.init_ckpt, map_location=device, weights_only=False)
         prev_kw = ck.get("model_kwargs", {})
         if cfg.train.init_ckpt_partial:
-            # SUPER-SET architecture (e.g. an extra node-feature projection): the base ckpt lacks
-            # the new params, so load matching weights by NAME (new params keep their init) and
-            # skip the strict kwargs check.
+            # SUPER-SET architecture: the base ckpt lacks the new params, so match by NAME (they
+            # keep their init) and skip the strict kwargs check.
             miss, unexp = model.load_state_dict(ck["model_state"], strict=False)
             print(f"[train] partial-warmstart init from {cfg.train.init_ckpt} (strict=False; "
                   f"missing={len(miss)} unexpected={len(unexp)}; epoch {ck.get('epoch')})",
@@ -314,13 +307,12 @@ def main() -> int:
     if t_max != cfg.train.epochs:
         print(f"[train] cosine schedule over {t_max} epochs, stopping at {cfg.train.epochs}")
 
-    # The distogram head is scored on continuous ΔΔG, so the continuous DMS label file is the
-    # one to read.
+    # The distogram head is scored on continuous ΔΔG, so read the continuous DMS label file.
     by_cid = load_dms_labels(C.REG_DMS_LABELS_JSON) if C.REG_DMS_LABELS_JSON.exists() else {}
     use_dms_val = bool(val_cids and by_cid)
 
-    # --- antigen-cluster CV: the held-out TEST fold is pulled OUT of the meta-loop (homology-controlled
-    # generalization test). homology_control drops them from FoldX. ---
+    # --- antigen-cluster CV: the held-out TEST fold is pulled OUT of the meta-loop; it is the
+    # homology-controlled generalization test, and homology_control drops it from FoldX too. ---
     dms_antigen_cluster: dict[str, str] = {}
     if cfg.train.cv_folds > 0:
         if not C.DMS_ANTIGEN_CLUSTER_JSON.exists():
@@ -344,8 +336,7 @@ def main() -> int:
     test_cids = holdout_cids
 
     # --- L2RW example reweighting (Ren et al. 2018): build the DMS meta-validation supervision
-    # once. With meta_val_batch<=0 the full meta set is the (cached) val batch every step;
-    # otherwise K complexes are sampled per step. ---
+    # once. meta_val_batch<=0 reuses the full cached set every step, >0 samples K complexes. ---
     use_metalearn = bool(cfg.train.use_metalearn and use_dms_val)
     meta_val_items = None
     meta_val_full = None
@@ -449,8 +440,7 @@ def main() -> int:
         if wb is not None:                           # per-EPOCH loss
             wb.log({"epoch": epoch, "train/epoch_loss": rec["loss"]})
 
-    # The run trains for train.epochs and ships its LAST epoch, so that is the only checkpoint
-    # written and the only one evaluated. To ship an earlier epoch, train for that many.
+    # The run ships its LAST epoch: the only checkpoint written, and the only one evaluated.
     last = cfg.train.epochs - 1
     torch.save({"model_state": model.state_dict(), "model_kwargs": model_kwargs,
                 "epoch": last, "config": cfg_dict}, run_dir / f"ep{last}.pt")

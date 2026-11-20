@@ -160,9 +160,9 @@ class PairformerEpi(nn.Module):
             for _ in range(n_block)]) if single_to_pair else None
 
         self.aa_emb = nn.Embedding(C.N_AA, d_aa)              # WT + target AA (X=20 allowed), shared
-        # per-pair feature φ([z_ij, aa embeds]) -> d_head; SUM-pooled over a variant's gated pairs
-        # (sum, not mean -> pooled magnitude grows with #pairs, needed because the residual scales
-        # with n_mut), then res_head -> n_bins residual-distogram logits.
+        # per-pair feature φ([z_ij, aa embeds]) -> d_head, SUM-pooled over a variant's gated pairs
+        # (sum, not mean: the pooled magnitude must grow with #pairs, as the residual scales with
+        # n_mut), then res_head -> n_bins residual-distogram logits.
         self.pair_feat = nn.Sequential(
             nn.LayerNorm(d_pair + 4 * d_aa),
             nn.Linear(d_pair + 4 * d_aa, d_head), nn.SiLU(), nn.Dropout(p_drop),
@@ -172,9 +172,9 @@ class PairformerEpi(nn.Module):
         self.res_head = nn.Sequential(
             nn.Linear(d_head, d_head), nn.SiLU(),
             nn.Linear(d_head, self.n_bins))
-        # Scale DOWN (not zero) the last layer so the residual starts small (~additive) while gradient
-        # still flows to the Pairformer/gate/embeddings. EXACT zero would block all upstream gradient
-        # (this layer is the sole residual path -- no skip carries it), so never zero the weight.
+        # Scale DOWN (not zero) the last layer: the residual starts small (~additive) with gradient
+        # still flowing to the Pairformer/gate/embeddings. EXACT zero blocks all of it -- this
+        # layer is the sole residual path, no skip carries it -- so never zero the weight.
         nn.init.zeros_(self.res_head[-1].bias)
         if eps_init_scale != 1.0:
             self.res_head[-1].weight.data.mul_(eps_init_scale)
