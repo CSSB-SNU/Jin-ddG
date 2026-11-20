@@ -10,7 +10,7 @@ inverse-folding node feature, and the distogram head is decoded into a table of 
 The weights default to the shipped model in ckpt/ (the mean of 4 members x 5 folds). With
 --multi_mut the same run also scores whole variants: a variant's ΔΔG is the CONVOLUTION of its
 per-mutation distributions, not a sum of point estimates. Each row reports both read-outs of that
-distribution -- E[ΔΔG], and the stabilizing partial expectation E[ΔΔG < T].
+distribution -- E[ΔΔG], and the stabilizer tail mass P[ΔΔG < T].
 The variant table is a DIFFERENT model from the per-substitution table: the multi read-out is the
 default member alone, end to end. See --multi_single_weights.
 
@@ -60,7 +60,7 @@ MULTI_SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / C.DEFAULT_MEMBER / "fold*.pt"
 BB = ("N", "CA", "C", "O")
 DX = 0.05                         # composition grid (A of ddG); fine enough that the composed mean
                                   # equals the sum of component means to float precision
-DEFAULT_STAB_THRESH = -0.1        # T in the stabilizer read-out E[ddG < T]
+DEFAULT_STAB_THRESH = 0.0         # T in the stabilizer read-out P[ddG < T]
 
 
 # --------------------------------------------------------------------------- #
@@ -307,11 +307,10 @@ def mean_of(grid, pmf) -> float:
     return float((grid * pmf).sum())
 
 
-def pexp_below(grid, pmf, T: float) -> float:
-    """E[ddG < T] = sum of c*p over the bins whose representative c is below T. kcal/mol, negative,
-    more negative = more stabilizing. This is the stabilizer read-out; it is NOT a probability."""
-    m = np.asarray(grid) < T
-    return float((np.asarray(grid)[m] * np.asarray(pmf)[m]).sum())
+def prob_below(grid, pmf, T: float) -> float:
+    """P[ddG < T] = sum of p over the bins whose representative c is below T. A probability in
+    [0,1], LARGER = more stabilizing. This is the stabilizer read-out."""
+    return float(np.asarray(pmf)[np.asarray(grid) < T].sum())
 
 
 # --------------------------------------------------------------------------- #
@@ -529,7 +528,7 @@ def main() -> int:
     ap.add_argument("--multi_out", default=None,
                     help="per-variant table (default: <out stem>_multi.csv)")
     ap.add_argument("--stab_thresh", type=float, nargs="+", default=None, metavar="T",
-                    help=f"report the stabilizer score E[ddG < T] at these thresholds "
+                    help=f"report the stabilizer score P[ddG < T] at these thresholds "
                          f"(default: {DEFAULT_STAB_THRESH}, the selection score the model was "
                          f"evaluated with).")
     ap.add_argument("--antibody_only", action="store_true",
@@ -577,7 +576,7 @@ def main() -> int:
     ev = expected_ddg_from_logits(torch.from_numpy(np.log(np.clip(prob, 1e-12, None))),
                                  centers=centers).numpy()          # [L,20] E[ddG]
 
-    # E[ddG < T] sums over bins whose CENTRE is below T, so a threshold at or below the lowest
+    # P[ddG < T] sums the bins whose CENTRE is below T, so a threshold at or below the lowest
     # centre selects nothing and the score is 0 for every cell -- silently.
     if a.stab_thresh is None:
         a.stab_thresh = [DEFAULT_STAB_THRESH]
@@ -597,12 +596,12 @@ def main() -> int:
             if mt == wt:                       # the WT self-column is masked everywhere
                 continue
             # straight off the bins, which is the definition; no composition grid involved
-            pex = [pexp_below(centers, prob[i, j], T) for T in a.stab_thresh]
+            pb = [prob_below(centers, prob[i, j], T) for T in a.stab_thresh]
             rows.append([d["node_chain"][i], d["node_label_seq"][i], wt, mt,
                          round(float(ev[i, j]), 4), d["node_side"][i]]
-                        + [round(t, 4) for t in pex])
+                        + [round(t, 4) for t in pb])
     hdr = ["chain", "position", "wt_aa", "mt_aa", "pred_ddg", "side"] + \
-          [f"e_ddg_lt_{T:g}" for T in a.stab_thresh]
+          [f"p_ddg_lt_{T:g}" for T in a.stab_thresh]
     with open(a.out, "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(hdr); w.writerows(rows)
     print(f"[score] wrote {a.out}  ({len(rows)} substitutions over {d['n_core']} residues)")
@@ -662,9 +661,9 @@ def main() -> int:
             dists = dists + [(eps_pr[q], eps_cen)]
         grid, pmf = compose(dists)
         mrows.append([spec, len(v), round(add, 4), round(mean_of(grid, pmf), 4)]
-                     + [round(pexp_below(grid, pmf, T), 4) for T in a.stab_thresh])
+                     + [round(prob_below(grid, pmf, T), 4) for T in a.stab_thresh])
     mhdr = ["variant", "n_mut", "additive_ddg", "pred_ddg"] + \
-           [f"e_ddg_lt_{T:g}" for T in a.stab_thresh]
+           [f"p_ddg_lt_{T:g}" for T in a.stab_thresh]
     mout = a.multi_out or str(Path(a.out).with_name(Path(a.out).stem + "_multi.csv"))
     with open(mout, "w", newline="") as fh:
         w = csv.writer(fh); w.writerow(mhdr); w.writerows(mrows)

@@ -7,7 +7,7 @@
 From one complex structure, Jin-ddG scores every substitution at every interface residue in a
 single forward pass — a full saturation scan — and scores whole multi-mutation variants. Each
 prediction is a *distribution* over ΔΔG rather than a point estimate, which gives two read-outs:
-`E[ΔΔG]` for ranking by expected effect, and the stabilizing partial expectation `E[ΔΔG < T]` for
+`E[ΔΔG]` for ranking by expected effect, and the stabilizer tail mass `P[ΔΔG < T]` for
 picking stabilizers.
 
 # System requirements
@@ -60,13 +60,13 @@ pixi run python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C --out 
 [score] 20 checkpoints averaged; bin scheme ddg15 (15 bins)
 [score] wrote ddg.csv  (1083 substitutions over 57 residues)
 
-chain,position,wt_aa,mt_aa,pred_ddg,side,e_ddg_lt_-0.1
-A,30,H,A,0.7174,ab,-0.0338
+chain,position,wt_aa,mt_aa,pred_ddg,side,p_ddg_lt_0
+A,30,H,A,0.7992,ab,0.1735
 ```
 
-Both score columns are kcal/mol and more negative is more stabilizing. `pred_ddg` is `E[ΔΔG]`,
-the mean of the predicted distribution. `e_ddg_lt_-0.1` is the partial expectation over the bins
-below the threshold.
+`pred_ddg` is `E[ΔΔG]` in kcal/mol, the mean of the predicted distribution; more negative is more
+stabilizing. `p_ddg_lt_0` is the probability mass below the threshold; larger is more
+stabilizing.
 
 
 ### Multiple mutations
@@ -79,8 +79,8 @@ pixi run python score.py --pdbfile 1A2Y.pdb --ab_chains A,B --ag_chains C \
 ```
 
 ```
-variant,n_mut,additive_ddg,pred_ddg,e_ddg_lt_-0.1
-A:H30A_A:Y32A_A:Y50A,3,3.2357,2.8535,-0.5071
+variant,n_mut,additive_ddg,pred_ddg,p_ddg_lt_0
+A:H30A_A:Y32A_A:Y50A,3,3.611,3.1814,0.2446
 ```
 
 This is a **different model** from the table above — the `d128L4` member alone, end to end — so

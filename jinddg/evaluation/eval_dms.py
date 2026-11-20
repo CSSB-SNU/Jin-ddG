@@ -4,7 +4,7 @@
 The head predicts a ΔΔG DISTRIBUTION, so every cell is reduced two ways and both are reported:
   * E[ΔΔG] = softmax . bin_centers -> Spearman / Pearson / MAE against the measured DMS ΔΔG,
     pooled and as the AVERAGE over per-antibody Spearmans (the headline bulk metric);
-  * the stabilizing partial expectation E[ΔΔG < T] -> per-antibody enrichment EF@ratio%.
+  * the stabilizer tail mass P[ΔΔG < T] -> per-antibody enrichment EF@ratio%.
 
 Used standalone and inside `-m jinddg.train.train_model_single_mut`, which calls evaluate() on its
 final epoch. Nothing here selects a checkpoint: the trainer runs a fixed schedule and ships that
@@ -39,7 +39,7 @@ def load_dms_labels(path=C.REG_DMS_LABELS_JSON) -> dict[str, list[dict]]:
 
 @torch.no_grad()
 def evaluate(model, cids, by_cid, device, dist_centers,
-             enrich_thresh: float = -0.1, enrich_ratio: float = 10.0) -> dict:
+             enrich_thresh: float = 0.0, enrich_ratio: float = 10.0) -> dict:
     """Per-(node, target-AA) evaluation of the distogram head.
 
     `dist_centers` = the active bin scheme's per-bin ΔΔG representatives. Each
@@ -64,7 +64,7 @@ def evaluate(model, cids, by_cid, device, dist_centers,
                       want_unbound=getattr(model, "if_unbound", False))
         batch = to_device(collate([d]), device)
         out = model(batch)                           # [N,20,n_bins]
-        prob = F.softmax(out, dim=-1).cpu()          # keep the full distribution for E[ΔΔG < T]
+        prob = F.softmax(out, dim=-1).cpu()          # keep the full distribution for P[ΔΔG < T]
         grid = expected_ddg_from_logits(out, dist_centers).cpu()  # [N,20]
         for e in labs:
             if e.get("ddg") is None:
@@ -93,13 +93,13 @@ def evaluate(model, cids, by_cid, device, dist_centers,
     m["avg_spearman"] = float(np.mean(list(_per.values()))) if _per else float("nan")
     m["cids"] = used_cids
 
-    # per-antibody MEAN stab-enrichment EF@ratio%: rank each antibody's cells by the partial
-    # expectation E[ΔΔG<T] for THAT threshold, take the top ratio%, enrichment over its base rate.
+    # per-antibody MEAN stab-enrichment EF@ratio%: rank each antibody's cells by the tail mass
+    # P[ΔΔG<T] for THAT threshold, take the top ratio%, enrichment over its base rate.
     def _ef_at(T: float) -> dict:
         lt = centers < T
         # The score is QUANTISED: no bin centre below T means it is 0 for every cell, argsort
         # returns the input order and the EF is a meaningless constant. Under ddg15 (lowest centre
-        # -0.39) that is true of both -0.5 and -1.0. Report nothing rather than a number that
+        # -0.39) that is true of any T <= -0.39. Report nothing rather than a number that
         # looks like a measurement.
         if not lt.any():
             return {}
@@ -111,10 +111,10 @@ def evaluate(model, cids, by_cid, device, dist_centers,
             base = float((ddg < T).mean())
             if base <= 0:
                 continue
-            # E[ΔΔG < T] = sum of centre*p over the bins below T; kcal/mol, negative
-            pexp = (np.asarray(d_["prob"])[:, lt] * centers[lt]).sum(1)
+            # P[ΔΔG < T] = sum of p over the bins below T; a probability in [0,1]
+            pb = np.asarray(d_["prob"])[:, lt].sum(1)
             k = max(1, int(round(len(ddg) * enrich_ratio / 100.0)))
-            order = np.argsort(pexp, kind="stable")       # most stabilizing (most negative) first
+            order = np.argsort(-pb, kind="stable")        # most stabilizing (largest mass) first
             efs[str(c)] = float((ddg[order][:k] < T).mean() / base)
         return efs
 
