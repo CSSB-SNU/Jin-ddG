@@ -82,3 +82,20 @@ configs/local.yaml
 # CLAUDE.md = the working notebook for this checkout's agent sessions. Operator state, not part
 # of the shipped package; README.md is the shipped doc.
 CLAUDE.md
+
+# External scan deliverables (the CXCR4 round-1 saturation scan and anything like it): someone
+# else's structures in, outputs regenerable from score.py + ckpt/. `work/` already covers the
+# tree; these are named so the intent survives a reshuffle of that rule.
+work/cxcr4_round1/
+/scan_out/
+*.csv.gz
+
+# Case-study artifacts dropped at the repo root (PyMOL sessions/scripts, residue-set JSON); the
+# .png/.csv patterns above cover the renders and the per-structure table, these cover the rest.
+/casestudy_*
+*.pse
+*.pml
+
+# The superseded 2026-09 weights, kept beside ckpt/ so the ub2fix repackaging stays reversible:
+# ~600 MB the package must never ship, and the one untracked thing `git add -A` would sweep in.
+/ckpt_retired_*/
