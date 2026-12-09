@@ -132,3 +132,7 @@ Inverse-folding features come from [ProteinMPNN](https://github.com/dauparas/Pro
 # Citation
 
 <!-- Fill in once the paper is out. -->
+
+# License
+
+The code and the model weights (`ckpt/`) are released under the [Apache License 2.0](LICENSE).
