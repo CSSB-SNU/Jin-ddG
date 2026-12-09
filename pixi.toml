@@ -16,13 +16,13 @@ pytorch-gpu = "*"        # conda-forge metapackage -> cuda-enabled pytorch
 numpy = "*"
 scipy = "*"              # ndimage/fft for the distogram composition, stats for the metrics
 pyyaml = "*"             # YAML run configs
-# team-gm Pairformer import-time deps (pure-python). The heavy ones (lightning,
-# cuequivariance_torch) are never called under implementation=PYTORCH, so _teamgm_import.py stubs
-# them; triton is NOT stubbed, being imported for real and shipped with the CUDA pytorch build.
-einops = "*"             # team-gm layers (rearrange)
+# Pairformer import-time deps (pure-python). The heavy one (cuequivariance_torch) is never
+# called under implementation=PYTORCH, so _pairformer_import.py stubs it; triton is NOT stubbed, being
+# imported for real and shipped with the CUDA pytorch build.
+einops = "*"             # Pairformer layers (rearrange)
 pydantic = "*"           # Pairformer.Config BaseModel
-jaxtyping = "*"          # team_gm.typecheck shape annotations
-beartype = "*"           # team_gm.typecheck runtime checker
+jaxtyping = "*"          # typecheck shape annotations
+beartype = "*"           # typecheck runtime checker
 
 # NOT in the default environment, on purpose -- zero importers across the 29 shipped files, and
 # install cost is metadata-bound, so file count is the lever, not megabytes.

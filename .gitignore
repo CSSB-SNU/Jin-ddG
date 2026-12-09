@@ -1,6 +1,6 @@
 # ---------------------------------------------------------------------------
 # What this repo tracks: the shipped package and nothing else -- jinddg/ (config, dataset, the
-# two models, the two trainers, the evaluators, the team-gm submodule), configs/*.yaml,
+# two models, the two trainers, the evaluators, the Pairformer blocks), configs/*.yaml,
 # pixi.toml + pixi.lock, run.slurm, score.py, ckpt/, notebooks/ and README.md.
 #
 # Rule of thumb: if a training run, a cache builder or a download can rebuild it, it is not

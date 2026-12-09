@@ -4,9 +4,9 @@
 
   * s    = the frozen single-mutation EGNN's ΔΔG CONDITIONAL MEAN (its distogram decoded to a
            scalar). Frozen feature extractor and single source; NO single head or single loss here.
-  * z_ij = team-gm Pairformer pair representation. single track = [EGNN embedding ⊕ WT one-hot ⊕
+  * z_ij = Pairformer pair representation. single track = [EGNN embedding ⊕ WT one-hot ⊕
            side one-hot]; pair init = relpos ⊕ backbone-atom RBF (build_pair_features); single->pair
-           OuterProduct is injected before each block (the team-gm block itself only does
+           OuterProduct is injected before each block (the Pairformer block itself only does
            pair->single).
   * r_M  = a RESIDUAL DISTRIBUTION over `res_centers`. Per-pair features φ([z_ij, aa embeds]) are
            symmetrised, scaled by a learned SOFT Cβ-Cβ distance gate g(d_ij), SUM-pooled over the
@@ -21,7 +21,7 @@ import torch.nn.functional as F
 from jinddg import config as C
 from jinddg.model.model_single_mut import build_model
 from jinddg.model.model_single_mut import expected_ddg_from_logits
-from jinddg.model._teamgm_import import ImplementationType, OuterProduct, PairformerBlock
+from jinddg.model._pairformer_import import ImplementationType, OuterProduct, PairformerBlock
 
 N_AA = 20          # target-AA axis = config.AA_ORDER[:20]  -- NOT config.N_AA, which is 21
 N_AA_IN = 21       # WT one-hot incl. X (=20)

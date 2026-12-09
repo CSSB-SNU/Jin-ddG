@@ -21,7 +21,7 @@ picking stabilizers.
 ### Step 0 - Clone and set up the environment
 
 ```
-git clone --recurse-submodules git@github.com:CSSB-SNU/Jin-ddG.git
+git clone git@github.com:CSSB-SNU/Jin-ddG.git
 cd Jin-ddG
 pixi install
 ```
@@ -77,8 +77,7 @@ A:H30A_A:Y32A_A:Y50A,3,3.611,3.1814,0.2446
 
 This is a **different model** from the table above — the `d128L4` member alone, end to end — so
 `additive_ddg` is not the sum of that variant's rows in `ddg.csv`. The epsilon head covers
-2 ≤ |M| ≤ 9, and needs the `team-gm` submodule, which is internal to the lab; the
-per-substitution table above does not. 
+2 ≤ |M| ≤ 9.
 
 
 # Training
@@ -129,7 +128,6 @@ For research use. Not validated for clinical or diagnostic use.
 # Acknowledgements
 
 Inverse-folding features come from [ProteinMPNN](https://github.com/dauparas/ProteinMPNN).
-The Pairformer blocks of the epsilon head are built on the `team-gm` framework.
 
 # Citation
 

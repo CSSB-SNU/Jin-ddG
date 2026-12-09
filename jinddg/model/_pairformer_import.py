@@ -1,20 +1,13 @@
-"""Import shim for the team-gm submodule's Pairformer.
+"""Import shim for the Pairformer blocks in ``jinddg/model/pairformer``.
 
 Usage::
 
-    from jinddg.model._teamgm_import import Pairformer, ImplementationType
+    from jinddg.model._pairformer_import import Pairformer, ImplementationType
 """
 from __future__ import annotations
 
 import sys
 import types
-from pathlib import Path
-
-# team-gm is a SUBMODULE, vendored NEXT TO this file (jinddg/model/team-gm) since 2026-08-31 --
-# only jinddg.model.model_multi_mut uses it, so it sits with its one consumer rather than at the
-# repository root. `.parent`, not parents[N]: a depth-counting anchor is what breaks silently every
-# time this file moves, and it has moved twice already.
-_TEAMGM_SRC = Path(__file__).resolve().parent / "team-gm" / "src"
 
 
 def _install_stub(name: str, attrs: dict[str, object]) -> None:
@@ -27,7 +20,7 @@ def _install_stub(name: str, attrs: dict[str, object]) -> None:
         return
     except Exception:  # any import failure -> stub it
         pass
-    # materialise parent packages (e.g. "lightning", "lightning.fabric")
+    # materialise parent packages (e.g. "pkg", "pkg.sub")
     parts = name.split(".")
     for i in range(1, len(parts)):
         parent = ".".join(parts[:i])
@@ -47,23 +40,12 @@ def _install_stub(name: str, attrs: dict[str, object]) -> None:
 
 def _unused(*_a, **_k):
     raise RuntimeError(
-        "team-gm CUEQUIVARIANCE/lightning path invoked, but only "
+        "CUEQUIVARIANCE path invoked, but only "
         "ImplementationType.PYTORCH is supported in this project."
     )
 
 
-class _StubType:
-    """Placeholder standing in for lightning's private wrapper classes.
-    Only referenced in isinstance()/type annotations that we never hit."""
-
-
 def _bootstrap() -> None:
-    if str(_TEAMGM_SRC) not in sys.path:
-        sys.path.insert(0, str(_TEAMGM_SRC))
-    _install_stub(
-        "lightning.fabric.wrappers",
-        {"_FabricDataLoader": _StubType, "_FabricModule": _StubType},
-    )
     _install_stub(
         "cuequivariance_torch",
         {"triangle_attention": _unused, "triangle_multiplicative_update": _unused},
@@ -72,8 +54,8 @@ def _bootstrap() -> None:
 
 _bootstrap()
 
-from team_gm.modules.blocks.pairformer import Pairformer, PairformerBlock
-from team_gm.modules.exceptions import ImplementationType
-from team_gm.modules.layers import OuterProduct
+from jinddg.model.pairformer.modules.blocks.pairformer import Pairformer, PairformerBlock
+from jinddg.model.pairformer.modules.exceptions import ImplementationType
+from jinddg.model.pairformer.modules.layers import OuterProduct
 
 __all__ = ["ImplementationType", "OuterProduct", "Pairformer", "PairformerBlock"]
