@@ -1,6 +1,7 @@
 # Jin-ddG
 
 [![python 3.11](https://img.shields.io/badge/python-3.11-blue.svg)](https://www.python.org/)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/CSSB-SNU/Jin-ddG/blob/main/notebooks/Jin-ddG_tutorial.ipynb)
 
 **Per-residue prediction of antibody–antigen binding free energy change (ΔΔG).**
 
