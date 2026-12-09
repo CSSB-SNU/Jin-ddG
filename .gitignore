@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # What this repo tracks: the shipped package and nothing else -- jinddg/ (config, dataset, the
 # two models, the two trainers, the evaluators, the team-gm submodule), configs/*.yaml,
-# pixi.toml + pixi.lock, run.slurm, score.py, ckpt/MANIFEST.json and README.md.
+# pixi.toml + pixi.lock, run.slurm, score.py, ckpt/, notebooks/ and README.md.
 #
 # Rule of thumb: if a training run, a cache builder or a download can rebuild it, it is not
 # tracked.
@@ -27,15 +27,10 @@ cache/
 runs/
 figures/
 
-# ckpt/ = the released weights (~600 MB), published as a release asset rather than committed.
-# The manifest is 8 KB of provenance and IS tracked. Note `ckpt/*`, not `ckpt/`: git cannot
-# re-include a file whose parent DIRECTORY is excluded.
-ckpt/*
-!ckpt/MANIFEST.json
-
 # Large binaries and per-run artifacts, wherever they appear.
 *.pt
 *.pth
+!ckpt/**/*.pt
 *.log
 *.tmp
 *.bak
