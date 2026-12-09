@@ -1,6 +1,5 @@
 import math
 from enum import Enum
-from functools import partial
 from typing import Literal
 
 import numpy as np
@@ -37,16 +36,27 @@ def _trunc_normal_init(
         weights.copy_(torch.tensor(samples, device=weights.device, dtype=weights.dtype))
 
 
+class _Init:
+    """An initializer with its arguments bound. Python 3.13 makes functools.partial a method descriptor,
+    which Enum no longer registers as a member, so the values are plain callables instead."""
+
+    def __init__(self, fn, **kwargs):
+        self.fn, self.kwargs = fn, kwargs
+
+    def __call__(self, data):
+        return self.fn(data, **self.kwargs)
+
+
 class InitType(Enum):
     """Enum for initialization types."""
 
-    DEFAULT = partial(_trunc_normal_init, scale=1.0)
-    RELU = partial(_trunc_normal_init, scale=2.0)
-    NORMAL = partial(nn.init.kaiming_normal_, nonlinearity="linear")
-    GLOROT = partial(nn.init.xavier_uniform_)
-    GATING = partial(nn.init.zeros_)
-    ZERO = partial(nn.init.zeros_)  # noqa: PIE796
-    ONE = partial(nn.init.ones_)
+    DEFAULT = _Init(_trunc_normal_init, scale=1.0)
+    RELU = _Init(_trunc_normal_init, scale=2.0)
+    NORMAL = _Init(nn.init.kaiming_normal_, nonlinearity="linear")
+    GLOROT = _Init(nn.init.xavier_uniform_)
+    GATING = _Init(nn.init.zeros_)
+    ZERO = _Init(nn.init.zeros_)  # noqa: PIE796
+    ONE = _Init(nn.init.ones_)
 
     def apply(self, data: torch.Tensor) -> None:
         """Apply the initialization to weights and bias."""
