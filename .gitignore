@@ -37,6 +37,7 @@ figures/
 *.bak[0-9]
 *.npz
 *.csv
+!notebooks/case_study/*.csv
 *.pdb
 *.png
 *.xlsx
