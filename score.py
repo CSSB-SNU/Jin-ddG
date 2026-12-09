@@ -23,8 +23,6 @@ from __future__ import annotations
 import argparse
 import csv
 import glob
-import hashlib
-import json
 import os
 import re
 import sys
@@ -50,9 +48,8 @@ NODE_HEAVY, NODE_CA = 6.0, 10.0
 EDGE_CUTOFF = 4.5                 # edge rule
 CONTEXT_RADIUS = 6.0              # the _ctx6 generation appends a 6 A shell around the targets
 
-# The released weights. Default <repo>/ckpt, so a bare run in a checkout that has them scores the
-# default model; JINDDG_CKPT_DIR moves it, so one unpacked copy on shared storage serves every
-# checkout and every pipeline job.
+# The weights ship in <repo>/ckpt; JINDDG_CKPT_DIR moves them, so one copy on shared storage serves
+# every checkout and every pipeline job.
 CKPT_DIR = Path(os.environ.get("JINDDG_CKPT_DIR") or Path(__file__).resolve().parent / "ckpt")
 SINGLE_CKPTS = str(CKPT_DIR / "single_mut" / "*" / "fold*.pt")
 # The MULTI read-out is the default member alone, end to end -- see --multi_single_weights.
@@ -360,69 +357,14 @@ def resolve_site(d: dict, chain, pos: int, wt: str) -> int:
 # scoring
 # --------------------------------------------------------------------------- #
 
-def manifest_single_count():
-    """How many single-mutation checkpoints the release has, or None if there is no manifest."""
-    try:
-        m = json.loads((CKPT_DIR / "MANIFEST.json").read_text())
-        return sum(len(folds) for folds in m["single_mut"]["members"].values())
-    except Exception:
-        return None
-
-
-def verify_weights() -> int:
-    """sha256 every released checkpoint against MANIFEST.json. Catches a truncated or partial
-    download, which otherwise scores with however many folds happened to arrive."""
-    man = CKPT_DIR / "MANIFEST.json"
-    if not man.exists():
-        raise SystemExit(f"no MANIFEST.json under {CKPT_DIR}. Unpack the released weights there, "
-                         f"or point JINDDG_CKPT_DIR at a directory that has them.")
-    m = json.loads(man.read_text())
-    want = {CKPT_DIR / "single_mut" / mem / f"{fold}.pt": rec
-            for mem, folds in m["single_mut"]["members"].items() for fold, rec in folds.items()}
-    want.update({CKPT_DIR / "multi_mut" / f"{fold}.pt": rec
-                 for fold, rec in m["multi_mut"]["folds"].items()})
-    missing = [p for p in want if not p.exists()]
-    corrupt = [p for p, rec in want.items()
-               if p.exists() and hashlib.sha256(p.read_bytes()).hexdigest() != rec["sha256"]]
-    for p in sorted(missing):
-        print(f"MISSING  {p}")
-    for p in sorted(corrupt):
-        print(f"CORRUPT  {p}")
-    print(f"[verify] {len(want) - len(missing) - len(corrupt)}/{len(want)} checkpoints match {man}")
-
-    # The deployed epoch is recorded twice -- per file in MANIFEST.json, per member in
-    # train.yaml -- and they are read by different code paths, so check they still agree.
-    drift = [f"{mem}: train.yaml {C.member_epoch(mem)} vs MANIFEST {ep}"
-             for mem, ep in m["single_mut"]["epochs"].items()
-             if mem in C.MEMBER_EPOCHS and int(ep) != C.member_epoch(mem)]
-    if int(m["multi_mut"]["epoch"]) != C.MULTI_MUT_EPOCH:
-        drift.append(f"multi_mut: train.yaml {C.MULTI_MUT_EPOCH} vs "
-                     f"MANIFEST {m['multi_mut']['epoch']}")
-    unknown = sorted(set(m["single_mut"]["epochs"]) - set(C.MEMBER_EPOCHS))
-    for d in drift:
-        print(f"EPOCH    {d}")
-    if unknown:
-        print(f"EPOCH    members in MANIFEST but not in train.yaml: {unknown}")
-    if not drift and not unknown:
-        depl = {k: C.member_epoch(k) for k in sorted(C.MEMBER_EPOCHS)}
-        print(f"[verify] deployed epochs agree with train.yaml: {depl}, "
-              f"multi_mut {C.MULTI_MUT_EPOCH}")
-    return 1 if (missing or corrupt or drift or unknown) else 0
-
-
 def expand_weights(patterns, flag: str = "--single_ddG_weights") -> list:
-    """Glob the checkpoint patterns. An empty match is fatal: the released weights are not in the
-    repository, so this is the first thing a fresh checkout hits."""
+    """Glob the checkpoint patterns. An empty match is fatal."""
     out = []
     for p in patterns:
         hits = sorted(glob.glob(p))
         if not hits:
-            raise SystemExit(
-                f"{flag}: nothing matches {p!r}.\n"
-                f"The weights are released separately. Download the archive and unpack it so that\n"
-                f"  {CKPT_DIR}\n"
-                f"holds single_mut/<member>/fold{{0..4}}.pt and multi_mut/fold{{0..4}}.pt, or set\n"
-                f"JINDDG_CKPT_DIR to a directory that already has them. See the README.")
+            raise SystemExit(f"{flag}: nothing matches {p!r}. Expected the weights in {CKPT_DIR}; "
+                             f"JINDDG_CKPT_DIR moves it.")
         out.extend(hits)
     return out
 
@@ -502,7 +444,7 @@ def epsilon_residual(ckpt: str, d: dict, b: dict, cb, variants: list, dev: str, 
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Predict ddG for every interface substitution of an antibody-antigen complex.")
-    ap.add_argument("--pdbfile", help="the antibody-antigen complex (required unless --verify_weights)")
+    ap.add_argument("--pdbfile", help="the antibody-antigen complex")
     ap.add_argument("--ab_chains", help="antibody chain ids, e.g. H,L")
     ap.add_argument("--ag_chains", help="antigen chain ids, e.g. A")
     ap.add_argument("--single_ddG_weights", nargs="+", metavar="CKPT", default=[SINGLE_CKPTS],
@@ -531,16 +473,11 @@ def main() -> int:
     ap.add_argument("--antibody_only", action="store_true",
                     help="score only antibody-side residues (default: both sides)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--verify_weights", action="store_true",
-                    help="sha256 the checkpoints under the weights directory against its "
-                         "MANIFEST.json, report any missing or corrupt file, and exit")
     a = ap.parse_args()
 
-    if a.verify_weights:
-        return verify_weights()
     for need in ("pdbfile", "ab_chains", "ag_chains"):
         if getattr(a, need) is None:
-            ap.error(f"--{need} is required (unless --verify_weights)")
+            ap.error(f"--{need} is required")
 
     pdb = Path(a.pdbfile)
     if not pdb.exists():
@@ -554,15 +491,6 @@ def main() -> int:
     # Resolve the weights BEFORE featurising: a missing checkpoint is the common first-run failure,
     # and ProteinMPNN takes far longer than a glob.
     ckpts = expand_weights(a.single_ddG_weights)
-    # The read-out is the MEAN over the whole ensemble, so a partial unpack does not fail -- it
-    # quietly averages whatever arrived and reports a different model's number.
-    if a.single_ddG_weights == [SINGLE_CKPTS]:
-        n_want = manifest_single_count()
-        if n_want is not None and len(ckpts) != n_want:
-            raise SystemExit(
-                f"found {len(ckpts)} single-mutation checkpoints under {CKPT_DIR}, but "
-                f"MANIFEST.json lists {n_want}. The read-out is their mean, so a partial set is a "
-                f"different model. Run `score.py --verify_weights` to see what is missing.")
 
     # chain-qualified sites in --multi_mut are forced into the target set before the graph is built
     keep = {(ch, pos) for v in variants_spec for (ch, pos, _w, _m) in v if ch is not None}

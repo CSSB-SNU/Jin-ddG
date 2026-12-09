@@ -1,5 +1,5 @@
 {
-  "description": "Jin-ddG released weights. Verify a download with sha256sum against the entries below.",
+  "description": "Jin-ddG released weights: read-out, epoch and sha256 of each file.",
   "bin_scheme": "ddg15",
   "generation": "ub2fix (2026-11-19): trained with the chain-map-corrected unbound ProteinMPNN block, and with homology control applied to the fine-tune as well as the pretrain. Supersedes the 2026-09 weights.",
   "single_mut": {

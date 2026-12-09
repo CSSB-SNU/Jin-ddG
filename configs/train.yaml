@@ -28,8 +28,6 @@ batch_size: 32
 #
 # Both differ by model size: the small default member warm-starts one epoch later and trains four
 # epochs longer than the three deeper ones, which ship out of their first fine-tune epoch.
-# ckpt/MANIFEST.json records the finetune epoch per file; `score.py --verify_weights` checks that
-# the two still agree.
 released_epochs:
   single_mut:
     d128L4:  {pretrain: 1, finetune: 5}

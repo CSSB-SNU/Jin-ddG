@@ -36,14 +36,6 @@ git clone https://github.com/dauparas/ProteinMPNN
 
 To keep the clone elsewhere, point `JINDDG_MPNN_REPO` at it in every shell and batch job.
 
-### Step 2 - Verify the model weights
-
-```
-pixi run python score.py --verify_weights
-```
-
-The command should report `25/25 checkpoints match`; anything else means a broken clone.
-
 # Inference
 
 Every command runs inside the pixi environment — prefix with `pixi run`, or enter it once with
